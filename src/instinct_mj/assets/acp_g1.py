@@ -256,12 +256,12 @@ def _simplify_collision(spec: mujoco.MjSpec) -> None:
             geom.rgba[:] = rgba
 
 
-def get_acp_g1_spec(simplified_collision: bool = False) -> mujoco.MjSpec:
+def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = True) -> mujoco.MjSpec:
     """The playground G1 without mocap target, sensors and motors; the pelvis (root) at a standing pose with identity orientation (the
     file spawns it prone).
 
     ``simplified_collision``: replace the upper-body / arm collision meshes by capsules / spheres, keeping the whole leg's meshes and the
-    foot capsules (default off: the authors' model unchanged)."""
+    foot capsules (default off: the authors' model unchanged). ``self_collision``: robot-robot contacts (default on)."""
     spec = mujoco.MjSpec.from_file(ACP_G1_XML)
     spec.delete(spec.body("target_sphere"))
     for sensor in list(spec.sensors):
@@ -276,11 +276,13 @@ def get_acp_g1_spec(simplified_collision: bool = False) -> mujoco.MjSpec:
     pelvis.quat = [1.0, 0.0, 0.0, 0.0]
     if simplified_collision:
         _simplify_collision(spec)
-    # No self-collision (as zita-ch/supermimic_vibed, ``enabled_self_collisions=False``): contype 2 / conaffinity 1 never matches between two robot
-    # geoms, while the terrain (contype 1) still collides with every robot collision geom (its contype & the robot's conaffinity).
+    # Self-collision on by default (the ACP authors: only the self-collision *termination* is off; no term of the task counts robot-robot
+    # contacts, the contact sensors and the reset penetration check match the terrain only): every robot collision geom is contype 1 /
+    # conaffinity 1, MuJoCo still filters parent-child pairs. ``self_collision=False``: contype 2 / conaffinity 1 never matches between two
+    # robot geoms (as zita-ch/supermimic_vibed, ``enabled_self_collisions=False``), the terrain (contype 1) still collides with all of them.
     for geom in spec.geoms:
         if geom.contype or geom.conaffinity:
-            geom.contype, geom.conaffinity = 2, 1
+            geom.contype, geom.conaffinity = (1, 1) if self_collision else (2, 1)
     return spec
 
 

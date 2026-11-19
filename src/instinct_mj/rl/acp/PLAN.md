@@ -241,8 +241,11 @@ stalled at the wall. The launchers (`run_stage{1,2,3}.sh`) now follow supermimic
   (`VIOLATION_REF_CLEARANCE`; get-up / crawl frames lie on it). Full v3_train12, random policy: 127903 / 128000 env-steps agree (env 259, imagination 354 fired).
 - Result (2026-11-09, `exp_sm_v7`, 5 author vault rollouts from scratch, 4090): vault 0 % at 2k, **100 % at 4k** (~26 min, ~20 M transitions; the paper's PPO
   needs ~100-120 M / ~45 min), 87.5-100 % at 6k-12k and 100 % at 14k-20k.
-- **No self-collision** (as supermimic_vibed, `enabled_self_collisions=False`): the robot's collision geoms are contype 2 / conaffinity 1
-  (`assets/acp_g1.get_acp_g1_spec`), so no robot-robot pair collides (906 pairs before) and every robot geom still collides with the terrain.
+- **Self-collision on, no self-collision termination** (2026-11-16, the ACP authors: only the termination is off): the robot's collision geoms are
+  contype 1 / conaffinity 1 (`assets/acp_g1.get_acp_g1_spec(self_collision=True)`, the default; MuJoCo filters parent-child pairs). No term counts
+  robot-robot contacts: the contact sensors / `contact_violation` / the reset penetration check match the terrain only. 6.4 % of the v3_train9 reference
+  frames self-collide on the simplified model (mostly wrist vs hip), so a self-collision termination would cut those clips. `self_collision=False`
+  restores the old supermimic_vibed setting (contype 2 / conaffinity 1: no robot-robot pair, every robot geom still collides with the terrain).
 - Reset penetration check (`terrain_penetration_depth`): kinematics + collision detection as a captured CUDA graph instead of the full `sim.forward()` (the
   constraint solver is not needed for the contacts): 3.13 -> 0.66 ms per call at 2048 envs, depths identical (max difference 0 on 40960 states).
 - CSI: a real failure / illegal reset / manual reset at phase >= `csi_success_phase` no longer counts as a success (`counted` = failure, clip end

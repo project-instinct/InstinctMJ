@@ -434,6 +434,17 @@ def feet_far_from_ref_ref_only(env: ManagerBasedRlEnv, command_name: str, goal_c
     return acp_terminations.feet_far_from_ref(env, command_name, **params) & ~_goal_term(env, goal_command_name).is_goal
 
 
+def body_contact_violation_ref_only(
+    env: ManagerBasedRlEnv, command_name: str, goal_command_name: str = GOAL_COMMAND, **params
+) -> torch.Tensor:
+    """Reference-conditioned torso contact checks have no reference in goal environments.
+
+    Goal rows use ``goal_fall``, matching ``ACPStage3MDP.goal_termination`` in
+    imagined rollouts. Reference rows retain the original force/clearance test.
+    """
+    return acp_terminations.body_contact_violation(env, command_name, **params) & ~_goal_term(env, goal_command_name).is_goal
+
+
 def goal_time_out(env: ManagerBasedRlEnv, command_name: str = GOAL_COMMAND) -> torch.Tensor:
     """Goal envs: the maximum goal-reaching episode duration (15 s, Table S4) is over."""
     term = _goal_term(env, command_name)

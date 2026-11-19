@@ -156,6 +156,13 @@ def build_model(entry: dict, native: bool = False):
     world = (model.geom_bodyid == 0) & active
     model.geom_contype[:] = np.where(robot & active, 1, 0)
     model.geom_conaffinity[:] = np.where(world, 1, 0)
+    # MuJoCo caches the OR of each body's geom masks at compile time. The
+    # post-compile edits above must update those caches too, or broadphase can
+    # reject every robot/terrain pair before inspecting the new geom masks.
+    model.body_contype[:] = 0
+    model.body_conaffinity[:] = 0
+    np.bitwise_or.at(model.body_contype, model.geom_bodyid, model.geom_contype)
+    np.bitwise_or.at(model.body_conaffinity, model.geom_bodyid, model.geom_conaffinity)
     model.geom_margin[:] = .06
     model.geom_gap[:] = .06
     # Margins are expanded after compilation: the compiled midphase BVH can
