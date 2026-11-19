@@ -547,6 +547,14 @@ def main() -> None:
         config=mjlab.TYRO_FLAGS,
     )
 
+    from instinct_mj.tasks.bm_tracking import TASK_ID as BM_TASK_ID
+
+    if chosen_task == BM_TASK_ID:
+        from instinct_mj.scripts.bm_tracking.play import main as play_bm
+
+        play_bm(remaining_args, prog=f"{sys.argv[0]} {chosen_task}")
+        return
+
     args = tyro.cli(
         PlayConfig,
         args=remaining_args,
