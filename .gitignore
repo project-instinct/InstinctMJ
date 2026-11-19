@@ -50,3 +50,14 @@ webplay_hoi.py
 /src/instinct_mj/scripts/acp/run_stage*.sh
 # local web viewers (viser), not part of the repository
 /webplay_*.py
+*.bak_contacts
+# local browser teleop harness (aiohttp + viser), not part of the repository
+/src/instinct_mj/scripts/acp/teleop.py
+/src/instinct_mj/scripts/acp/teleop.html
+
+# MuJoCo runtime logs (mjlab writes them next to the working directory)
+MUJOCO_LOG.TXT
+
+# lark-cli skill bundle installed into the checkout, not part of the repository
+/.agents/
+/skills-lock.json
