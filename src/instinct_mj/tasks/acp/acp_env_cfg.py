@@ -567,10 +567,6 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
     events: dict = field(default_factory=make_events)
     curriculum: dict = field(default_factory=make_curriculum)
     terminations: dict = field(default_factory=make_terminations)
-    contact_detect: str = "force_head"
-    """How c^meas of the nine contact bodies is decided (``track_contact_label``, the slippage / foot terms of Stage 3, the planner's hindsight labels): "force_head" (default) =
-    the contact sensor's |F_z| > 1 N (the imagination then uses the world model's contact head, as the ACP authors' SuperMimic), "sdf" = the signed distance of the body collision
-    capsules to the terrain primitives (exact) is below ``d_on`` (``rl/acp/sdf_contact.py``; the imagination uses its soft version). Keep it equal to the runner's ``contact_detect``."""
 
     # ---- tracker perception (heightmap-only by default; "depth" or "both" enable the head depth camera + history) ----
     tracker_perception: str = "heightmap"

@@ -51,7 +51,6 @@ from instinct_mj.tasks.acp.mdp.commands import yaw_of_quat
 from .buffer import ACPReplayBuffer
 from .layout import PROPRIO_HIST_STEPS, flatten_proprio_history
 from .geo_contact import GeometricContact
-from .sdf_contact import get_sdf_contact
 from .mdp import ACT_DIM, NUM_J, ODO_HIST, POLICY_OBS_DIM, PROPRIO_DIM, SCAN_NX, SCAN_NY, TRACKER_X, TRACKER_Y, make_xi, planned_contact_error, split_xi_dyn, targets_to_world
 from .motion import NUM_CONTACT, PELVIS
 from .rays import ScanFloorRunningNorm
@@ -175,8 +174,8 @@ class ACPRunner:
     """``learn`` raises after this many consecutive iterations without a complete world-model window (the episodes are shorter than ``wm_window`` and stay so)."""
 
     needs_contact = False
-    """The measured contact of the transitions (``ACPSimReader.contact``) is read by a subclass (Stage 3: slippage / stumbling inputs). Otherwise it is read only for the
-    world model's contact head (``wm_contact_loss``, the "force_head" mode); in the "sdf" mode of Stages 1 / 2 it is not computed (a second SDF evaluation of every step)."""
+    """The measured contact of the transitions (``ACPSimReader.contact``) is read by a subclass (Stage 3: slippage / stumbling inputs) or for the
+    world model's contact head (``wm_contact_loss``)."""
 
     has_depth = False
     has_tracker_scan = True
@@ -330,16 +329,7 @@ class ACPRunner:
         if c["geo_contact"]:
             self.mdp.geo = GeometricContact(self.scanner, self.unwrapped.scene["motion_reference"].cfg.robot_model_path, list(CONTACT_LINKS), device,
                                             d0=c["geo_contact_d0"], tau=c["geo_contact_tau"])
-        if c["contact_detect"] not in ("sdf", "force_head"):
-            raise ValueError(f"contact_detect must be 'sdf' or 'force_head', got {c['contact_detect']!r}")
-        if c["contact_detect"] != getattr(self.unwrapped.cfg, "contact_detect", "force_head"):
-            raise ValueError(f"agent contact_detect={c['contact_detect']!r} but the env cfg has contact_detect={getattr(self.unwrapped.cfg, 'contact_detect', 'force_head')!r}")
-        self.sdf = None  # SdfContact: the contact decision of the env and the imagination in the "sdf" mode
-        if c["contact_detect"] == "sdf":
-            if c["geo_contact"] or c["wm_contact_feedback"]:
-                raise ValueError("contact_detect='sdf' replaces geo_contact and the world model's contact head: geo_contact / wm_contact_feedback must be False")
-            self.sdf = get_sdf_contact(self.unwrapped, c["sdf_tau"])
-        self.wm_contact_loss = (c["contact_detect"] == "force_head") if c.get("wm_contact_loss") is None else bool(c["wm_contact_loss"])
+        self.wm_contact_loss = True if c.get("wm_contact_loss") is None else bool(c["wm_contact_loss"])
         self.mdp.soft_softness = c["soft_term_softness"]
         self.scanner.slope_gradient = c["scan_slope_gradient"]
         if c["wm_scan"] not in ("wide", "planner"):
@@ -448,7 +438,7 @@ class ACPRunner:
             rm = self.unwrapped.reward_manager
             zero_reward = {k: torch.zeros(self.N, device=device) for k in rm.compute(dt=self.unwrapped.step_dt)}
             rm.compute = lambda *args, **kwargs: zero_reward
-        self.read_contact = self.needs_contact or self.wm_contact_loss or c["contact_detect"] != "sdf"
+        self.read_contact = self.needs_contact or self.wm_contact_loss
         self.no_contact = torch.zeros(self.N, NUM_CONTACT, device=device)
         self.hist_age =self.unwrapped.episode_length_buf.clone() if c["real_ref_inject_eps"] > 0 else None  # steps since the last reset OR injection
         self.writer = SummaryWriter(log_dir=self.log_dir) if self.log_dir is not None else None
@@ -646,7 +636,7 @@ class ACPRunner:
             # official WorldModelLearner: Bryson-weighted squared errors of the gencoord loss blocks (root position, root rotation matrix, joint position / velocity), mean over the valid steps;
             # + the ACP contact BCE
             e = wm_state_error(S_hat, unflatten_state(s1), nominal)  # (B, k)
-            bce = F.binary_cross_entropy_with_logits(logits, contact, reduction="none").sum(-1) if self.wm_contact_loss else torch.zeros_like(e)  # (sdf mode: the contact is computed from the predicted state, no head loss)
+            bce = F.binary_cross_entropy_with_logits(logits, contact, reduction="none").sum(-1) if self.wm_contact_loss else torch.zeros_like(e)
             return ((e + CONTACT_LOSS_WEIGHT * bce) * mask).sum() / mask.sum().clamp(min=1.0), (e[:, -1], (bce * mask).sum() / s1.shape[0])
 
         def _reward_term(S, qd0, f, phase, origin, a, a_prev, a_prev2, xi, logits, lp_hist, ep0, planned, eta_rew, H, fk=None):
@@ -685,14 +675,12 @@ class ACPRunner:
             return mdp.policy_obs(o_hist, tscan, t27, goal_noisy)
 
         def _step_wm(S, fk, a, a_prev, xi_n, cmd=None, contact0=None, z=None):
-            """One world-model step from ``S`` (``fk``: its ``kin.forward_all``) on the raw policy action. Returns the action, the predicted state, ITS ``kin.forward_all``
-            (the next step's ``fk``; the sdf contact needs it anyway), the contact logits, the hard joint-limit violation (and next visual latent ``z1`` when ``has_depth``)."""
+            """One world-model step from ``S`` (``fk``: its ``kin.forward_all``) on the raw policy action. Returns the action, the predicted state, ITS ``kin.forward_all``,
+            the contact logits, the hard joint-limit violation (and next visual latent ``z1`` when ``has_depth``)."""
             ctx = _ctx(S, a, a_prev, xi_n, cmd, contact0, fk) if self.wm_contact_spec else _ctx(S, a, a_prev, xi_n, fk=fk)
             S1, logits, z1 = wm.step(S, mdp.pad(a), xi_n, ctx, z)
             hard = mdp.joint_violation(S1[4])[1]  # fraction of the predicted joint positions beyond the hard range
             fk1 = kin.forward_all(*S1)
-            if self.sdf is not None:  # sdf mode: the logits of the contact probabilities are -(d_b - d_on_b) / tau of the predicted state (replaces the head's output)
-                logits = self.sdf.logits(self.sdf.distance(fk1[0][:, :NUM_CONTACT], fk1[1][:, :NUM_CONTACT]))
             return (a, S1, fk1, logits, hard, z1) if self.has_depth else (a, S1, fk1, logits, hard)
 
         def _fk_all(S):
@@ -949,15 +937,7 @@ class ACPRunner:
     def contact_measurement(self, link_pos: torch.Tensor, fresh: torch.Tensor, link_rot: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Contact of the 9 links at the current state s_t (the window of substeps that led to it): the |F_z| maximum over the window
         (``c_meas``) and the world position of the contact (the contact point of the strongest contact, measured by the solver; a body
-        without a contact point at the last substep keeps its last one, and a reset env starts with the link origins ``link_pos``).
-        In the "sdf" mode (needs ``link_rot``) the first return value is the contact indicator ``d_b < d_on_b`` of the state times 2 (it exceeds the 1 N threshold of
-        ``label_episode`` exactly where the body is in contact) and the position is the terrain point closest to the nearest sphere of a body in contact."""
-        if self.sdf is not None:
-            d, pt = self.sdf.distance(link_pos, link_rot, with_point=True)
-            flag = self.sdf.flags(d)
-            self.last_contact_pos = torch.where(fresh.view(-1, 1, 1), link_pos, self.last_contact_pos)
-            self.last_contact_pos = torch.where(flag.unsqueeze(-1), pt, self.last_contact_pos)
-            return 2.0 * flag.float(), self.last_contact_pos.clone()
+        without a contact point at the last substep keeps its last one, and a reset env starts with the link origins ``link_pos``)."""
         term = self.unwrapped.command_manager.get_term("acp_reference_contacts")
         force_z = term.contact_sensor.data.force_history[:, term.contact_sensor_ids, :, 2].abs().amax(-1)
         points = self.unwrapped.scene["acp_contact_points"].data

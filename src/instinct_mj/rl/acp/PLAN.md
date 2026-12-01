@@ -14,7 +14,7 @@ rollouts) for the tracker; the contact planner stays supervised (it never used P
 | Tracker / critics | MLP 512-256-128 ELU; critic inputs 353 (reference) / 298 (goal-reaching) |
 | Planner | Table S3, 786,993 params (our layer sum matches exactly), 17x11 scan of 3-D points, 1.6x1.0 m |
 | Planner loss | Eq. 1-2: Gaussian soft target (sigma 0.1 m) masked CE + occupancy BCE; Adam 1e-4; 10 updates / iteration, 4096 samples, 8 sub-batches, min 1000 entries |
-| Hindsight labels | Fz > 1 N (v1 code: the same SDF distance criterion as the env's c^meas, see "SDF contact"), drop segments < 10 steps, next onset within 75 steps, footprint [-0.8,0.8]x[-0.5,0.5], success-only episodes |
+| Hindsight labels | |F_z| > 1 N (MuJoCo contact sensor), drop segments < 10 steps, next onset within 75 steps, footprint [-0.8,0.8]x[-0.5,0.5], success-only episodes |
 | Goal command | d_xy / max(|d_xy|, r) (r = 0.3 ref / 0.5 goal-reaching) + wrapped heading; ref target 0.5-1.5 s ahead |
 | Rewards | Table 3 (weights, kernels sigma_p 0.5, sigma_r 1, sigma_v 1, sigma_w 3, sigma_q 2, sigma_qd 10, sigma_c 1) |
 | Curricula | Paper: Stage 1 CSI (phase 0.9 -> -0.05 on reaching 0.99, +0.05 else, clip [0, 0.99]); Stage 2 uniform phase. **Stage 1 now uses the supermimic_vibed reset bins instead of ACP CSI (2026-11-09, `run_stage1.sh` default `RESET_SAMPLING=bins`, `bins_v2=False`, `bins_difficulty_k=0`); CSI remains available with `RESET_SAMPLING=csi`**; Stage 3 starts at phase 0 and has the 10-level terrain curriculum, EMA 0.2, promote s > 0.5, demote > 1.0 m |
@@ -40,7 +40,7 @@ rollouts) for the tracker; the contact planner stays supervised (it never used P
 | PPO element (paper) | SuperMimic equivalent here |
 |---|---|
 | Rollout 24 steps, 5 epochs x 8 minibatches | collect -> k-step world-model fit -> H = 32 step BPTT actor update + GAE(lambda) critic |
-| Rewards from the simulator | the same Table 3 terms computed analytically on imagined states (FK); contact-label and slippage terms use the soft sphere-SDF contact of the predicted state (`contact_detect="sdf"`; "force_head": the world model's 9-body contact head) |
+| Rewards from the simulator | the same Table 3 terms computed analytically on imagined states (FK); contact-label and slippage terms use the world model's 9-body contact head (trained with BCE against the env's |F_z| > 1 N) |
 | Dual critics Vm / Vfs, separate advantage normalization | two critics on the same imagined batch, routed by env type; returns normalized per regime |
 | 500-iteration warm-up of Vfs | Vfs trained, goal-reaching starts excluded from the actor loss for the first 500 iterations |
 | Entropy / KL-adaptive lr | exploration noise during collection, constant lr (the official supermimic has no lr schedule) |
@@ -101,49 +101,9 @@ Final v1 configuration (every deviation from the paper or from SuperMimic with i
 - **Known gaps**: Stage 2 starts raising eta_obs while the planner has had only ~1000 updates (no warm-up / metric gate yet); the Stage 1 reference contact segments of feet / hands
   may be 4 frames while the hindsight labels need 10 steps (Table S5); the Stage 3 goal imagination does not stop at the 15 s goal episode end.
 
-## SDF contact (`contact_detect`, 2026-11-08)
+## SDF contact (`contact_detect="sdf"`, removed 2026-12-01)
 
-Replaces "env: contact force > 1 N / imagination: learned contact head" by ONE differentiable function used by both (`rl/acp/sdf_contact.py`, `body_spheres.py`):
-`d_b = min over the collision capsules / spheres i of b, and over the points of the capsule axis, of (SDF_terrain(point) - r_i)` (EXACT, see "P1-7" below); env / evaluation `c^meas_b = d_b < d_on_b`; imagination `c_b = sigmoid(-(max(d_b, 0) - d_on_b) / tau)`,
-d_on = 2 mm, tau = 1 mm (`sdf_tau`). Switch: env cfg `contact_detect` (default "sdf") = agent `contact_detect` (must be equal, checked), "force_head" keeps the old behaviour.
-
-- **Bodies**: the nine contact links; spheres = the collision geoms owned by exactly that link (what the contact sensor matches): convex mesh hulls of the authors' model (knee, pelvis, elbow, the two wrist_yaw hulls) and the 7 foot capsules.
-  Offline greedy cover of dense surface samples by near-inscribed spheres (`scripts/acp/fit_body_spheres.py` -> `body_spheres.npz`, 375 spheres). Errors (mm): see the table in the report; the spheres never exceed the hull by more than 0.5 mm.
-- **Terrain SDF**: analytic box / cylinder / capsule / sphere / plane of the primitive geoms of the compiled model's `terrain` body (world pose incl. the tile translation; any orientation), bucketed in a 2 m xy grid
-  (each geom in the cells its bounding box + the reach of the body touches, K <= 44 geoms per cell, 1-3 usually); a body looks up the cell of its link origin. Terrains made of meshes (datasets without `geoms.yaml`) are not supported (use "force_head").
-  Gradient: the SDF gradient (unit normal) via a custom autograd Function (no (batch x spheres x geoms) tensors kept for the backward pass).
-- **Thresholds** `D_ON` = 3 mm for all nine bodies (`sdf_contact.D_ON`). Basis: d_b of the simulated robot (checkpoint `/tmp/acp_eval_v1/new10k`, 256 envs x 600 steps, v3_train10, simplified collision) at the steps where the sensor measures |F_z| > 1 N
-  (max over the 4 substeps): median -0.6 .. -0.0 mm, p90 <= 0.7 mm (elbow 0.5, pelvis n/a), p95 <= 1.4 mm, p99 3.6-5.1 mm; accuracy-maximal threshold per body 0.5-1.5 mm; with 3 mm the agreement with the measured 1 N flag is 0.984 over all bodies / 0.955-0.992 per body (feet 0.955-0.959,
-  F1 0.97). The reference labels of the data to be trained on have the body within <= 1 mm of the surface in contact frames (v3_train11), so d_on is not widened for old data whose labelled contacts hover 1-2 cm (on v3_train10 the best threshold would be 15-23 mm; agreement of the labels with 3 mm: see the report). Statistics on v3_train11: rerun `calibrate_contact_sdf reference` once it exists.
-- **Where used**: env `measured_contact_flags` (`track_contact_label`, Stage 3 foot / slippage terms, `ACPSimReader.contact()` -> buffer / eval), imagination `step_wm` (the logits of the contact probabilities are `-(d_b - d_on)/tau` of the predicted state
-  -> `reward` / Stage 3 / wmres cut as before), Stage 2 hindsight labels (`contact_measurement`: indicator x 2 > the 1 N threshold of `label_episode`; the contact position is the terrain point closest to the nearest sphere of a body in contact).
-  Deviation from the paper (Fz > 1 N) for the labels: the planner must predict the contact the tracker is rewarded for; with the distance criterion label, reward and reference sidecar measure the same thing. The stored `contact` of the buffer is the hard flag.
-- **World model**: still predicts the state only; the contact head runs but its bce loss is off (`wm_contact_loss` None -> False in "sdf", log `bce` = 0); `wm_contact_feedback` must be False.
-- `StumbleHead` (Stage 3) and the observations keep their inputs; `geo_contact.py` (ray clearance) is unchanged and must be off with "sdf".
-
-### P1-7: exact capsule distance, recalibrated d_on / tau, one-sided soft contact (2026-11-08, Codex review 2)
-
-- **Robot side exact.** The simplified v3 model has only capsules (39) and spheres (6) on the contact links. `body_spheres.segments()` returns them as segments (A, B, r) in the link frame (a sphere = degenerate segment); `SdfContact.distance` evaluates, per terrain primitive of the cell,
-  the minimum over t in [0, 1] of the signed distance of the primitive along the segment. The SDF of every convex primitive (box, cylinder, capsule, sphere, plane) is convex, hence so is its restriction to the segment: golden-section search, 24 iterations
-  (<= 5 um of position), then the min over the geoms of the cell. Gradient: the unit normal at the minimizer, split between the end points as (1-t), t (envelope theorem; custom autograd Function, nothing stored). The 64-sphere foot cover with its 5.0 / 5.8 mm error is gone: the robot-side error is 0
-  (`tests/test_acp_sdf_contact.py` compares against a 4001-point dense scan and checks the gradient). Meshes (non-simplified model only) still use the fitted spheres, as degenerate segments. The same function serves env, imagination and hindsight (`with_point`: the minimizer's terrain point).
-- **Warp kernel.** The PyTorch golden-section search was bound by kernel launches (28.4 ms forward / 29.0 ms forward+backward at 2048 envs, 9 bodies, 45 capsules; 32 calls per policy update = ~0.9 s of the 1.86 s iteration). It now runs in NVIDIA Warp (`sdf_contact.py`): one thread per (capsule segment, geom of the cell) pair with the 24 golden-section iterations in registers (the same bracket / probe scheme and SDF formulas as before), a torch `min` over the cell's geoms, and a second per-segment kernel with the analytic unit normal (SDF gradient) of the chosen geom at the minimizer; zero-copy `wp.from_torch`, launched on torch's current stream, no host sync, the launching function is behind `torch.compiler.disable` (a clean graph break inside the compiled `_step_wm`). The envelope-theorem autograd Function is unchanged. Agreement with the replaced torch version (kept as the reference in `tests/test_acp_sdf_warp.py`): d within 1.2e-6 m, x* within ~1e-4 m, normals within 1e-6. Timings (RTX 3090, 2048 envs, Stage 1 launcher config, `/tmp/acp_prof/prof_iter.py`): `SdfContact.distance` 28.4 / 29.0 ms (forward / forward+backward) -> 0.6 / 1.0 ms (the pair kernel itself ~0.6 ms even with 41 geoms in the cell; the rest is torch glue); one training iteration 1862 ms (0.54 it/s) -> 912 ms (1.10 it/s), against 845 ms (1.18 it/s) with a trivial distance (measured while another job shared the GPU).
-- **Calibration** (checkpoint `/tmp/acp_eval_v1/new10k`, 256 envs x 500 steps on `v3_final`, simplified collision, exact distance; label = sensor |F_z| > 1 N over the 4 substeps; `calibrate_contact_sdf rollout`). Hard threshold, F1 / precision / recall (acc over all bodies 0.988 / 0.988 / 0.987 / 0.986 at 1 / 1.5 / 2 / 3 mm):
-
-  | body | 1 mm | 2 mm (chosen) | 3 mm (old) |
-  |---|---|---|---|
-  | knee L/R | .922/.923 (P .90 R .95) | .915/.916 (P .87 R .97) | .904/.907 (P .84 R .98) |
-  | foot L/R | .970/.968 (P .97 R .97) | .970/.967 (P .96 R .98) | .966/.963 (P .94 R .99) |
-  | hand L/R | .947/.941 | .943/.937 (R .98) | .937/.930 |
-  | elbow L/R | .870/.929 | .841/.903 (R .985) | .826/.877 |
-  | pelvis (9 positives only) | .64 | .67 | .64 |
-
-  Foot d_b at force steps: q50 -0.6 mm, q95 0.3-0.4 mm, q99 3.3 mm. **d_on = 2 mm for all nine bodies** (was 3): within 0.01 F1 of the 1 mm optimum for every body, recall >= 0.97 (the force sensor also fires on grazing), and still 1 mm above the <= 1 mm gap of the labelled contacts of the repaired
-  data (v3_train11). The old 3 mm was chosen with the 5-6 mm foot sphere error in mind; with the exact distance it only adds false positives.
-- **Soft contact, one-sided.** `p = sigmoid(-(max(d, 0) - d_on) / tau)`: below the surface (d < 0) p is flat, so the gradient is exactly 0 and the Table 3 contact terms (ref = 1: reward grows with p) no longer pay for penetration (the old `sigmoid((3 mm - d) / 5 mm)` was .65 at the surface and
-  reached .95 only 12 mm inside). tau 5 -> 1 mm: p = .88 at the surface, .73 at 1 mm, .5 at d_on, .12 at 4 mm, .02 at 6 mm, so the gradient lives in the 0-6 mm band above the surface and the saturation (the allowed gap of the data, <= 1 mm) is reached; Stage 3 `contact * contact_prev`
-  is .77 instead of .38 at the surface. Cost: a body already inside the terrain gets no gradient to lift it (ref = 0) or to sink it (ref = 1); the simulator's penalty depth is sub-mm (q50 -0.6 mm at force steps) and the reset rejects > 1 cm penetration, so this is accepted. Test: `test_soft_contact_is_one_sided`.
-  The hard flag / soft value are the same function in env and imagination; the (since removed) `check_mdp_parity --dr` found 0 flag mismatches on the real states.
+The former `contact_detect="sdf"` branch (replacing MuJoCo |F_z| > 1 N and the world model's contact head with a 9-body SDF distance criterion `d_b < d_on_b`) and `calibrate_contact_sdf.py` have been removed. The nine contact bodies always use MuJoCo's real contact sensor (`|F_z| > 1 N`) in the env / hindsight labels and the world model's contact head in imagination. `rl/acp/sdf_contact.py` now keeps only the Warp capsule-to-terrain SDF (`get_violation_sdf`) used for `contact_violation` (`torso_link` reference clearance and imagination mirror).
 
 ### P1-10: Stage 2 / 3 env reward follows eta_rew and the planner (2026-11-08)
 
@@ -213,9 +173,9 @@ stalled at the wall. The launchers (`run_stage{1,2,3}.sh`) now follow supermimic
   0.05 m std floor of the scan entries but no longer clip the normalized values to +-8 (every entry, as `clip_all`). There it is a plain
   `RunningNorm`; the clip saturated ~26 % of the 32-step author vault rollouts (max 23 sigma) and zeroed their gradients. Older checkpoints load
   (the `clip_mask` / `clip` buffers are dropped).
-- **Contact predicted by the world model** (`contact_detect force_head`, the default of the env cfg and the runner; `wm_contact_loss True`): c^meas is the contact
+- **Contact predicted by the world model** (`wm_contact_loss True`): c^meas is the contact
   sensor's |F_z| > 1 N (env, hindsight labels, evaluation), the imagination's contact is the world model's contact head (BCE against c^meas), as the ACP
-  authors' SuperMimic. The "sdf" mode stays available (soft contact sigmoid(-(max(d, 0) - d_on) / 0.001), one-sided, as before).
+  authors' SuperMimic. (The former `"sdf"` mode was removed on 2026-12-01.)
 - World model: the pelvis height is the first context input (both reference implementations keep the root height); buffer 1000 steps; the imagination
   steps the world model on the raw policy action (no +-20 clamp) and keeps the predicted state (no joint projection).
 - Regularizers stay as Table 3: `contact_acc` = min(1e4, sum_b |p''_b|), `dof_pos_limits` = min(30, sum_j excess) (the paper gives these caps).

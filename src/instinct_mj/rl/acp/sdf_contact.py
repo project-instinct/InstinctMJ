@@ -1,11 +1,15 @@
-"""Signed-distance contact of the nine ACP contact bodies (``contact_detect = "sdf"``): one differentiable function for the environment and the imagination.
+"""Exact capsule-to-terrain signed distance for the ``contact_violation`` termination (``VIOLATION_LINKS``: ``torso_link``).
 
     d_b = min_i min_{t in [0,1]} ( SDF_terrain(p_b + R_b (a_i + t (b_i - a_i))) - r_i )   (capsule i of body b: the collision capsules / spheres of the model, EXACT, ``body_spheres.segments``)
-    c^meas_b = [ d_b < d_on_b ]                                (environment and evaluation, hard)
-    c_b      = sigmoid( -(max(d_b, d_floor) - d_on_b) / tau )   (imagination, soft, one-sided: flat below the surface, so penetration is not rewarded)
+
+Used for:
+- Real env ``body_contact_violation``: checks whether the reference torso is > ``VIOLATION_REF_CLEARANCE`` (5 cm) from the terrain so get-up / crawl frames are not treated as violations.
+- World-model imagination ``contact_violation``: exact torso-terrain distance against ``VIOLATION_D`` (2 mm) with hazard ``sigmoid((VIOLATION_D - d) / VIOLATION_TAU)``.
+
+The nine ACP contact bodies always use MuJoCo's real contact force sensor (|F_z| > 1 N) in the env and the world model's learned contact head in imagination.
 
 The SDF of every terrain primitive is convex, hence so is its restriction to a segment: the minimum over the segment is found by a golden-section search (error of micrometres), not by a sphere
-discretisation (which missed up to 5.8 mm on the feet). Only mesh collision geoms (``simplified_collision=False``) still use fitted spheres.
+discretisation. Only mesh collision geoms (``simplified_collision=False``) still use fitted spheres.
 
 The terrain SDF is analytic: the primitive geoms of the terrain body of the compiled model (box, cylinder, capsule, sphere, plane; any orientation; world pose
 including the tile translation, so the same function serves every env and every tile of the arena). The geoms are bucketed in a uniform xy grid
@@ -13,8 +17,8 @@ including the tile translation, so the same function serves every env and every 
 evaluates only the K geoms of that cell. The gradient w.r.t. the capsule end points is the analytic SDF gradient at the minimizer (envelope theorem), kept as a custom autograd Function
 so that nothing but the (segments, 3) normal and the (segments,) parameter is stored for the backward pass.
 
-The search runs in a NVIDIA Warp kernel, one thread per (segment, geom of the cell) pair with the 24 golden-section iterations in registers (the torch version was bound by kernel launches: ~28 ms
-per call at 2048 envs); a second kernel evaluates the analytic unit normal of the chosen geom at the minimizer. Both launch on torch's current CUDA stream, without host synchronisation.
+The search runs in a NVIDIA Warp kernel, one thread per (segment, geom of the cell) pair with the 24 golden-section iterations in registers; a second kernel evaluates the analytic unit normal
+of the chosen geom at the minimizer. Both launch on torch's current CUDA stream, without host synchronisation.
 """
 
 from __future__ import annotations
@@ -25,7 +29,6 @@ import torch
 import warp as wp
 
 from . import body_spheres
-from .planner import CONTACT_LINKS
 
 wp.init()  # idempotent
 
@@ -34,17 +37,13 @@ PAD_KIND = -1
 _KINDS = {int(mujoco.mjtGeom.mjGEOM_PLANE): 0, int(mujoco.mjtGeom.mjGEOM_SPHERE): 1, int(mujoco.mjtGeom.mjGEOM_CAPSULE): 2, int(mujoco.mjtGeom.mjGEOM_CYLINDER): 4, int(mujoco.mjtGeom.mjGEOM_BOX): 6}
 PLANE, SPHERE, CAPSULE, CYLINDER, BOX = 0, 1, 2, 4, 6
 
-# Per-body "on" distance [m] (``CONTACT_LINKS`` order), see PLAN.md ("SDF contact"): chosen from the distance distribution of the simulated contacts (|F_z| > 1 N) and the reference labels.
-D_ON = (0.002,) * 9
 # Bodies that must never touch the terrain (``contact_violation``): the torso with the head (the G1 has no head link). The imagination ends an episode where their distance
-# is below VIOLATION_D (the d_on of the contact links, ~ the env's 1 N), with the hazard sigmoid((VIOLATION_D - d) / VIOLATION_TAU).
+# is below VIOLATION_D (~ the env's 1 N contact force), with the hazard sigmoid((VIOLATION_D - d) / VIOLATION_TAU).
 VIOLATION_LINKS = ("torso_link",)
 VIOLATION_D = 0.002  # m
 VIOLATION_TAU = 0.002  # m
 # Only a contact the reference does not have is a violation: the reference torso must be further than this from the terrain (get-up / crawl frames lie on it).
 VIOLATION_REF_CLEARANCE = 0.05  # m
-TAU = 0.001  # m, temperature of the soft contact (recalibrated: p = .88 at the surface, .5 at d_on, .02 at 6 mm; see PLAN.md "SDF contact")
-D_FLOOR = 0.0  # m, the soft contact does not distinguish depths below the surface (see ``SdfContact.logits``)
 
 
 _ITERS = 24
@@ -225,7 +224,7 @@ class TerrainGrid:
         ids = [g for g in np.nonzero(model.geom_bodyid == bid)[0] if model.geom_contype[g] or model.geom_conaffinity[g]]
         bad = sorted({mujoco.mjtGeom(model.geom_type[g]).name for g in ids if int(model.geom_type[g]) not in _KINDS})
         if bad:
-            raise NotImplementedError(f"the SDF contact supports box / cylinder / capsule / sphere / plane terrain geoms, found {bad} (mesh terrains, e.g. the datasets without geoms.yaml: use contact_detect='force_head')")
+            raise NotImplementedError(f"the terrain SDF supports box / cylinder / capsule / sphere / plane terrain geoms, found {bad}")
         G = len(ids)
         pos = data.geom_xpos[ids].copy()
         rot = data.geom_xmat[ids].reshape(G, 3, 3).copy()
@@ -345,10 +344,16 @@ def _seg_min_diff(A: torch.Tensor, Bq: torch.Tensor, grid: TerrainGrid, cell: to
 
 
 class SdfContact:
-    """Exact capsule-SDF contact of the nine contact bodies against the terrain of a compiled model (see the module docstring)."""
+    """Exact capsule-SDF distance of the configured links against the primitive terrain of a compiled model (used for ``contact_violation``)."""
 
-    def __init__(self, terrain_model: mujoco.MjModel, device: str, d_on=D_ON, tau: float = TAU, segments: dict | None = None, simplified: bool = True, d_floor: float = D_FLOOR,
-                 links: tuple[str, ...] = CONTACT_LINKS):
+    def __init__(
+        self,
+        terrain_model: mujoco.MjModel,
+        device: str,
+        segments: dict | None = None,
+        simplified: bool = True,
+        links: tuple[str, ...] = VIOLATION_LINKS,
+    ):
         segments = segments if segments is not None else body_spheres.segments(simplified, links=links)
         t = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=device)  # noqa: E731
         self.seg_a = torch.cat([t(segments[k][0]) for k in links])  # (S, 3), link frame
@@ -360,14 +365,11 @@ class SdfContact:
         self.owner = torch.repeat_interleave(torch.arange(len(sizes), device=device), torch.tensor(sizes, device=device))
         ends = np.cumsum([0] + sizes)
         self.bounds = [(int(ends[i]), int(ends[i + 1])) for i in range(len(sizes))]
-        self.d_on = torch.as_tensor(d_on, dtype=torch.float32, device=device)
-        self.tau = tau
-        self.d_floor = d_floor
         self.device = device
 
     def distance(self, bp: torch.Tensor, bR: torch.Tensor, with_point: bool = False):
-        """d_b (B, 9) for the link poses bp (B, 9, 3), bR (B, 9, 3, 3) in the world frame; differentiable w.r.t. both. ``with_point``: also the closest terrain point
-        of the nearest capsule (B, 9, 3) (no gradient). All capsules of all bodies are evaluated as one flat batch, each against the geoms of the cell of its body."""
+        """d_b (B, L) for the link poses bp (B, L, 3), bR (B, L, 3, 3) in the world frame; differentiable w.r.t. both. ``with_point``: also the closest terrain point
+        of the nearest capsule (B, L, 3) (no gradient). All capsules of all bodies are evaluated as one flat batch, each against the geoms of the cell of its body."""
         B = bp.shape[0]
         owner = self.owner
         A = bp[:, owner] + torch.einsum("bsij,sj->bsi", bR[:, owner], self.seg_a)  # (B, S, 3)
@@ -398,40 +400,16 @@ class SdfContact:
             return d, g, x
         return _seg_min_diff(A, Bq, self.grid, cell), None, None
 
-    def logits(self, d: torch.Tensor, tau: float | None = None) -> torch.Tensor:
-        """Logit of the soft contact probability. One-sided: the distance is floored at ``d_floor`` (default 0 = the surface), so below it the probability is flat and its gradient is zero: the
-        surrogate does not keep paying for penetration (a sigmoid of the raw distance would, e.g. p = .65 at the surface, .95 only 12 mm inside)."""
-        return -(d.clamp(min=self.d_floor) - self.d_on) / (self.tau if tau is None else tau)
-
-    def flags(self, d: torch.Tensor) -> torch.Tensor:
-        return d < self.d_on
-
-
-def get_sdf_contact(env, tau: float | None = None) -> SdfContact:
-    """The SDF contact of a live env (built once, cached on the unwrapped env): the terrain geoms of its compiled model, the fitted body spheres."""
-    env = env.unwrapped
-    if getattr(env, "_acp_sdf_contact", None) is None:
-        env._acp_sdf_contact = SdfContact(env.sim.mj_model, str(env.device), simplified=bool(getattr(env.cfg, "simplified_collision", False)))
-    if tau is not None:
-        env._acp_sdf_contact.tau = tau
-    return env._acp_sdf_contact
-
 
 def get_violation_sdf(env) -> SdfContact:
     """The exact terrain distance of the bodies that must never touch the terrain (``VIOLATION_LINKS``: the torso, which carries the head), built once per env:
-    the imagination's mirror of the ``contact_violation`` termination."""
+    the reference clearance filter and imagination mirror of the ``contact_violation`` termination."""
     env = env.unwrapped
     if getattr(env, "_acp_violation_sdf", None) is None:
-        env._acp_violation_sdf = SdfContact(env.sim.mj_model, str(env.device), d_on=(VIOLATION_D,) * len(VIOLATION_LINKS), simplified=bool(getattr(env.cfg, "simplified_collision", False)),
-                                            links=VIOLATION_LINKS)
+        env._acp_violation_sdf = SdfContact(
+            env.sim.mj_model,
+            str(env.device),
+            simplified=bool(getattr(env.cfg, "simplified_collision", False)),
+            links=VIOLATION_LINKS,
+        )
     return env._acp_violation_sdf
-
-
-def env_contact_distance(env, contact_body_ids, with_point: bool = False):
-    """d_b (N, 9) of the live env's robot from its current link poses."""
-    from mjlab.utils.lab_api.math import matrix_from_quat
-
-    robot = env.scene["robot"]
-    bp = robot.data.body_link_pos_w[:, contact_body_ids]
-    bR = matrix_from_quat(robot.data.body_link_quat_w[:, contact_body_ids])
-    return get_sdf_contact(env).distance(bp, bR, with_point)

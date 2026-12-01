@@ -21,13 +21,8 @@ if TYPE_CHECKING:
 
 
 def measured_contact_flags(env: ManagerBasedRlEnv, command_name: str, force_threshold: float = 1.0) -> torch.Tensor:
-    """c_meas_b, (N, 9) bool. ``env.cfg.contact_detect == "sdf"`` (default): the signed distance of the sphere approximation of the body to the terrain is below
-    ``d_on_b`` (``rl/acp/sdf_contact.py``), the same function the imagination relaxes; ``"force_head"``: max over the sensor history window of |F_z| > threshold."""
+    """c_meas_b, (N, 9) bool: max over the contact sensor history window of |F_z| > threshold."""
     term: AcpReferenceContacts = env.command_manager.get_term(command_name)
-    if getattr(env.cfg, "contact_detect", "force_head") == "sdf":
-        from instinct_mj.rl.acp.sdf_contact import env_contact_distance, get_sdf_contact
-
-        return get_sdf_contact(env).flags(env_contact_distance(env, term.contact_body_ids))
     force_z = term.contact_sensor.data.force_history[:, term.contact_sensor_ids, :, 2]  # (N, 9, H)
     return force_z.abs().amax(dim=-1) > force_threshold
 

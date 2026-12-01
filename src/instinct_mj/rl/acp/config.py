@@ -98,20 +98,12 @@ class ACPRunnerCfg:
     action_noise: float = 0.1
     """Gaussian exploration noise of the real-env collection, as zita-ch/supermimic_vibed: std ``action_noise`` x alpha_j [rad] on the joint target, alpha_j the per-joint
     SuperMimic action scale 0.25 * effort / (armature * (20 pi)^2) (``runner.sm_action_scale``: 0.35-0.55 rad; 0.1 -> 0.035-0.055 rad) (default 0.1)."""
-    contact_detect: str = "force_head"
-    """Contact decision of the nine contact bodies, shared by the environment and the imagination (must equal the env cfg's ``contact_detect``). "force_head" (default, the ACP
-    authors' SuperMimic): the env's |F_z| > 1 N and the world model's learned contact head (BCE against it, ``wm_contact_loss``). "sdf": the signed
-    distance d_b of the (exact capsule) collision geometry of each body to the terrain primitives (``sdf_contact.py``); the env decides ``d_b < d_on_b``, the imagination computes d_b from the
-    predicted state by forward kinematics and uses ``sigmoid(-(max(d_b, 0) - d_on_b) / sdf_tau)``; the Stage 2 hindsight labels use the same decision."""
     wm_scan: str = "planner"
     """Height scan of the world model and the critics (privileged; the actor and the planner keep the paper's 9 x 7 / 17 x 11): "planner" (default) = the 17 x 11 scan of the planner
     (x +-0.8 m, y +-0.5 m, 0.1 m, centred on the pelvis, true pose; 187 values), "wide" = 31 x 15 points at 0.05 m, 0 .. 1.5 m ahead of the pelvis and +-0.35 m (the open-source
     reproduction's CRITIC_SCAN; 465 values). "wide" sees nothing behind the pelvis, where 37 % of the labelled contacts of v3_final are (see PLAN.md "World-model / critic scan")."""
-    sdf_tau: float = 0.001
-    """Temperature [m] of the imagined soft contact in the "sdf" mode (0.001: p = .88 at the surface, .5 at d_on = 2 mm; the soft contact is one-sided, flat below the surface)."""
-    wm_contact_loss: bool | None = None
-    """Train the world model's contact head (BCE against the stored c^meas, log ``wm/contact_bce``). None (default): on for contact_detect "force_head", off for "sdf" (the world model
-    predicts states only; the contact is computed from the predicted state)."""
+    wm_contact_loss: bool = True
+    """Train the world model's contact head (BCE against the measured |F_z| > 1 N contact flag c^meas, log ``wm/contact_bce``)."""
     geo_contact: bool = False
     """Imagination: the contact probabilities of the nine links in the rewards (track_contact_label, ...) come from the geometry of the robot state and the terrain
     (``geo_contact.py``: exact ray-cast clearance of the link surface points, ``sigmoid(-(clearance - d0)/tau)``) instead of the world model's contact head, which
