@@ -96,8 +96,8 @@ class ACPStage3Buffer(ACPReplayBuffer):
 
     start_keys = ACPReplayBuffer.start_keys + ("tile", "contact_prev")
 
-    def __init__(self, T: int, N: int, device: str, is_goal: torch.Tensor):
-        super().__init__(T, N, device)
+    def __init__(self, T: int, N: int, device: str, is_goal: torch.Tensor, depth_spec=None):
+        super().__init__(T, N, device, depth_spec=depth_spec)
         self.data["tile"] = torch.zeros(T, N, dtype=torch.long, device=device)
         self.data["contact_prev"] = torch.zeros(T, N, NUM_CONTACT, device=device)
         self.data["stumble"] = torch.zeros(T, N, NUM_CONTACT, device=device)
@@ -161,7 +161,7 @@ class ACPStage3Runner(ACPRunner):
 
     def make_buffer(self) -> ACPStage3Buffer:
         c = self.cfg
-        return ACPStage3Buffer(c["buffer_steps"], self.N, self.device, self.is_goal)
+        return ACPStage3Buffer(c["buffer_steps"], self.N, self.device, self.is_goal, depth_spec=self.depth_spec)
 
     def make_replay(self) -> PartitionedReplay:
         c = self.cfg
@@ -293,6 +293,7 @@ class ACPStage3Runner(ACPRunner):
             odo_delay, odo_drift = s["odo_delay"], s["odo_drift"]
             no_ref = (torch.zeros(B, NUM_CONTACT, 3, device=self.device), torch.zeros(B, NUM_CONTACT, dtype=torch.bool, device=self.device))
             use_all = torch.ones(B, dtype=torch.bool, device=self.device)
+            z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
         Ss, As, Aps, Aps2, Ls, Pw, Pb, Hard, Fks = [], [], [], [], [], [], [], [], []  # Fks: ``kin.forward_all`` of the states S_0 .. S_H
         wm_contact0 = s["wm_contact0"] if self.wm_contact_feedback else None
 
@@ -317,14 +318,20 @@ class ACPStage3Runner(ACPRunner):
                 break
             Aps.append(a_prev), Aps2.append(a_prev2)
             obs = self.assemble(o_hist, scan, *no_ref, goal_noisy, (use_all, ptgt))
-            a = self.ac.actor(self.pol_norm(obs))
+            a = self.actor_action(obs, z)
             step_args = (S, fk, a, a_prev, xi_n)
-            if self.wm_contact_spec:
-                step_args += (obs[:, TARGETS_SLICE].detach() if self.wm_ref_contacts else None, wm_contact0)
+            if self.has_depth:
+                step_args += (None, None, z)
+            elif self.wm_contact_spec:
+                step_args += (obs[:, self.targets_slice].detach() if self.wm_ref_contacts else None, wm_contact0)
             if c["checkpoint_imagination"] and torch.is_grad_enabled():
-                a, S, fk, logits, hard = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
+                step_out = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
             else:
-                a, S, fk, logits, hard = self.step_wm(*step_args)
+                step_out = self.step_wm(*step_args)
+            if self.has_depth:
+                a, S, fk, logits, hard, z = step_out
+            else:
+                a, S, fk, logits, hard = step_out
             if self.wm_contact_feedback:
                 wm_contact0 = torch.sigmoid(logits)
             a_prev2, a_prev = a_prev, a

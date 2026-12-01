@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .layout import PROPRIO_HIST_STEPS, PROPRIO_STEP_DIM
+
 # Height-scan grid: L=17 points along x by W=11 along y, spacing 0.1 m (1.6 x 1.0 m). Points are flattened y-major
 # (y outer, x inner), i.e. index = iy * SCAN_L + ix. The planner input uses the authors' deploy encoding
 # (x, y, z_enc) with z_enc = pelvis_z - hit_z - 0.5; ``points_physical`` gives z = hit_z - pelvis_z.
@@ -27,7 +29,7 @@ CONTACT_LINKS = (
 TRACK_EXTRA_LINKS = ("torso_link", "left_hip_roll_link", "right_hip_roll_link", "left_shoulder_roll_link", "right_shoulder_roll_link")
 TRACKED_LINKS = CONTACT_LINKS + TRACK_EXTRA_LINKS
 NUM_BODIES = len(CONTACT_BODIES)
-PROPRIO_DIM = 5 * (3 + 3 + 23 + 23 + 23)  # five-step history
+PROPRIO_DIM = PROPRIO_HIST_STEPS * PROPRIO_STEP_DIM
 GOAL_DIM = 3
 
 

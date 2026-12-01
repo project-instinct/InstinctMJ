@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from mjlab.viewer.viewer_config import ViewerConfig
 
 import instinct_mj.tasks.acp.acp_env_cfg as acp_cfg
+from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.tasks.acp.acp_stage3_env_cfg import AcpStage3EnvCfg, AcpStage3SceneCfg
 
 from .acp_tracking_cfg import _set_motion_terrain, apply_simplified_collision, make_scene_cfg
@@ -24,10 +25,11 @@ class G1AcpStage3V1EnvCfg(AcpStage3EnvCfg):
     """As in Stage 1 (v1 default: analytic collision primitives for the upper body, sidecar labels not relabelled)."""
 
     def __post_init__(self):
-        # only derived settings: the collision model of the robot / the reference kinematics and the dataset terrain
+        # only derived settings: the collision model of the robot / the reference kinematics, perception sensors and the dataset terrain
         if self.simplified_collision:
             apply_simplified_collision(self)
-            self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = True
+            self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        self.configure_perception()
         _set_motion_terrain(self)
 
 
@@ -51,4 +53,20 @@ class G1AcpStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg):
         self.commands[acp_cfg.GOAL_COMMAND].goal_env_fraction = 1.0
         for actuator in self.scene.entities["robot"].articulation.actuators:
             actuator.delay_max_lag = 0
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage3V1EnvCfg(G1AcpStage3V1EnvCfg):
+    """Stage 3 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'``)."""
+
+    tracker_perception: str = "both"
+    run_name: str = "g1AcpDepthStage3V1"
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg_PLAY):
+    """Evaluation for the depth-enabled ACP Stage 3 tracker."""
+
+    tracker_perception: str = "both"
+    run_name: str = "g1AcpDepthStage3V1_play"
 

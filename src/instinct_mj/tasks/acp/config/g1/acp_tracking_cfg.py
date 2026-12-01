@@ -1,3 +1,4 @@
+import math
 import os
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -12,12 +13,13 @@ import instinct_mj.tasks.acp.acp_env_cfg as acp_cfg
 import instinct_mj.tasks.acp.scene_cfg as scene_cfg
 from instinct_mj.tasks.acp.mdp.actuators import SharedDelayPdActuatorCfg
 from instinct_mj.tasks.acp.terrain_layout import CompactFiledTerrainGenerator
-from instinct_mj.assets.acp_g1 import get_acp_g1_spec, write_acp_g1_mjcf
+from instinct_mj.assets.acp_g1 import ACP_G1_WRIST_ARMATURE, ACP_G1_WRIST_EFFORT, get_acp_g1_spec, write_acp_g1_mjcf
 from instinct_mj.motion_reference import MotionSequence
 from instinct_mj.motion_reference.motion_files.terrain_motion import TerrainMotion
 from instinct_mj.motion_reference.motion_files.terrain_motion_cfg import TerrainMotionCfg as TerrainMotionCfgBase
 from instinct_mj.motion_reference.motion_reference_cfg import MotionReferenceManagerCfg
 from instinct_mj.motion_reference.utils import motion_interpolate_bilinear
+from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.rl.acp.planner import TRACKED_LINKS
 
 # NOTE: Change this if your local ACP motion dataset lives elsewhere. The folder holds the motion files, a
@@ -46,8 +48,15 @@ def _pd(joints: tuple[str, ...], kp: float, kd: float, effort_limit: float) -> S
 
 
 # Kinematics of the motion reference (forward kinematics of the contact links from the pelvis pose).
-ACP_G1_MJCF_PATH = write_acp_g1_mjcf()
+ACP_G1_MJCF_PATH = write_acp_g1_mjcf(articulated_wrists=ARTICULATED_WRISTS)
 
+
+def get_training_g1_spec():
+    return get_acp_g1_spec(articulated_wrists=ARTICULATED_WRISTS)
+
+
+# Optional arm/wrist actuator effort derating for guaranteed hardware headroom (default 1.0 = rated hardware limits).
+_ARM_EFFORT_SCALE = float(os.environ.get("ACP_ARM_EFFORT_SCALE", "1.0"))
 
 # PD gains (kp, kd) of the authors' deploy config; effort limits and armatures as the BeyondMimic G1 asset.
 acp_g1_actuator_cfgs: tuple[ActuatorCfg, ...] = (
@@ -58,8 +67,14 @@ acp_g1_actuator_cfgs: tuple[ActuatorCfg, ...] = (
     _pd((".*_ankle_pitch_joint", ".*_ankle_roll_joint"), 35.0, 0.8, 50.0),
     _pd(("waist_yaw_joint",), 88.0, 2.0, 88.0),
     _pd(("waist_roll_joint", "waist_pitch_joint"), 50.0, 1.0, 50.0),
-    _pd((".*_shoulder_pitch_joint",), 35.0, 0.8, 25.0),
-    _pd((".*_shoulder_roll_joint", ".*_shoulder_yaw_joint", ".*_elbow_joint"), 40.0, 1.0, 25.0),
+    _pd((".*_shoulder_pitch_joint",), 35.0, 0.8, 25.0 * _ARM_EFFORT_SCALE),
+    _pd((".*_shoulder_roll_joint", ".*_shoulder_yaw_joint", ".*_elbow_joint"), 40.0, 1.0, 25.0 * _ARM_EFFORT_SCALE),
+)
+_WRIST_NATURAL_FREQUENCY = 2 * math.pi * 10
+acp_g1_wrist_actuator_cfgs = tuple(
+    _pd((f".*_wrist_{axis}_joint",), inertia * _WRIST_NATURAL_FREQUENCY**2,
+        4 * inertia * _WRIST_NATURAL_FREQUENCY, ACP_G1_WRIST_EFFORT[axis] * _ARM_EFFORT_SCALE)
+    for axis, inertia in ACP_G1_WRIST_ARMATURE.items()
 )
 
 # Default pose (policy names); the root is the pelvis. The wrists are welded in this model (23 joints).
@@ -92,14 +107,14 @@ G1_CFG = EntityCfg(
 # (``label_contacts`` defaults to the meshes as well). Opt in only with sidecars labelled by ``label_contacts --simplified-collision``.
 def get_acp_g1_spec_simplified():
     """The spec of the simplified collision model (a named function, not a ``partial``: the env cfg is dumped to yaml by name)."""
-    return get_acp_g1_spec(simplified_collision=True)
+    return get_acp_g1_spec(simplified_collision=True, articulated_wrists=ARTICULATED_WRISTS)
 
 
 G1_CFG_SIMPLIFIED_COLLISION = deepcopy(G1_CFG)
 G1_CFG_SIMPLIFIED_COLLISION.spec_fn = get_acp_g1_spec_simplified
 # Same model as a flat MJCF for the analytic contact term of the world-model rollout (``GeometricContact`` reads the surface points of
 # the collision geoms from it; the forward kinematics is unchanged, only the collision primitives differ).
-ACP_G1_MJCF_PATH_SIMPLIFIED = write_acp_g1_mjcf(simplified_collision=True)
+ACP_G1_MJCF_PATH_SIMPLIFIED = write_acp_g1_mjcf(simplified_collision=True, articulated_wrists=ARTICULATED_WRISTS)
 
 
 def apply_simplified_collision(cfg) -> None:
@@ -177,10 +192,14 @@ motion_reference_cfg = MotionReferenceManagerCfg(
 
 def make_scene_cfg(scene_class: type, *, num_envs: int, env_spacing: float = 4.0, num_tiles: int = scene_cfg.NUM_TILES_PER_DATASET_TERRAIN):
     """The G1 scene: the robot, the ACP sensors with the G1 motion reference, the terrain of ``scene_cfg.make_acp_terrain``."""
+    robot = deepcopy(G1_CFG)
+    if ARTICULATED_WRISTS:
+        robot.spec_fn = get_training_g1_spec
+        robot.articulation.actuators += deepcopy(acp_g1_wrist_actuator_cfgs)
     return scene_class(
         num_envs=num_envs,
         env_spacing=env_spacing,
-        entities={"robot": deepcopy(G1_CFG)},
+        entities={"robot": robot},
         sensors=scene_cfg.make_acp_scene_sensors(motion_reference=deepcopy(motion_reference_cfg)),
         terrain=scene_cfg.make_acp_terrain(num_tiles),
     )
@@ -226,10 +245,11 @@ class G1AcpTrackV1EnvCfg(acp_cfg.AcpTrackEnvCfg):
     run_name: str = "g1AcpTrackV1"
 
     def __post_init__(self):
-        # only derived settings: the collision model of the robot / the reference kinematics and the dataset terrain
+        # only derived settings: the collision model of the robot / the reference kinematics, perception sensors and the dataset terrain
         if self.simplified_collision:
             apply_simplified_collision(self)
-            self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = True
+            self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        self.configure_perception()
         _set_motion_terrain(self)
 
 
@@ -272,3 +292,29 @@ class G1AcpTrackV1EnvCfg_PLAY(G1AcpTrackV1EnvCfg):
         for actuator in self.scene.entities["robot"].articulation.actuators:
             actuator.delay_max_lag = 0
         self.events["reset_robot"].params["randomize_velocity_range"] = {}
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthTrackV1EnvCfg(G1AcpTrackV1EnvCfg):
+    """Stage 1 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'`` pairs the 9 x 7
+    height scan with the 30 x 20 depth stack for overhangs / tunnels; pass ``--env.tracker-perception depth`` for depth-only)."""
+
+    scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=2048))
+    tracker_perception: str = "both"
+    run_name: str = "g1AcpDepthTrackV1"
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage2V1EnvCfg(G1AcpStage2V1EnvCfg):
+    """Stage 2 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'``)."""
+
+    tracker_perception: str = "both"
+    run_name: str = "g1AcpDepthStage2V1"
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthTrackV1EnvCfg_PLAY(G1AcpTrackV1EnvCfg_PLAY):
+    """Evaluation for the depth-enabled ACP Stage 1 / Stage 2 tracker."""
+
+    tracker_perception: str = "both"
+    run_name: str = "g1AcpDepthTrackV1_play"

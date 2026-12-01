@@ -5,8 +5,45 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from instinct_mj.rl import InstinctRlActorCriticCfg, InstinctRlNormalizerCfg, InstinctRlOnPolicyRunnerCfg
+from instinct_mj.rl import (
+    InstinctRlActorCriticCfg,
+    InstinctRlConv2dHeadCfg,
+    InstinctRlEncoderActorCriticCfg,
+    InstinctRlNormalizerCfg,
+    InstinctRlOnPolicyRunnerCfg,
+)
 from instinct_mj.rl.acp.config import ACPRunnerCfg
+
+
+@dataclass(kw_only=True)
+class AcpDepthEncoderConv2dCfg(InstinctRlConv2dHeadCfg):
+    """Compact Conv2d encoder for the tracker's multi-frame 20 x 30 depth stack ``(C, H, W) -> 64``."""
+
+    channels: list = field(default_factory=lambda: [16, 32])
+    kernel_sizes: list = field(default_factory=lambda: [3, 3])
+    strides: list = field(default_factory=lambda: [2, 2])
+    paddings: list = field(default_factory=lambda: [1, 1])
+    hidden_sizes: list = field(default_factory=lambda: [128])
+    nonlinearity: str = "ELU"
+    use_maxpool: bool = False
+    output_size: int = 64
+    component_names: list = field(default_factory=lambda: ["depth_image"])
+    takeout_input_components: bool = True
+
+
+@dataclass(kw_only=True)
+class AcpDepthEncoderConfigs:
+    depth_image: object = field(default_factory=AcpDepthEncoderConv2dCfg)
+
+
+@dataclass(kw_only=True)
+class AcpDepthPolicyCfg(InstinctRlEncoderActorCriticCfg):
+    init_noise_std: float = 1.0
+    actor_hidden_dims: tuple = (512, 256, 128)
+    critic_hidden_dims: tuple = (512, 256, 128)
+    activation: str = "elu"
+    encoder_configs: object = field(default_factory=AcpDepthEncoderConfigs)
+    critic_encoder_configs: object | None = None
 
 
 
@@ -77,4 +114,30 @@ class G1AcpStage2RunnerCfg(G1AcpTrackRunnerCfg):
 
 def g1_acp_stage2_instinct_rl_cfg() -> G1AcpStage2RunnerCfg:
     return G1AcpStage2RunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthTrackRunnerCfg(G1AcpTrackRunnerCfg):
+    """Stage 1 runner cfg with Conv2d depth encoder (supports both ``tracker_perception='both'`` and ``'depth'``)."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthTrackV1"
+
+
+def g1_acp_depth_track_instinct_rl_cfg() -> G1AcpDepthTrackRunnerCfg:
+    return G1AcpDepthTrackRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage2RunnerCfg(G1AcpStage2RunnerCfg):
+    """Stage 2 runner cfg with Conv2d depth encoder (supports both ``tracker_perception='both'`` and ``'depth'``)."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthStage2V1"
+
+
+def g1_acp_depth_stage2_instinct_rl_cfg() -> G1AcpDepthStage2RunnerCfg:
+    return G1AcpDepthStage2RunnerCfg()
 

@@ -36,9 +36,10 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
-from instinct_rl.utils.utils import get_subobs_size, store_code_state
+from instinct_rl.utils.utils import get_obs_slice, get_subobs_size, store_code_state
 from tensorboardX import SummaryWriter
 
+from instinct_mj.assets.acp_g1 import ACP_G1_WRIST_ARMATURE, ACP_G1_WRIST_EFFORT
 from instinct_mj.rl.supermimic import networks
 from instinct_mj.rl.supermimic.mdp import flatten_state, unflatten_state
 from instinct_mj.rl.supermimic.rotations import mat_to_quat
@@ -48,6 +49,7 @@ from instinct_mj.rl.supermimic.runner import CONTACT_LOSS_WEIGHT
 from instinct_mj.tasks.acp.mdp.commands import yaw_of_quat
 
 from .buffer import ACPReplayBuffer
+from .layout import PROPRIO_HIST_STEPS, flatten_proprio_history
 from .geo_contact import GeometricContact
 from .sdf_contact import get_sdf_contact
 from .mdp import ACT_DIM, NUM_J, ODO_HIST, POLICY_OBS_DIM, PROPRIO_DIM, SCAN_NX, SCAN_NY, TRACKER_X, TRACKER_Y, make_xi, planned_contact_error, split_xi_dyn, targets_to_world
@@ -62,9 +64,17 @@ from . import wm_features
 from . import wmres
 from .wm_contact_inputs import ContactInputWorldModel, ContactInputs
 from .optim import CapturedUpdate, MuonAdam, graph_state, set_lr, step_if_finite
+from .vision import (
+    DepthLatentDecoder,
+    inspect_depth_spec,
+    quantize_depth,
+    read_camera_clean_frame,
+    read_camera_noised_frame,
+    read_depth_delay,
+)
 
 SCAN_DIM = SCAN_NX * SCAN_NY
-PLANNER_PROPRIO = 5 * PROPRIO_DIM  # the first 375 entries of the policy observation
+PLANNER_PROPRIO = PROPRIO_HIST_STEPS * PROPRIO_DIM
 TARGETS_SLICE = slice(PLANNER_PROPRIO + 63, PLANNER_PROPRIO + 63 + 27)  # contact targets of the policy observation (after the tracker scan)
 GOAL_SLICE = slice(PLANNER_PROPRIO + 63 + 27, PLANNER_PROPRIO + 63 + 30)
 
@@ -76,6 +86,7 @@ SM_MOTORS = {
     "ankle_pitch": (50.0, 2 * _ARM_5020), "ankle_roll": (50.0, 2 * _ARM_5020), "waist_yaw": (88.0, _ARM_7520_14), "waist_roll": (50.0, 2 * _ARM_5020),
     "waist_pitch": (50.0, 2 * _ARM_5020), "shoulder_pitch": (25.0, _ARM_5020), "shoulder_roll": (25.0, _ARM_5020), "shoulder_yaw": (25.0, _ARM_5020),
     "elbow": (25.0, _ARM_5020),
+    **{f"wrist_{axis}": (effort, ACP_G1_WRIST_ARMATURE[axis]) for axis, effort in ACP_G1_WRIST_EFFORT.items()},
 }  # fmt: skip
 
 
@@ -167,6 +178,17 @@ class ACPRunner:
     """The measured contact of the transitions (``ACPSimReader.contact``) is read by a subclass (Stage 3: slippage / stumbling inputs). Otherwise it is read only for the
     world model's contact head (``wm_contact_loss``, the "force_head" mode); in the "sdf" mode of Stages 1 / 2 it is not computed (a second SDF evaluation of every step)."""
 
+    has_depth = False
+    has_tracker_scan = True
+    depth_spec = None
+    depth_enc = None
+    z_dim = 0
+    targets_slice = TARGETS_SLICE
+    goal_slice = GOAL_SLICE
+    policy_obs_dim = POLICY_OBS_DIM
+    depth_start = POLICY_OBS_DIM
+    wm_amp_dtype = None
+
     def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device: str = "cuda:0"):
         """``train_cfg`` = the task agent cfg ``to_dict()``: ``policy`` / ``normalizers`` plus the flat ``ACPRunnerCfg`` hyperparameters."""
         self.cfg, self.env, self.log_dir, self.device = copy.deepcopy(train_cfg), env, log_dir, device
@@ -174,10 +196,40 @@ class ACPRunner:
         self.unwrapped = env.unwrapped
         policy_cfg = c["policy"]
         obs_format = env.get_obs_format()
+        policy_fmt = obs_format["policy"]
+        self.obs_format = obs_format
+        self.policy_obs_dim = get_subobs_size(policy_fmt)
+        self.targets_slice = get_obs_slice(policy_fmt, "contact_targets")[0]
+        self.goal_slice = get_obs_slice(policy_fmt, "goal_command")[0]
+        self.has_tracker_scan = "tracker_height_scan" in policy_fmt
+        self.depth_spec = inspect_depth_spec(self.unwrapped, obs_format, recon_clean=c.get("depth_recon_clean", True))
+        self.has_depth = self.depth_spec is not None
         self.ac = modules.build_actor_critic(
             policy_cfg.pop("class_name"), policy_cfg, obs_format, num_actions=env.num_actions, num_rewards=env.num_rewards
         ).to(device)
-        self.opt_pi = MuonAdam([self.ac], c["lr"] * c["pi_lr_scale"], betas=(0.9, 0.95), adam_cls=torch.optim.AdamW, weight_decay=0.0)  # Muon on the hidden Linear weights, fused capturable AdamW on the rest
+        self.depth_enc = None
+        self.z_dim = 0
+        self.depth_start = self.policy_obs_dim
+        if self.has_depth:
+            if not hasattr(self.ac, "encoders"):
+                raise ValueError("Policy observation includes 'depth_image', so policy must be EncoderActorCritic with a depth encoder.")
+            assert self.depth_spec.obs_slice.stop == self.policy_obs_dim, "'depth_image' must be the last term in the 'policy' observation group"
+            self.depth_start = int(self.depth_spec.obs_slice.start)
+            blocks = self.ac.encoders._parallel_blocks
+            cfgs = self.ac.encoders.block_configs
+            enc_name = next(n for n in blocks if "depth_image" in cfgs[n]["component_names"])
+            self.depth_enc = blocks[enc_name]
+            self.z_dim = int(self.depth_enc.output_size)
+            segments = list(self.ac.encoders.output_segment)
+            expected_non_depth = [n for n in policy_fmt if n != "depth_image"]
+            assert segments[:-1] == expected_non_depth and segments[-1].endswith(enc_name), (
+                f"Expected encoder output segment {expected_non_depth + [f'...{enc_name}']}, got {segments}"
+            )
+            # In latent vision mode the depth encoder is trained by the world-model / reconstruction optimizer (opt_wm),
+            # while the actor MLP is trained by opt_pi (no policy gradient into the CNN encoder).
+            self.opt_pi = MuonAdam([self.ac.actor], c["lr"] * c["pi_lr_scale"], betas=(0.9, 0.95), adam_cls=torch.optim.AdamW, weight_decay=0.0)
+        else:
+            self.opt_pi = MuonAdam([self.ac], c["lr"] * c["pi_lr_scale"], betas=(0.9, 0.95), adam_cls=torch.optim.AdamW, weight_decay=0.0)  # Muon on the hidden Linear weights, fused capturable AdamW on the rest
         self.normalizers = {}
         for obs_group_name, config in c["normalizers"].items():
             config = config.copy()
@@ -194,7 +246,9 @@ class ACPRunner:
             self.planner = AttentionContactPlanner().to(device).eval()
             if c["planner_checkpoint"]:
                 self.planner.load_state_dict(torch.load(c["planner_checkpoint"], map_location=device, weights_only=True))
-        assert get_subobs_size(obs_format["policy"]) == POLICY_OBS_DIM and env.num_actions == ACT_DIM
+        if self.has_tracker_scan and not self.has_depth:
+            assert self.policy_obs_dim == POLICY_OBS_DIM
+        assert env.num_actions == ACT_DIM
         self.N = env.num_envs
         self.it = 0
         self.num_skipped_iterations = 0  # iterations of ``learn`` without a complete world-model window: no WM / policy update, ``it`` not advanced (see ``learn``)
@@ -249,10 +303,25 @@ class ACPRunner:
             self.planner.compile_forward()
         if c.get("skip_env_critic_obs", True):  # the env's "critic" group is never read in training (the critic features are analytic), ~20 % of a collection step
             self._skip_env_observation_group("critic")
+            ctx = getattr(self.unwrapped.sim, "_sensor_context", None)
+            if ctx is not None and any(s.cfg.name == "critic_height_scanner" for s in ctx.raycast_sensors):
+                import warp as wp
+                ctx.raycast_sensors = [s for s in ctx.raycast_sensors if s.cfg.name != "critic_height_scanner"]
+                sim = self.unwrapped.sim
+                if sim.use_cuda_graph and sim.sense_graph is not None:
+                    with wp.ScopedDevice(sim.wp_device), wp.ScopedCapture() as capture:
+                        sim._sense_kernel()
+                    sim.sense_graph = capture.graph
         torch.manual_seed(c["seed"])
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        networks.AMP_DTYPE = None  # TF32 matmuls (flags above), no bf16 autocast of the MLPs
+        wm_amp = c.get("wm_amp", "none")
+        if wm_amp not in ("none", "bf16"):
+            raise ValueError(f"wm_amp must be 'none' or 'bf16', got {wm_amp!r}")
+        self.wm_amp_dtype = torch.bfloat16 if wm_amp == "bf16" else None
+        networks.AMP_DTYPE = self.wm_amp_dtype
+        if self.wm_amp_dtype is not None:
+            print(f"[amp] WM / critic / depth CNN autocast: {wm_amp} (state integration, FK, rewards and losses remain fp32)", flush=True)
         self.pol_norm.eval()  # statistics are updated explicitly from collected real observations
         self.motion, self.kin, self.scanner, self.mdp = self.build_analytic_mdp()
         action_term = self.unwrapped.action_manager.get_term("joint_pos")
@@ -301,17 +370,23 @@ class ACPRunner:
             print(f"[world model] extra physics inputs {self.wm_physics_inputs} ({wm_extra} dims)", flush=True)
         wm_in = 1 + self.mdp.critic_scan_dim + ACT_DIM + wm_extra  # context: pelvis height + scan + previous action (+ physics inputs)
         if self.wm_contact_spec:
+            if self.has_depth:
+                raise ValueError("wm_ref_contacts / wm_contact_feedback are not supported with depth_image visual latents.")
             self.wm = ContactInputWorldModel(wm_in, NUM_CONTACT, self.mdp.xi_dim, spec=self.wm_contact_spec, num_joints=NUM_J, act=nn.GELU).to(device)
         else:
-            self.wm = WorldModel(wm_in, NUM_CONTACT, self.mdp.xi_dim, 0, num_joints=NUM_J, act=nn.GELU).to(device)  # official build_mlp: Linear -> LayerNorm -> GELU
+            self.wm = WorldModel(wm_in, NUM_CONTACT, self.mdp.xi_dim, self.z_dim, num_joints=NUM_J, act=nn.GELU).to(device)  # official build_mlp: Linear -> LayerNorm -> GELU
         self.wm.denormalize_output = False  # official Dynamics: the network predicts the physical increments directly
         self.wm.set_integrator("semi_implicit", dt=self.mdp.dt, decimation=int(self.unwrapped.cfg.decimation))  # official GenCoordRepresentation.apply_prediction
-        print(f"[world model] semi-implicit integration: dt {self.mdp.dt}, substep coefficient {self.wm.substep_c:.4f}", flush=True)
+        print(f"[world model] semi-implicit integration: dt {self.mdp.dt}, substep coefficient {self.wm.substep_c:.4f}" + (f", visual latent z_dim {self.z_dim}" if self.has_depth else ""), flush=True)
         self.wm_contact_inputs = ContactInputs(self.mdp, self.kin, self.wm_contact_spec) if self.wm_contact_spec else None
+        self.latent_dec = DepthLatentDecoder(self.z_dim, *self.depth_spec.shape).to(device) if self.has_depth else None
+        self.wm_modules = [self.wm, self.depth_enc, self.latent_dec] if self.has_depth else [self.wm]
+        self.wm_params = [p for m in self.wm_modules for p in m.parameters()]
+        self.camera = self.unwrapped.scene["camera"] if self.has_depth else None
         self.critic = Critic(self.mdp.critic_dim(), hidden=[int(h) for h in c["critic_hidden"].split(",")], act=nn.GELU, layer_norm=True, normalize_input=False).to(device)  # official: LN + GELU on the raw features
         self.wm_nominal = tuple(float(x) for x in c["wm_nominal"].split(","))
         assert len(self.wm_nominal) == 4, "wm_nominal: root position, root rotation, joint position, joint velocity"
-        self.opt_wm = MuonAdam([self.wm], c["lr"])
+        self.opt_wm = MuonAdam(self.wm_modules, c["lr"])
         self.opt_v = MuonAdam([self.critic], c["lr"])
         self.v_max = None  # the analytic value bound of the current objective (set by every policy update)
         # the inputs contain exact height scans: floor the scan std of the input normalizers (see ScanFloorRunningNorm; no clipping)
@@ -366,8 +441,8 @@ class ACPRunner:
             g_max = sum(max(w_, 0.0) for w_ in self.mdp.w.values()) * self.mdp.dt / (1 - c["gamma"])
             self.reset_bins = self.episode_start().enable_return_bins(g_max, gamma=c["gamma"], horizon=c["return_horizon"], memory=c["return_memory"], steepness=c["return_steepness"],
                                                                       explore=c["return_explore"], keep=c["return_keep"])  # fmt: skip
-        # The env reward feeds the reset bins (V_b) and the Stage 2 / 3 reward sync only; the actor and the critic train on the imagined rewards. A run without bins and without a planner
-        # has neither, so the env's reward manager is not evaluated there (~18 % of a collection step at 2048 envs, mostly the SDF contact of track_contact_label). The env reward is not logged.
+        # The env reward feeds the reset bins (V_b) and the Stage 2 / 3 reward sync only; the actor and the critic train on the imagined rewards.
+        # When neither needs it (start-mode Stage 1 without bins), skip all 19 reward terms in env.step().
         self.env_reward = self.uses_env_reward()
         if not self.env_reward:
             rm = self.unwrapped.reward_manager
@@ -379,11 +454,13 @@ class ACPRunner:
         self.writer = SummaryWriter(log_dir=self.log_dir) if self.log_dir is not None else None
         self._build_fns()
         # (the graphs record the addresses of the tensors they read through Python objects and refuse a replay after one moved: lazily evaluated, ``self.wm`` etc. exist by then)
-        self._captured_wm = CapturedUpdate(self._wm_graph_step, state=lambda: graph_state([self.wm], [self.opt_wm], grad_modules=[self.wm])) if c["cuda_graph_wm"] else None
+        wm_graph_modules = [*self.wm_modules, *([self.pol_norm] if self.has_depth else [])]
+        self._captured_wm = CapturedUpdate(self._wm_graph_step, state=lambda: graph_state(wm_graph_modules, [self.opt_wm], grad_modules=self.wm_modules)) if c["cuda_graph_wm"] else None
         self._captured_policy = None
         self._policy_mode = None  # structure of the captured imagination (see ``policy_graph_mode``)
         if c.get("cuda_graph_policy", False):
             self._captured_policy = CapturedUpdate(self._policy_graph_step, state=self.policy_graph_state)
+        if c.get("cuda_graph_policy", False) or (c["cuda_graph_wm"] and self.has_depth):
             # The actor's input normalizer rebinds its ``_std`` buffer at every update (collection): the graph would keep reading the one it captured. Keep the buffer's address.
             std_buf, update = self.pol_norm._std, self.pol_norm.update
 
@@ -425,7 +502,32 @@ class ACPRunner:
 
     def make_buffer(self) -> ACPReplayBuffer:
         c = self.cfg
-        return ACPReplayBuffer(c["buffer_steps"], self.N, self.device)
+        return ACPReplayBuffer(c["buffer_steps"], self.N, self.device, depth_spec=self.depth_spec)
+
+    def encode_depth(self, depth: torch.Tensor, *, amp: bool = False) -> torch.Tensor:
+        """Encode depth stacks ``(B, C, H, W)`` in ``[0, 1]`` with the policy's depth CNN, using the exact ``pol_norm``
+        statistics of the ``depth_image`` slice (identical to ``ac.act_inference(pol_norm(obs))``)."""
+        sl = self.depth_spec.obs_slice
+        n = self.pol_norm
+        x = (depth.flatten(1) - n._mean[:, sl]) / (n._std[:, sl] + n.eps)
+        if amp and self.wm_amp_dtype is not None:
+            with torch.autocast("cuda", dtype=self.wm_amp_dtype):
+                return self.depth_enc(x.view(-1, *self.depth_spec.shape)).float()
+        return self.depth_enc(x.view(-1, *self.depth_spec.shape))
+
+    def normalize_non_depth(self, obs_nd: torch.Tensor) -> torch.Tensor:
+        """Normalize the non-depth policy observation ``(B, depth_start)`` with the matching slice of ``pol_norm``."""
+        if not self.has_depth:
+            return self.pol_norm(obs_nd)
+        n = self.pol_norm
+        return (obs_nd - n._mean[:, : self.depth_start]) / (n._std[:, : self.depth_start] + n.eps)
+
+    def actor_action(self, obs_nd: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
+        """Policy actor MLP action from non-depth observation ``obs_nd`` and (when ``has_depth``) detached visual latent ``z``."""
+        x = self.normalize_non_depth(obs_nd)
+        if self.has_depth:
+            x = torch.cat((x, z.detach()), -1)
+        return self.ac.actor(x)
 
     def make_replay(self) -> PartitionedReplay:
         c = self.cfg
@@ -470,10 +572,10 @@ class ACPRunner:
         planner (occupancy > 0.5, k = 1), computed from the planner inputs of the same observation (the first 375 entries, the goal, the
         env's planner points). Returns the observation and the (N,) mask of the envs that got the planner command."""
         points = planner_obs.view(-1, SCAN_DIM, 3)
-        tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, GOAL_SLICE], points), points)
-        mixed, use = mix_contacts(obs[:, TARGETS_SLICE], tgt.flatten(1), eta_obs)
+        tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
+        mixed, use = mix_contacts(obs[:, self.targets_slice], tgt.flatten(1), eta_obs)
         obs = obs.clone()
-        obs[:, TARGETS_SLICE] = mixed
+        obs[:, self.targets_slice] = mixed
         return obs, use
 
     def record_episodes(self, done_ids: torch.Tensor, stats: dict) -> None:
@@ -518,20 +620,25 @@ class ACPRunner:
                 ctx.append(self.wm_contact_inputs.features(S, a, a_prev, xi_n, contact0, cmd))
             return torch.cat(ctx, -1)
 
-        def _wm_rollout(s, a, a_prev, xi_n, cmd=None, contact0=None):
-            """k-step rollout from the real state: states and contact logits (B, k, ...)."""
-            S = unflatten_state(s[:, 0])
-            preds, logits = [], []
+        def _wm_rollout(s, a, a_prev, xi_n, cmd=None, contact0=None, z0=None):
+            """k-step rollout from the real state (and visual latent ``z0`` when ``has_depth``): states, contact logits
+            (and predicted latents when ``has_depth``) ``(B, k, ...)``."""
+            S, z = unflatten_state(s[:, 0]), z0
+            preds, logits, zs = [], [], []
             for j in range(a.shape[1]):
                 if self.wm_contact_spec:
                     ctx = _ctx(S, a[:, j], a_prev[:, j], xi_n, cmd[:, j] if cmd is not None else None, contact0)
                 else:
                     ctx = _ctx(S, a[:, j], a_prev[:, j], xi_n)
-                S, lg, _ = wm.step(S, mdp.pad(a[:, j]), xi_n, ctx)
+                S, lg, z = wm.step(S, mdp.pad(a[:, j]), xi_n, ctx, z)
                 if self.wm_contact_feedback:
                     contact0 = torch.sigmoid(lg)  # full BPTT through contact feedback, as in e5b
                 preds.append(S), logits.append(lg)
-            return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6)), torch.stack(logits, 1)
+                if self.has_depth:
+                    zs.append(z)
+            S_hat = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
+            lg_hat = torch.stack(logits, 1)
+            return (S_hat, lg_hat, torch.stack(zs, 1)) if self.has_depth else (S_hat, lg_hat)
 
         nominal = self.wm_nominal
 
@@ -574,18 +681,19 @@ class ACPRunner:
             t27 = mdp.noisy_targets(tgt, valid)
             if use_planner_tgt is not None:  # per env: the planner's targets (no noise) or the reference ones
                 t27 = torch.where(use_planner_tgt[0].unsqueeze(-1), use_planner_tgt[1].flatten(1), t27)
-            return mdp.policy_obs(o_hist, mdp.noisy_tracker_scan(mdp.tracker_scan(scan)), t27, goal_noisy)
+            tscan = mdp.noisy_tracker_scan(mdp.tracker_scan(scan)) if self.has_tracker_scan else None
+            return mdp.policy_obs(o_hist, tscan, t27, goal_noisy)
 
-        def _step_wm(S, fk, a, a_prev, xi_n, cmd=None, contact0=None):
+        def _step_wm(S, fk, a, a_prev, xi_n, cmd=None, contact0=None, z=None):
             """One world-model step from ``S`` (``fk``: its ``kin.forward_all``) on the raw policy action. Returns the action, the predicted state, ITS ``kin.forward_all``
-            (the next step's ``fk``; the sdf contact needs it anyway), the contact logits and the hard joint-limit violation."""
+            (the next step's ``fk``; the sdf contact needs it anyway), the contact logits, the hard joint-limit violation (and next visual latent ``z1`` when ``has_depth``)."""
             ctx = _ctx(S, a, a_prev, xi_n, cmd, contact0, fk) if self.wm_contact_spec else _ctx(S, a, a_prev, xi_n, fk=fk)
-            S1, logits, _ = wm.step(S, mdp.pad(a), xi_n, ctx)
+            S1, logits, z1 = wm.step(S, mdp.pad(a), xi_n, ctx, z)
             hard = mdp.joint_violation(S1[4])[1]  # fraction of the predicted joint positions beyond the hard range
             fk1 = kin.forward_all(*S1)
             if self.sdf is not None:  # sdf mode: the logits of the contact probabilities are -(d_b - d_on_b) / tau of the predicted state (replaces the head's output)
                 logits = self.sdf.logits(self.sdf.distance(fk1[0][:, :NUM_CONTACT], fk1[1][:, :NUM_CONTACT]))
-            return a, S1, fk1, logits, hard
+            return (a, S1, fk1, logits, hard, z1) if self.has_depth else (a, S1, fk1, logits, hard)
 
         def _fk_all(S):
             """``kin.forward_all`` of a state: the FK the imagination passes on to its consumers (the start state's; the later ones come from ``step_wm``)."""
@@ -663,7 +771,12 @@ class ACPRunner:
                 sensor = self.unwrapped.scene["height_scanner"]  # the estimated pelvis pose of the observation (frame of the contact targets)
                 est_pos, est_yaw = sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w)
                 force_z, contact_pos = self.contact_measurement(lp0, ep_step == 0, fk[1])
-            wm_cmd = obs_in[:, TARGETS_SLICE].clone() if self.wm_ref_contacts else None  # the contact command that was actually delivered to the tracker
+            depth_fields = {}
+            if self.has_depth:
+                depth_frame = quantize_depth(read_camera_noised_frame(self.camera))
+                depth_delay = read_depth_delay(self.unwrapped)
+                depth_clean = quantize_depth(read_camera_clean_frame(self.camera)) if self.depth_spec.recon_clean else None
+            wm_cmd = obs_in[:, self.targets_slice].clone() if self.wm_ref_contacts else None  # the contact command that was actually delivered to the tracker
             if not defer_norm:
                 self.pol_norm.update(obs_in)
             a = self.ac.act_inference(self.pol_norm(obs_in))
@@ -692,14 +805,26 @@ class ACPRunner:
                       f"episode steps {ep_step[bad][:8].tolist()}): episode terminated", flush=True)
                 S1 = tuple(torch.where(bad.view(-1, *[1] * (x0.dim() - 1)), x0, x1) for x0, x1 in zip(S, S1))
                 done, terminated = done | bad, terminated | bad
+            if self.has_depth:
+                depth1_frame = quantize_depth(read_camera_noised_frame(self.camera))
+                if any_bad:
+                    depth1_frame = torch.where(bad[:, None, None], depth_frame, depth1_frame)
+                depth_fields = {"depth_frame": depth_frame, "depth1_frame": depth1_frame, "depth_delay": depth_delay}
+                if self.depth_spec.recon_clean:
+                    depth1_clean = quantize_depth(read_camera_clean_frame(self.camera))
+                    if any_bad:
+                        depth1_clean = torch.where(bad[:, None, None], depth_clean, depth1_clean)
+                    depth_fields["depth_clean"] = depth_clean
+                    depth_fields["depth1_clean"] = depth1_clean
             contact = reader.contact() if self.read_contact else self.no_contact
             goal1 = reader.goal(fps)
+            f1, phase1, origin1 = self.motion.current_frame()
+            xi = self.xi_of(torch.arange(self.N, device=self.device), xi_dyn)
             r_sim = rew.sum(-1).clone()
             if self.planner is not None and self.env_reward:  # Stages 2 / 3: the env reward of the stage's own weights (eta_rew) and of the planner's targets, as the imagination (bins)
                 r_sim = self.sync_env_reward(obs1, extras1["observations"]["planner"], S1)
             if any_bad:
                 contact, goal1, r_sim = torch.where(bad[:, None], torch.zeros_like(contact), contact), torch.where(bad[:, None], goal, goal1), torch.where(bad, torch.zeros_like(r_sim), r_sim)
-            f1, phase1, origin1 = self.motion.current_frame()
             clip = self.motion.clip_id[f]
             at_clip_end = f1 >= self.motion.clip_end[clip]
             if self.reset_bins is not None and self.planner is None:  # Stage 1 bins: upstream truncates on reaching the last valid frame, not one step beyond it.
@@ -735,6 +860,7 @@ class ACPRunner:
                 "origin": origin, "r": r_sim, "f": f, "phase": phase, "ep_step": ep_step.int(), "done": done | inj,
                 "f1": f1, "phase1": phase1, "origin1": origin1, "terminated": terminated,
                 "xi_dyn": xi_dyn, "goal": goal, "goal1": goal1, "odo_drift": odo_drift, "odo_delay": odo_delay,
+                **depth_fields,
                 **self.buffer_fields(ctx),
                 **({"wm_contact0": wm_contact0} if self.wm_contact_feedback else {}),
                 **({"wm_cmd": wm_cmd} if self.wm_ref_contacts else {}),
@@ -743,7 +869,6 @@ class ACPRunner:
                 torch.cuda.synchronize()
                 t_c2 = time.perf_counter()
             self.sim_steps += self.N
-            xi = self.xi_of(torch.arange(self.N, device=self.device), xi_dyn)
             xi_n = mdp.normalize_xi(xi)
             if self.wm_contact_spec:
                 wm_in = self.sim_stats(S, a, a_prev, xi_n, wm_cmd, wm_contact0)
@@ -790,7 +915,7 @@ class ACPRunner:
                 print(f"[sync_env_reward] term {n}: env weight 0 but weight {w_new} at eta_rew={eta}: cannot be recovered from the env reward (missing in r_sim)", flush=True)
         if eta > 0:
             points = planner_obs1.view(-1, SCAN_DIM, 3)
-            tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, GOAL_SLICE], points), points)
+            tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], points), points)
             sensor = self.unwrapped.scene["height_scanner"]
             tgt_w = targets_to_world(sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w), tgt)
             bp, bR = self.kin.forward(*S1)[:2]
@@ -810,6 +935,8 @@ class ACPRunner:
         robot.write_joint_state_to_sim(q, qd, env_ids=ids)
         self.unwrapped.sim.forward()
         self.unwrapped.scene["height_scanner"].reset(ids)
+        if self.camera is not None:
+            self.camera.reset(ids)
         self.unwrapped.sim.sense()
         # the teleport is no step of the episode: like the env's reset path, the observation history / delay buffers of these envs restart with the
         # post-injection frame (the other envs keep their timelines) and the finite-difference state of ``contact_acc`` restarts. The commands
@@ -849,36 +976,92 @@ class ACPRunner:
         progress = ((f - motion.clip_start[clip]).float() + phase) / (motion.clip_len[clip] - 1).float()
         ctx = {**(ctx or {}), "ref_type": self.clip_group[clip], "ref_tile": clip}
         self.recorder.step(
-            proprio=obs_pre[:, :PLANNER_PROPRIO], goal=obs_pre[:, GOAL_SLICE], points=planner_obs_pre.view(-1, SCAN_DIM, 3),
+            proprio=obs_pre[:, :PLANNER_PROPRIO], goal=obs_pre[:, self.goal_slice], points=planner_obs_pre.view(-1, SCAN_DIM, 3),
             contact_force_z=force_z, body_pos_w=contact_pos, pelvis_pos_w=est_pos, pelvis_yaw=est_yaw, **self.recorder_fields(progress, ctx),
         )  # fmt: skip
 
+    def _wm_step_body(self, x: dict, *, rollout_fn, err_fn, graph: bool) -> dict:
+        """One world-model gradient step (shared by eager and CUDA-graph updates), with optional visual-latent dynamics
+        and depth-stack reconstruction when ``has_depth``."""
+        c = self.cfg
+        if self.has_depth:
+            depth0, depth1, recon_in, recon_tgt = x["depth0"], x["depth1"], x["recon_in"], x["recon_tgt"]
+            Bz, k = depth1.shape[:2]
+            with torch.no_grad():
+                z0 = self.encode_depth(depth0, amp=True)
+                z_tgt = self.encode_depth(depth1.flatten(0, 1), amp=True).view(Bz, k, -1)
+                self.wm.update_z_stats(z_tgt, z_tgt - torch.cat((z0[:Bz].unsqueeze(1), z_tgt[:, :-1]), 1), x["mask"][:Bz])
+            S_hat, logits, Z_hat = rollout_fn(x["s"], x["a"], x["a_prev"], x["xi_n"], None, None, z0)
+            loss, (e_last, bce) = err_fn(S_hat, logits, x["s1"], x["contact"], x["mask"])
+            m_z = x["mask"][:Bz]
+            z_scale = z_tgt.var((0, 1)).mean().clamp(min=1e-6)
+            lz = ((Z_hat[:Bz] - z_tgt) ** 2).mean(-1) / z_scale
+            latent_loss = (lz * m_z).sum() / m_z.sum().clamp(min=1.0)
+            recon = (self.latent_dec(self.encode_depth(recon_in, amp=True)) - recon_tgt).abs().mean()
+            total = loss + c["latent_weight"] * latent_loss + c["latent_recon_weight"] * recon
+            self.opt_wm.zero_grad(set_to_none=not graph)
+            total.backward()
+            nn.utils.clip_grad_norm_(self.wm_params, 1.0)
+            self.opt_wm.step()
+            return {
+                "loss": loss.detach(),
+                "e_last": e_last.detach(),
+                "bce": bce.detach(),
+                "latent": latent_loss.detach(),
+                "latent_k": (lz.detach()[:, -1] * m_z[:, -1]).sum() / m_z[:, -1].sum().clamp(min=1.0),
+                "recon": recon.detach(),
+            }
+        S_hat, logits = rollout_fn(x["s"], x["a"], x["a_prev"], x["xi_n"])
+        loss, (e_last, bce) = err_fn(S_hat, logits, x["s1"], x["contact"], x["mask"])
+        self.opt_wm.zero_grad(set_to_none=not graph)
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.wm_params, 1.0)
+        self.opt_wm.step()
+        return {"loss": loss.detach(), "e_last": e_last.detach(), "bce": bce.detach()}
+
     def wm_update(self):
         """One world-model gradient step (official ``WorldModelLearner``) on a batch of complete k-step windows (no episode end inside; the last transition may end), plus the
-        contact-head BCE. With a termination head, a second batch of masked windows (uniform over the buffer, clip balancing ``wm_balance_frac``) is
-        rolled out without gradient and trains the head on the predicted states."""
+        contact-head BCE (and visual-latent / depth-reconstruction losses when ``has_depth``). With a termination head, a second batch of masked windows (uniform over the buffer,
+        clip balancing ``wm_balance_frac``) is rolled out without gradient and trains the head on the predicted states."""
         c = self.cfg
         w = self.buffer.sample_complete_windows(c["wm_batch"], c["wm_window"])
         if w is None:  # no env has a complete window yet (episodes shorter than the window): no update; ``learn`` keeps collecting (the head windows below need no extra check)
             self._report_no_complete_window()
             return None
         xi_n = self.mdp.normalize_xi(self.xi_of(w["env"], w["xi_dyn"][:, 0]))
+        x_wm = {"s": w["s"], "a": w["a"], "a_prev": w["a_prev"], "xi_n": xi_n, "s1": w["s1"], "contact": w["contact"], "mask": w["mask"]}
+        if self.has_depth:
+            B, k = w["mask"].shape
+            Bz = min(c["latent_windows"], B)
+            Br = min(c["latent_recon_images"], Bz * k)
+            depth0, depth1, recon_in, recon_tgt = self.buffer.window_depths(w["age0"], w["env"], k, Bz, Br)
+            x_wm.update({"depth0": depth0, "depth1": depth1, "recon_in": recon_in, "recon_tgt": recon_tgt})
         if c["cuda_graph_wm"]:
-            out_g = self._captured_wm({"s": w["s"], "a": w["a"], "a_prev": w["a_prev"], "xi_n": xi_n, "s1": w["s1"], "contact": w["contact"], "mask": w["mask"]})
-            return {"wm": out_g["loss"].clone(), "wm8": out_g["e_last"].mean(), "bce": out_g["bce"].detach().clone()}
-        S_hat, logits = self._rollout_windows(w, xi_n)
-        loss, (e_last, bce) = self.wm_err(S_hat, logits, w["s1"], w["contact"], w["mask"])
-        self.opt_wm.zero_grad(set_to_none=True)
-        loss.backward()
-        nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
-        self.opt_wm.step()
-        out = {"wm": loss.detach(), "wm8": e_last.detach().mean(), "bce": bce.detach()}
+            out_g = self._captured_wm(x_wm)
+            out = {"wm": out_g["loss"].clone(), "wm8": out_g["e_last"].mean(), "bce": out_g["bce"].detach().clone()}
+            if self.has_depth:
+                out.update({"latent": out_g["latent"].clone(), "latent_k": out_g["latent_k"].clone(), "recon": out_g["recon"].clone()})
+            return out
+        if self.wm_contact_spec:
+            S_hat, logits = self._rollout_windows(w, xi_n)
+            loss, (e_last, bce) = self.wm_err(S_hat, logits, w["s1"], w["contact"], w["mask"])
+            self.opt_wm.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.wm_params, 1.0)
+            self.opt_wm.step()
+            out = {"wm": loss.detach(), "wm8": e_last.detach().mean(), "bce": bce.detach()}
+        else:
+            out_e = self._wm_step_body(x_wm, rollout_fn=self.wm_rollout, err_fn=self.wm_err, graph=False)
+            out = {"wm": out_e["loss"], "wm8": out_e["e_last"].mean(), "bce": out_e["bce"]}
+            if self.has_depth:
+                out.update({"latent": out_e["latent"], "latent_k": out_e["latent_k"], "recon": out_e["recon"]})
         if self.term_head is None:  # no head: no extra windows
             return out
         w = self.buffer.sample_windows(c["wm_batch"], c["wm_window"], None, c["wm_balance_frac"])
         xi_n = self.mdp.normalize_xi(self.xi_of(w["env"], w["xi_dyn"][:, 0]))
         with torch.no_grad():
-            S_hat, _ = self._rollout_windows(w, xi_n)
+            res = self._rollout_windows(w, xi_n)
+            S_hat = res[0]
         out.update(self.term_update(w, S_hat, xi_n))
         return out
 
@@ -890,20 +1073,18 @@ class ACPRunner:
                   f"collecting on ({n} skipped so far; {self.buffer.episode_length_stats()})", flush=True)
 
     def _rollout_windows(self, w: dict, xi_n: torch.Tensor):
-        """Autoregressive k-step rollout of the world model from the first state of every window: predicted states and contact logits (B, k, ...)."""
+        """Autoregressive k-step rollout of the world model from the first state of every window: predicted states and contact logits (and visual latents when ``has_depth``)."""
+        if self.has_depth:
+            with torch.no_grad():
+                z0 = self.encode_depth(self.buffer.depth_at(w["age0"], w["env"]))
+            return self.wm_rollout(w["s"], w["a"], w["a_prev"], xi_n, None, None, z0)
         if self.wm_contact_spec:
             return self.wm_rollout(w["s"], w["a"], w["a_prev"], xi_n, w.get("wm_cmd"), w["wm_contact0"][:, 0] if self.wm_contact_feedback else None)
         return self.wm_rollout(w["s"], w["a"], w["a_prev"], xi_n)
 
     def _wm_graph_step(self, x: dict) -> dict:
         """The capture-safe world-model gradient step of ``cuda_graph_wm`` (official ``WorldModelLearner._update_from``): eager rollout, loss, backward, clip, step."""
-        S_hat, logits = self._wm_rollout_eager(x["s"], x["a"], x["a_prev"], x["xi_n"])
-        loss, (e_last, bce) = self._wm_err_eager(S_hat, logits, x["s1"], x["contact"], x["mask"])
-        self.opt_wm.zero_grad(set_to_none=False)
-        loss.backward()
-        nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
-        self.opt_wm.step()
-        return {"loss": loss.detach(), "e_last": e_last.detach(), "bce": bce.detach()}
+        return self._wm_step_body(x, rollout_fn=self._wm_rollout_eager, err_fn=self._wm_err_eager, graph=True)
 
     def term_update(self, w: dict, S_hat, xi_n: torch.Tensor) -> dict:
         """One Adam step of the termination head on the autoregressively PREDICTED states of the world-model windows (SuperMimic Eq. 1: BCE(d̂_j, d_j) on the rollout states; the paper's
@@ -962,7 +1143,7 @@ class ACPRunner:
         validity (B, 9) and the per-env choice of the observation (planner with probability ``eta_obs``)."""
         with torch.no_grad():
             pts = self.mdp.planner_points(scan)
-            proprio = torch.cat([o_hist[..., a:b].flatten(1) for a, b in ((0, 3), (3, 6), (6, 29), (29, 52), (52, 75))], -1)  # = obs[:, :375]
+            proprio = flatten_proprio_history(o_hist)
             use = torch.rand(scan.shape[0], device=self.device) < eta_obs
             # The planner has no random operations. Keep full-batch point noise before this
             # draw, then omit unused rows only if the reward does not need their targets.
@@ -1004,6 +1185,7 @@ class ACPRunner:
             lp_hist = fk[2 if mdp.contact_acc_vel else 0].view(B, ODO_HIST, NUM_CONTACT, 3)[:, -2:].transpose(0, 1).contiguous()  # states at -1 and 0 (positions, velocities with contact_acc vel1)
             pelvis_hist = mdp.pose_history(fk[0][:, PELVIS].view(B, ODO_HIST, 3), fk[1][:, PELVIS].view(B, ODO_HIST, 3, 3))
             odo_delay, odo_drift = s["odo_delay"], s["odo_drift"]
+            z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
         ep0 = s["ep_step"].float()
         S0, f0 = S, f
         wm_contact0 = s["wm_contact0"] if self.wm_contact_feedback else None
@@ -1028,16 +1210,22 @@ class ACPRunner:
                 Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
-            a = self.ac.actor(self.pol_norm(obs))
+            a = self.actor_action(obs, z)
             if c["imagine_action_noise"] > 0:
                 a = a + c["imagine_action_noise"] * torch.randn_like(a)
             step_args = (S, fk, a, a_prev, xi_n)
-            if self.wm_contact_spec:
-                step_args += (obs[:, TARGETS_SLICE].detach() if self.wm_ref_contacts else None, wm_contact0)
+            if self.has_depth:
+                step_args += (None, None, z)
+            elif self.wm_contact_spec:
+                step_args += (obs[:, self.targets_slice].detach() if self.wm_ref_contacts else None, wm_contact0)
             if c["checkpoint_imagination"] and torch.is_grad_enabled():
-                a, S, fk, logits, hard = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
+                step_out = torch.utils.checkpoint.checkpoint(self.step_wm, *step_args, use_reentrant=False)
             else:
-                a, S, fk, logits, hard = self.step_wm(*step_args)
+                step_out = self.step_wm(*step_args)
+            if self.has_depth:
+                a, S, fk, logits, hard, z = step_out
+            else:
+                a, S, fk, logits, hard = step_out
             if self.wm_contact_feedback:
                 wm_contact0 = torch.sigmoid(logits)
             a_prev2, a_prev = a_prev, a
@@ -1303,8 +1491,8 @@ class ACPRunner:
         t_log = time.time()
         step_acc = 0.0
         phase_times = []
-        wm_keys = ("wm", "wm8", "bce", *(("term_bce", "term_pos", "term_pred") if self.term_head is not None else ()))
-        agg: dict[str, list] = {k: [] for k in ("wm", "wm8", "bce", "pi", "v", "ir", "gn", "surv", "term_bce", "term_pos", "term_pred")}
+        wm_keys = ("wm", "wm8", "bce", *(("latent", "latent_k", "recon") if self.has_depth else ()), *(("term_bce", "term_pos", "term_pred") if self.term_head is not None else ()))
+        agg: dict[str, list] = {k: [] for k in ("wm", "wm8", "bce", "latent", "latent_k", "recon", "pi", "v", "ir", "gn", "surv", "term_bce", "term_pos", "term_pred")}
         terms_acc: dict[str, list] = {}
         planner_acc: dict[str, list] = {}
         while self.it < num_learning_iterations:
@@ -1365,6 +1553,7 @@ class ACPRunner:
                 term_frac = float(sum(stats_h["term"]) / max(sum(stats_h["done"]), 1))
                 row = {
                     "wm/loss": mean(agg_h["wm"]), "wm/err_8step": mean(agg_h["wm8"]), "wm/contact_bce": mean(agg_h["bce"]),
+                    **({"latent/err_window": mean(agg_h["latent"]), "latent/err_k": mean(agg_h["latent_k"]), "latent/recon_l1": mean(agg_h["recon"])} if self.has_depth else {}),
                     "policy/loss": mean(agg_h["pi"]), "policy/grad_norm": mean(agg_h["gn"]), "critic/value_loss": mean(agg_h["v"]),
                     "imagination/reward": mean(agg_h["ir"]), "imagination/survival": mean(agg_h["surv"]),
                     "sim/episode_length": mean(stats_h["ep_len"]), "sim/terminated_fraction": term_frac,
@@ -1418,8 +1607,9 @@ class ACPRunner:
                         if not math.isnan(v):
                             self.writer.add_scalar(k, v, self.it)
                     self.writer.flush()
+                latent_msg = (f"| z {row['latent/err_window']:.4f} rec {row['latent/recon_l1']:.4f} " if self.has_depth else "")
                 print(f"it {self.it} | {wall_h:.3f} h | wm {row['wm/loss']:.4f} e8 {row['wm/err_8step']:.4f} bce {row['wm/contact_bce']:.4f} "
-                      f"| pi {row['policy/loss']:.3f} v {row['critic/value_loss']:.4f} "
+                      f"{latent_msg}| pi {row['policy/loss']:.3f} v {row['critic/value_loss']:.4f} "
                       f"imag_r {row['imagination/reward']:.3f} surv {row['imagination/survival']:.3f} | "
                       f"ep_len {row['sim/episode_length']:.1f} term {term_frac:.2f} "
                       f"eta {row['stage2/eta_obs']:.2f}/{row['stage2/eta_rew']:.2f} {pen_msg}{planner_msg}| {ips:.2f} it/s mem {row['perf/max_mem_gb']:.1f}G"
@@ -1474,6 +1664,7 @@ class ACPRunner:
             "motion_names": self.motion_names,
             **({"return_count": self.reset_bins.count, "return_effort": self.reset_bins.effort} if self.cfg["return_resume_stats"] and self.reset_bins is not None else {}),
             **({"bin_G": self.reset_bins.bin_G, "bin_w_avg": self.reset_bins.bin_w_avg, "bin_clip": self.reset_bins.bin_clip, "bin_local": self.reset_bins.bin_local, "bins_v2": self.reset_bins.v2} if self.reset_bins is not None else {}),
+            **({"latent_dec": self.latent_dec.state_dict()} if self.latent_dec is not None else {}),
             **({"planner_trainer": self.planner_trainer.state_dict()} if self.planner_trainer is not None else {}),
             **({"term_head": self.term_head.state_dict(), "opt_term": self.opt_term.state_dict()} if self.term_head is not None else {}),
         }, self._sidecar(path))  # fmt: skip
@@ -1558,6 +1749,8 @@ class ACPRunner:
             print(f"[resume] bins: {restored_bins} of {len(bins.bin_clip)} restored; new clips: {[self.motion_names[j] for j, k in enumerate(saved_of) if k is None]}", flush=True)
         elif bins is not None:
             print("[resume] the sidecar has no motion names: the bins start at G_b = 0 (migrate_sidecar_names.py)", flush=True)
+        if self.latent_dec is not None and "latent_dec" in ck:
+            self.latent_dec.load_state_dict(ck["latent_dec"])
         if self.term_head is not None and "term_head" in ck:  # a sidecar of a run without the learned termination head: the head starts from its initialization
             self.term_head.load_state_dict(ck["term_head"]), self.opt_term.load_state_dict(ck["opt_term"])
         if self.planner_trainer is not None and "planner_trainer" in ck:  # a Stage 1 sidecar has no planner: it starts from its initial weights
@@ -1605,7 +1798,7 @@ class ACPRunner:
         assert sorted(env_names) == sorted(DEPLOY_POLICY_JOINT_ORDER)
         env_of_deploy = [env_names.index(n) for n in DEPLOY_POLICY_JOINT_ORDER]  # action_deploy[k] = action_env[env_of_deploy[k]]
         deploy_of_env = [DEPLOY_POLICY_JOINT_ORDER.index(n) for n in env_names]  # obs_env[j] = obs_deploy[deploy_of_env[j]]
-        idx_in = torch.arange(POLICY_OBS_DIM)
+        idx_in = torch.arange(self.policy_obs_dim)
         for term in (2, 3, 4):  # joint_pos, joint_vel, last_action: 5 steps x 23, after base_ang_vel and projected_gravity (5 x 3 each)
             start = 5 * 3 * 2 + (term - 2) * 5 * ACT_DIM
             for step in range(5):
@@ -1619,10 +1812,10 @@ class ACPRunner:
         order (``DEPLOY_POLICY_JOINT_ORDER``) and returns the actions in that order; the observation normalizer is part of the graph.
 
         With a planner (``contact_source`` != "reference") ``policy.onnx`` is written instead: the authors' interface, input ``planner_obs``
-        (939 = 375 proprioception history | 561 planner points | 3 goal), outputs ``actions`` (23), ``contacts`` (9 x 3, base-yaw frame, zero
-        where unoccupied) and ``occupancy`` (9 x 1 probability); the planner (top-1 decode, occupancy > 0.5), the tracker-scan crop of the
-        points, the observation normalizer and the actor are one graph. ``onnx_deploy_joint_order`` permutes the proprioception input and
-        the actions."""
+        (939 = 375 proprioception history | 561 planner points | 3 goal), plus ``depth_image`` when ``has_depth``, outputs ``actions`` (23),
+        ``contacts`` (9 x 3, base-yaw frame, zero where unoccupied) and ``occupancy`` (9 x 1 probability); the planner (top-1 decode,
+        occupancy > 0.5), the tracker-scan crop of the points (when ``has_tracker_scan``), the observation normalizer and the actor are one graph.
+        ``onnx_deploy_joint_order`` permutes the proprioception input and the actions."""
         self.eval_mode()
         if self.planner is not None:
             self.export_policy_onnx(obs, export_model_dir)
@@ -1635,35 +1828,37 @@ class ACPRunner:
         idx_in, idx_out = (i.to(obs.device) for i in self.deploy_permutations())
 
         class DeployActor(nn.Module):
-            def __init__(self, normalizer, actor):
+            def __init__(self, normalizer, ac):
                 super().__init__()
-                self.normalizer, self.actor = normalizer, actor
+                self.normalizer, self.ac = normalizer, ac
 
             def forward(self, x):
-                return self.actor(self.normalizer(x[:, idx_in]))[:, idx_out]
+                return self.ac.act_inference(self.normalizer(x[:, idx_in]))[:, idx_out]
 
         # the observation is fed in the deploy joint order: permute the example so that the traced graph is exercised on it
         example = obs[:1][:, torch.argsort(idx_in)]
         with torch.no_grad():
             torch.onnx.export(
-                DeployActor(self.normalizers["policy"], self.ac.actor), example, os.path.join(export_model_dir, "actor.onnx"),
+                DeployActor(self.normalizers["policy"], self.ac), example, os.path.join(export_model_dir, "actor.onnx"),
                 input_names=["input"], output_names=["output"], opset_version=18,
             )  # fmt: skip
         print(f"Exported the ACP actor (deploy joint order, normalizer inside) to {os.path.join(export_model_dir, 'actor.onnx')}")
 
     def policy_graph(self, deploy_order: bool) -> nn.Module:
-        """Module ``planner_obs`` (N, 939) -> (actions, contacts, occupancy) with the planner in the loop (see :meth:`export_as_onnx`)."""
-        idx_in, idx_out = self.deploy_permutations() if deploy_order else (torch.arange(POLICY_OBS_DIM), torch.arange(ACT_DIM))
-        planner, normalizer, actor = self.planner, self.normalizers["policy"], self.ac.actor
+        """Module ``planner_obs`` (N, 939) [and ``depth_image`` (N, C, H, W) when ``has_depth``] -> (actions, contacts, occupancy)
+        with the planner in the loop (see :meth:`export_as_onnx`)."""
+        idx_in, idx_out = self.deploy_permutations() if deploy_order else (torch.arange(self.policy_obs_dim), torch.arange(ACT_DIM))
+        planner, normalizer, ac = self.planner, self.normalizers["policy"], self.ac
         device = next(planner.parameters()).device
         idx_proprio, idx_out = idx_in[:PLANNER_PROPRIO].to(device), idx_out.to(device)  # the joint blocks all lie in the first 375 entries
+        has_tracker_scan, has_depth = self.has_tracker_scan, self.has_depth
 
         class PolicyGraph(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.planner, self.normalizer, self.actor = planner, normalizer, actor
+                self.planner, self.normalizer, self.ac = planner, normalizer, ac
 
-            def forward(self, planner_obs):
+            def forward(self, planner_obs, depth_image: torch.Tensor | None = None):
                 proprio = planner_obs[:, :PLANNER_PROPRIO][:, idx_proprio]
                 points = planner_obs[:, PLANNER_PROPRIO : PLANNER_PROPRIO + 3 * SCAN_DIM].reshape(-1, SCAN_DIM, 3)
                 goal = planner_obs[:, PLANNER_PROPRIO + 3 * SCAN_DIM :]
@@ -1673,9 +1868,15 @@ class ACPRunner:
                 target = torch.gather(physical.unsqueeze(1).expand(-1, out["alpha"].shape[1], -1, -1), 2, top[..., None, None].expand(-1, -1, 1, 3)).squeeze(2)
                 occupancy = torch.sigmoid(out["occ_logit"])
                 target = target * (occupancy > 0.5).unsqueeze(-1).to(target.dtype)
-                scan = points[:, :, 2].reshape(-1, SCAN_NY, SCAN_NX)[:, TRACKER_Y, TRACKER_X].flatten(1)  # central 9 x 7 block (z channel)
-                obs = torch.cat((proprio, scan, target.flatten(1), goal), -1)
-                return self.actor(self.normalizer(obs))[:, idx_out], target, occupancy.unsqueeze(-1)
+                parts = [proprio]
+                if has_tracker_scan:
+                    parts.append(points[:, :, 2].reshape(-1, SCAN_NY, SCAN_NX)[:, TRACKER_Y, TRACKER_X].flatten(1))  # central 9 x 7 block (z channel)
+                parts.extend((target.flatten(1), goal))
+                if has_depth:
+                    assert depth_image is not None
+                    parts.append(depth_image.flatten(1))
+                obs = torch.cat(parts, -1)
+                return self.ac.act_inference(self.normalizer(obs))[:, idx_out], target, occupancy.unsqueeze(-1)
 
         return PolicyGraph()
 
@@ -1685,12 +1886,17 @@ class ACPRunner:
         deploy_order = self.cfg["onnx_deploy_joint_order"]
         graph = self.policy_graph(deploy_order).eval()
         planner_obs = self.env.get_observations()[1]["observations"]["planner"][:1]
-        example = torch.cat((obs[:1, :PLANNER_PROPRIO], planner_obs, obs[:1, GOAL_SLICE]), -1)
+        example = torch.cat((obs[:1, :PLANNER_PROPRIO], planner_obs, obs[:1, self.goal_slice]), -1)
         if deploy_order:
             example = torch.cat((example[:, :PLANNER_PROPRIO][:, torch.argsort(self.deploy_permutations()[0][:PLANNER_PROPRIO])], example[:, PLANNER_PROPRIO:]), -1)
+        if self.has_depth:
+            depth_ex = obs[:1, self.depth_spec.obs_slice].view(1, *self.depth_spec.shape)
+            args, input_names = (example, depth_ex), ["planner_obs", "depth_image"]
+        else:
+            args, input_names = (example,), ["planner_obs"]
         with torch.no_grad():
             torch.onnx.export(
-                graph, example, os.path.join(export_model_dir, "policy.onnx"),
-                input_names=["planner_obs"], output_names=["actions", "contacts", "occupancy"], opset_version=18,
+                graph, args, os.path.join(export_model_dir, "policy.onnx"),
+                input_names=input_names, output_names=["actions", "contacts", "occupancy"], opset_version=18,
             )  # fmt: skip
-        print(f"Exported the ACP policy with the planner (939 -> 23 + contacts + occupancy) to {os.path.join(export_model_dir, 'policy.onnx')}")
+        print(f"Exported the ACP policy with the planner to {os.path.join(export_model_dir, 'policy.onnx')}")

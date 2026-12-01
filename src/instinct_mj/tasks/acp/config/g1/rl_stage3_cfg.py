@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from instinct_mj.rl.acp.stage3_config import ACPStage3Cfg
 
-from .rl_cfg import G1AcpTrackRunnerCfg
+from .rl_cfg import AcpDepthPolicyCfg, G1AcpTrackRunnerCfg
 
 
 @dataclass(kw_only=True)
@@ -33,3 +33,16 @@ class G1AcpStage3RunnerCfg(G1AcpTrackRunnerCfg, ACPStage3Cfg):
 
 def g1_acp_stage3_instinct_rl_cfg() -> G1AcpStage3RunnerCfg:
     return G1AcpStage3RunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage3RunnerCfg(G1AcpStage3RunnerCfg):
+    """Stage 3 runner cfg with Conv2d depth encoder (supports both ``tracker_perception='both'`` and ``'depth'``)."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthStage3V1"
+
+
+def g1_acp_depth_stage3_instinct_rl_cfg() -> G1AcpDepthStage3RunnerCfg:
+    return G1AcpDepthStage3RunnerCfg()

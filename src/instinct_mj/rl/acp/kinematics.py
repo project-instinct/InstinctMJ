@@ -42,6 +42,7 @@ class ACPKinematics(G1Kinematics):
                 torch.tensor(off_R, dtype=torch.float32, device=device) if fixed else None,
             ))
         super().__init__(device, joint_names, anchors, mjcf_path)
+        self.tracked_pos = torch.tensor(self.tracked_pos, device=device, dtype=torch.long)
 
     def forward(self, p, R, v, w, q, qd):
         """The first ``num_primary`` (contact links) tracked bodies, see :meth:`forward_all`."""

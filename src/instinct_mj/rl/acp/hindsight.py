@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from .layout import PROPRIO_HIST_STEPS, PROPRIO_STEP_DIM
+
 
 def label_episode(
     contact_force_z: torch.Tensor,
@@ -59,7 +61,7 @@ class HindsightReplay:
     """GPU ring buffer of labeled planner samples."""
 
     # TODO: terrain-tile partitioning and quality-based eviction.
-    shapes = dict(proprio=(375,), goal=(3,), points=(187, 3), target_pos=(9, 3), target_flag=(9,))
+    shapes = dict(proprio=(PROPRIO_HIST_STEPS * PROPRIO_STEP_DIM,), goal=(3,), points=(187, 3), target_pos=(9, 3), target_flag=(9,))
 
     def __init__(self, capacity: int, device: str = "cpu"):
         self.capacity, self.device = capacity, device

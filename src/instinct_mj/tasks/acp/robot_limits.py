@@ -5,6 +5,9 @@ Unitree G1 motor datasheet maxima per joint group (32 rad/s for the 7520-14 hip 
 waist pitch / roll, shoulders and elbows). They are numerically identical to the ones the task used before (it read the Unitree G1 datasheet table of the shared G1 asset, minus the wrist entries
 that match no joint of the welded model), so ``dof_vel_limits`` and its imagined counterpart are unchanged."""
 
+from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
+
+
 ACP_G1_JOINT_VELOCITY_LIMITS: dict[str, float] = {
     ".*_hip_pitch_joint": 32.0,
     ".*_hip_roll_joint": 20.0,
@@ -17,3 +20,6 @@ ACP_G1_JOINT_VELOCITY_LIMITS: dict[str, float] = {
     ".*_shoulder_.*_joint": 37.0,
     ".*_elbow_joint": 37.0,
 }
+
+if ARTICULATED_WRISTS:
+    ACP_G1_JOINT_VELOCITY_LIMITS.update({".*_wrist_roll_joint": 37.0, ".*_wrist_(pitch|yaw)_joint": 22.0})

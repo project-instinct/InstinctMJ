@@ -17,10 +17,33 @@ class AcpRlEnv(InstinctRlEnv):
 
     def load_managers(self) -> None:
         super().load_managers()
+        self._skip_next_sim_forward = False
         compute = self.termination_manager.compute
+        sim_forward = self.sim.forward
+
+        def guarded_forward(*args, **kwargs):
+            if self._skip_next_sim_forward:
+                self._skip_next_sim_forward = False
+                return None
+            return sim_forward(*args, **kwargs)
 
         def compute_with_fresh_kinematics(*args, **kwargs):
-            self.sim.forward()
+            sim_forward()
+            # When auto_reset=False and no step/interval events write sim state between
+            # termination_manager.compute() and step()'s post-reset sim.forward(), qpos/qvel
+            # are unmodified so the second sim.forward() in ManagerBasedRlEnv.step() is a
+            # bit-exact no-op.
+            if (
+                not self.cfg.auto_reset
+                and "step" not in self.event_manager.available_modes
+                and "interval" not in self.event_manager.available_modes
+            ):
+                self._skip_next_sim_forward = True
             return compute(*args, **kwargs)
 
+        self.sim.forward = guarded_forward
         self.termination_manager.compute = compute_with_fresh_kinematics
+
+    def reset(self, *args, **kwargs):
+        self._skip_next_sim_forward = False
+        return super().reset(*args, **kwargs)

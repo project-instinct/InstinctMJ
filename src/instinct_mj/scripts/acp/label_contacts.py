@@ -80,7 +80,7 @@ import yaml
 from scipy.spatial import ConvexHull, QhullError
 
 from instinct_mj.rl.acp.planner import CONTACT_BODIES, CONTACT_LINKS
-from instinct_mj.assets.acp_g1 import get_acp_g1_spec
+from instinct_mj.assets.acp_g1 import ACP_G1_WRIST_COLLISION, get_acp_g1_spec
 
 # disable warp module initialization messages (warp initializes lazily, in the worker processes: a CUDA context does not survive fork)
 wp.config.quiet = True
@@ -379,10 +379,11 @@ def _sample_geom(model: mujoco.MjModel, g: int) -> np.ndarray:
 
 
 class ContactLabeler:
-    def __init__(self, simplified_collision: bool = False):
+    def __init__(self, simplified_collision: bool = False, articulated_wrists: bool = False):
         # the collision geometry the labels are measured on must be the one the task simulates (``G1AcpTrackV1EnvCfg.simplified_collision``,
         # default off): the authors' collision meshes, matching v3_final / v3_train6
-        self.model = get_acp_g1_spec(simplified_collision=simplified_collision).compile()
+        self.model = get_acp_g1_spec(simplified_collision=simplified_collision, articulated_wrists=articulated_wrists).compile()
+        self.articulated_wrists = articulated_wrists
         self.data = mujoco.MjData(self.model)
         self.geom_ids: list[np.ndarray] = []
         self.local_pts: list[np.ndarray] = []  # per body, (n, 3) in geom frames
@@ -543,6 +544,8 @@ class ContactLabeler:
 
     def finish(self, features: dict, params: dict) -> dict:
         """Contact flags (``contact_segments``, then the support completion) and the sidecar arrays from the ``extract`` features."""
+        if self.articulated_wrists:
+            params = {**params, "articulated_wrists": True, "wrist_collision": ACP_G1_WRIST_COLLISION}
         framerate, min_dist, speed, pos, normal = (features[k] for k in ("framerate", "min_dist", "speed", "pos", "normal"))
         com, footprint = features["com"], features["footprint"]
         num_frames, num_bodies = min_dist.shape
@@ -658,7 +661,10 @@ def _label_one(job: tuple) -> tuple[str, dict | None]:
     if os.path.exists(out_path) and not overwrite:
         return rel, None
     if _LABELER is None:
-        _LABELER = ContactLabeler(simplified_collision=bool(params.get("simplified_collision", False)))
+        _LABELER = ContactLabeler(
+            simplified_collision=bool(params.get("simplified_collision", False)),
+            articulated_wrists=bool(params.get("articulated_wrists", False)),
+        )
     _, terrain = _get_terrain(terrain_path)
     motion = dict(np.load(os.path.join(root, rel), allow_pickle=True))
     labels = _LABELER.label(motion, terrain, params)
@@ -672,6 +678,7 @@ def main():
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--viz", default=None, help="motion path relative to the dataset folder to plot")
     parser.add_argument("--workers", type=int, default=1, help="processes over clips")
+    parser.add_argument("--articulated-wrists", action="store_true", help="label the 29-joint ACP G1 with actuated wrist geometry")
     parser.add_argument("--d-on", type=float, default=D_ON, help="feet")
     parser.add_argument("--d-off", type=float, default=D_OFF, help="feet")
     parser.add_argument("--d-touch", type=float, default=D_TOUCH, help="feet; the other bodies touch below --d-on-body")
@@ -690,15 +697,16 @@ def main():
     parser.add_argument("--quasi-static-v", type=float, default=QUASI_STATIC_V)
     parser.add_argument("--quasi-static-a", type=float, default=QUASI_STATIC_A)
     parser.add_argument(
-        "--simplified-collision", dest="simplified_collision", action="store_true", default=False,
-        help="measure the labels on the analytic collision primitives of the legs / upper body (the task's simplified_collision, "
-        "default off) instead of the authors' collision meshes (matching v3_final / v3_train6)",
+        "--simplified-collision", dest="simplified_collision", action="store_true", default=None,
+        help="label the analytic collision primitives of the legs and upper body (default with --articulated-wrists)",
     )
     parser.add_argument(
         "--mesh-collision", dest="simplified_collision", action="store_false",
-        help="measure on the authors' collision meshes (the default; ``G1AcpTrackV1EnvCfg.simplified_collision=False``)",
+        help="label the legacy mesh body geometry (default with fixed wrists)",
     )  # fmt: skip
     args = parser.parse_args()
+    if args.simplified_collision is None:
+        args.simplified_collision = args.articulated_wrists
     os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU only (MuJoCo kinematics, warp BVH on the CPU): the GPU belongs to the training jobs
     root = os.path.abspath(os.path.expanduser(args.dataset))
     with open(os.path.join(root, "metadata.yaml")) as f:
@@ -709,6 +717,7 @@ def main():
         move_frames=args.move_frames, skid_frames=args.skid_frames, min_duration=args.min_duration, min_duration_foot=args.min_duration_foot,
         min_duration_hand=args.min_duration_hand, min_normal_z=args.min_normal_z, support=not args.no_support,
         simplified_collision=args.simplified_collision,
+        articulated_wrists=args.articulated_wrists,
         support_d=args.support_d, support_margin=args.support_margin, quasi_static_v=args.quasi_static_v, quasi_static_a=args.quasi_static_a,
     )  # fmt: skip
     jobs = [(root, entry["motion_file"], os.path.join(root, terrain_files[entry["terrain_id"]]), entry["terrain_id"], params, args.overwrite) for entry in meta["motion_files"]]

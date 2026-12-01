@@ -13,6 +13,7 @@ Values the paper does not give are marked ``# ACP-unspecified``.
 """
 
 import math
+import os
 from dataclasses import MISSING, dataclass, field
 
 import mjlab.envs.mdp as mdp
@@ -27,17 +28,19 @@ from mjlab.utils.noise import UniformNoiseCfg
 
 import instinct_mj.envs.mdp as instinct_mdp
 import instinct_mj.tasks.acp.mdp as acp_mdp
+from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS, PROPRIO_HIST_STEPS
 from instinct_mj.envs.manager_based_rl_env_cfg import InstinctRlEnvCfg
 from instinct_mj.managers import MultiRewardCfg
 from instinct_mj.tasks.acp.robot_limits import ACP_G1_JOINT_VELOCITY_LIMITS
-from instinct_mj.tasks.acp.scene_cfg import AcpSceneCfg
+from instinct_mj.tasks.acp.scene_cfg import AcpSceneCfg, make_acp_depth_camera
 
-PROPRIO_HISTORY_LENGTH = 5
+PROPRIO_HISTORY_LENGTH = PROPRIO_HIST_STEPS
+TRACKER_PERCEPTION_MODES = ("heightmap", "depth", "both")
 
 # Velocity limits of the joints of the robot: ``robot_limits.ACP_G1_JOINT_VELOCITY_LIMITS`` (the authors' model has none; datasheet values, see there).
 
 # The 23 controlled joints: all joints of the robot (the wrists are welded in the ACP G1; the regex keeps the wrist-free selection explicit).
-ACTION_JOINT_NAMES = (r"^(?!.*wrist).*$",)
+ACTION_JOINT_NAMES = (r".*",) if ARTICULATED_WRISTS else (r"^(?!.*wrist).*$",)
 
 # Reward terms read the reference through this command term (SuperMimic reads the term parameters from the env).
 CONTACTS_COMMAND = "acp_reference_contacts"
@@ -65,9 +68,20 @@ def make_actions() -> dict[str, mdp.JointPositionActionCfg]:
     }
 
 
-def make_observations() -> dict[str, ObsGroupCfg]:
-    """``policy`` (tracker, 468), ``planner`` (561) and ``critic`` (353, privileged) groups."""
+def make_observations(
+    *,
+    tracker_perception: str = "heightmap",
+    depth_history_frames: int = 8,
+    depth_history_skip: int = 5,
+    depth_delay_range: tuple[int, int] = (0, 1),
+    depth_debug_vis: bool = False,
+) -> dict[str, ObsGroupCfg]:
+    """``policy`` (tracker: heightmap / depth / both), ``planner`` (561) and ``critic`` (353, privileged) groups."""
+    if tracker_perception not in TRACKER_PERCEPTION_MODES:
+        raise ValueError(f"tracker_perception must be one of {TRACKER_PERCEPTION_MODES}, got {tracker_perception!r}")
     action_joints = SceneEntityCfg("robot", joint_names=ACTION_JOINT_NAMES)
+    use_heightmap = tracker_perception in ("heightmap", "both")
+    use_depth = tracker_perception in ("depth", "both")
 
     policy_terms = {
         # proprioception, 5-step history (oldest first), flattened term-major
@@ -98,23 +112,38 @@ def make_observations() -> dict[str, ObsGroupCfg]:
             history_length=PROPRIO_HISTORY_LENGTH,
         ),
         "last_action": ObsTermCfg(func=mdp.last_action, history_length=PROPRIO_HISTORY_LENGTH),
+    }
+    if use_heightmap:
         # 9 x 7 scan (central block of the 17 x 11 planner scan), base_z - hit_z - 0.5
-        "tracker_height_scan": ObsTermCfg(
+        policy_terms["tracker_height_scan"] = ObsTermCfg(
             func=acp_mdp.tracker_height_scan,
             params={"sensor_name": "height_scanner", "offset": 0.5},
             noise=UniformNoiseCfg(n_min=-0.1, n_max=0.1),
-        ),
-        # next contact target of the 9 contact bodies in the base-yaw frame (noise on the valid entries inside the term)
-        "contact_targets": ObsTermCfg(
-            func=acp_mdp.contact_targets,
-            params={"command_name": CONTACTS_COMMAND, "noise": 0.1},
-        ),
-        "goal_command": ObsTermCfg(
-            func=mdp.generated_commands,
-            params={"command_name": GOAL_COMMAND},
-            noise=UniformNoiseCfg(n_min=-0.2, n_max=0.2),
-        ),
-    }
+        )
+    # next contact target of the 9 contact bodies in the base-yaw frame (noise on the valid entries inside the term)
+    policy_terms["contact_targets"] = ObsTermCfg(
+        func=acp_mdp.contact_targets,
+        params={"command_name": CONTACTS_COMMAND, "noise": 0.1},
+    )
+    policy_terms["goal_command"] = ObsTermCfg(
+        func=mdp.generated_commands,
+        params={"command_name": GOAL_COMMAND},
+        noise=UniformNoiseCfg(n_min=-0.2, n_max=0.2),
+    )
+    if use_depth:
+        # Multi-frame depth history stack (C, H, W), placed last so ParallelLayer outputs [non_depth, z] contiguously.
+        policy_terms["depth_image"] = ObsTermCfg(
+            func=instinct_mdp.delayed_visualizable_image,
+            params={
+                "data_type": "distance_to_image_plane_noised_history",
+                "sensor_cfg": SceneEntityCfg("camera"),
+                "history_skip_frames": max(int(depth_history_skip), 1),
+                "num_output_frames": max(int(depth_history_frames), 1),
+                "delayed_frame_ranges": tuple(depth_delay_range),
+                "debug_vis": depth_debug_vis,
+            },
+            noise=None,
+        )
 
     # The planner additionally reads the proprioception history and the goal from the policy group.
     planner_terms = {
@@ -151,7 +180,8 @@ def make_observations() -> dict[str, ObsGroupCfg]:
     }
 
     return {
-        "policy": ObsGroupCfg(terms=policy_terms, enable_corruption=True, concatenate_terms=True),
+        # Keep concatenate_terms=True for heightmap-only (unchanged v1); False for depth/both so (C, H, W) shape is preserved for Conv2dHeadModel.
+        "policy": ObsGroupCfg(terms=policy_terms, enable_corruption=True, concatenate_terms=not use_depth),
         "planner": ObsGroupCfg(terms=planner_terms, enable_corruption=True, concatenate_terms=True),
         "critic": ObsGroupCfg(terms=critic_terms, enable_corruption=False, concatenate_terms=True),
     }
@@ -165,7 +195,7 @@ def make_rewards() -> dict[str, RewTermCfg]:
     ``track_body_lin_vel`` (1.0), ``track_body_ang_vel`` (3.14). SuperMimic's two root terms are not added (``track_base_pos`` covers them)."""
     action_joints = SceneEntityCfg("robot", joint_names=ACTION_JOINT_NAMES)
     command = {"command_name": CONTACTS_COMMAND}
-    return {
+    rewards = {
         "track_base_pos": RewTermCfg(
             func=acp_mdp.track_base_pos,
             weight=3.0,
@@ -179,12 +209,30 @@ def make_rewards() -> dict[str, RewTermCfg]:
         "track_joint_pos": RewTermCfg(
             func=acp_mdp.track_joint_pos,
             weight=2.5,
-            params={**command, "sigma": 2.0, "asset_cfg": action_joints},
+            params={
+                **command,
+                "sigma": 2.0,
+                "asset_cfg": action_joints,
+                **(
+                    {"wrist_scale": float(os.environ["ACP_WRIST_TRACK_SCALE"])}
+                    if float(os.environ.get("ACP_WRIST_TRACK_SCALE", "1.0")) != 1.0
+                    else {}
+                ),
+            },
         ),
         "track_joint_vel": RewTermCfg(
             func=acp_mdp.track_joint_vel,
             weight=0.5,
-            params={**command, "sigma": 10.0, "asset_cfg": action_joints},
+            params={
+                **command,
+                "sigma": 10.0,
+                "asset_cfg": action_joints,
+                **(
+                    {"wrist_scale": float(os.environ["ACP_WRIST_TRACK_SCALE"])}
+                    if float(os.environ.get("ACP_WRIST_TRACK_SCALE", "1.0")) != 1.0
+                    else {}
+                ),
+            },
         ),
         "track_contact_label": RewTermCfg(
             func=acp_mdp.track_contact_label,
@@ -245,6 +293,31 @@ def make_rewards() -> dict[str, RewTermCfg]:
             params={**command, "max_value": 1e4, "mode": "vel1"},  # Table 3: min(1e4, sum_b |p''_b|)
         ),
     }
+    tr_w = float(os.environ.get("ACP_TORQUE_RATIO_WEIGHT", "0.0"))
+    if tr_w != 0.0:
+        rewards["torque_ratio"] = RewTermCfg(
+            func=acp_mdp.torque_ratio_penalty,
+            weight=-abs(tr_w),
+            params={
+                "asset_cfg": action_joints,
+                "soft_ratio": float(os.environ.get("ACP_TORQUE_SOFT_RATIO", "0.60")),
+                "excess_scale": float(os.environ.get("ACP_TORQUE_EXCESS_SCALE", "4.0")),
+                "arm_mult": float(os.environ.get("ACP_ARM_TORQUE_MULT", "2.0")),
+            },
+        )
+    aq_w = float(os.environ.get("ACP_ARM_QUIET_WEIGHT", "0.0"))
+    if aq_w != 0.0:
+        rewards["arm_quiet"] = RewTermCfg(
+            func=acp_mdp.arm_quiet_penalty,
+            weight=-abs(aq_w),
+            params={
+                "asset_cfg": action_joints,
+                "vel_scale": float(os.environ.get("ACP_ARM_QUIET_VEL_SCALE", "0.05")),
+                "action_rate_scale": float(os.environ.get("ACP_ARM_QUIET_ACT_SCALE", "2.0")),
+                "wrist_mult": float(os.environ.get("ACP_ARM_QUIET_WRIST_MULT", "2.5")),
+            },
+        )
+    return rewards
 
 
 def make_events() -> dict[str, EventTermCfg]:
@@ -499,6 +572,70 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
     the contact sensor's |F_z| > 1 N (the imagination then uses the world model's contact head, as the ACP authors' SuperMimic), "sdf" = the signed distance of the body collision
     capsules to the terrain primitives (exact) is below ``d_on`` (``rl/acp/sdf_contact.py``; the imagination uses its soft version). Keep it equal to the runner's ``contact_detect``."""
 
+    # ---- tracker perception (heightmap-only by default; "depth" or "both" enable the head depth camera + history) ----
+    tracker_perception: str = "heightmap"
+    """Tracker exteroception mode: "heightmap" (default v1: 9 x 7 scan, no camera), "depth" (multi-frame depth stack only,
+    replacing the tracker scan), or "both" (9 x 7 height scan paired with multi-frame depth stack, e.g. for tunnels/overhangs).
+    Planner, world model and critic keep the 17 x 11 height scanner in all modes."""
+    depth_shape: tuple[int, int] = (20, 30)
+    """Processed depth image resolution ``(H, W)`` (default ``(20, 30)``, i.e. 30 x 20 width x height)."""
+    depth_history_frames: int = 8
+    """Number of historical depth frames stacked in the tracker's ``depth_image`` observation (default 8)."""
+    depth_history_skip: int = 5
+    """Control-step stride between frames in the depth history stack (default 5: 8 frames cover 35 steps = 0.70 s at 50 Hz)."""
+    depth_delay_range: tuple[int, int] = (0, 1)
+    """Per-episode randomized camera frame delay ``(min, max)`` in control steps (default ``(0, 1)``; disabled in Play)."""
+    depth_range: tuple[float, float] = (0.0, 2.5)
+    """Depth clipping / normalization range in meters ``(near, far)`` mapped to ``[0, 1]`` (default ``(0.0, 2.5)``)."""
+    depth_noise: bool = True
+    """Enable D435i sensor noise stages (contour, artifact, stereo Gaussian, blur, too-close) before normalize / crop."""
+
+    def configure_perception(self) -> None:
+        """Apply ``tracker_perception`` to ``scene.sensors``, ``observations['policy']`` and ``events``.
+        No-op for the default ``tracker_perception == 'heightmap'`` so v1 configs stay untouched."""
+        if self.tracker_perception not in TRACKER_PERCEPTION_MODES:
+            raise ValueError(f"tracker_perception must be one of {TRACKER_PERCEPTION_MODES}, got {self.tracker_perception!r}")
+        if self.tracker_perception == "heightmap":
+            return
+        frames = max(int(self.depth_history_frames), 1)
+        skip = max(int(self.depth_history_skip), 1)
+        max_delay = max(int(self.depth_delay_range[1]), 0)
+        history_len = (frames - 1) * skip + max_delay + 1
+        step_dt = float(self.decimation) * float(self.sim.mujoco.timestep)
+        cam_cfg = make_acp_depth_camera(
+            depth_shape=self.depth_shape,
+            history_length=history_len,
+            depth_range=self.depth_range,
+            enable_noise=self.depth_noise,
+            update_period=step_dt,
+        )
+        # Replace any existing camera sensor so __post_init__ stays idempotent across subclasses (e.g. PLAY).
+        other_sensors = tuple(s for s in self.scene.sensors if getattr(s, "name", None) != "camera")
+        self.scene.sensors = other_sensors + (cam_cfg,)
+        obs = make_observations(
+            tracker_perception=self.tracker_perception,
+            depth_history_frames=frames,
+            depth_history_skip=skip,
+            depth_delay_range=self.depth_delay_range,
+        )
+        self.observations["policy"] = obs["policy"]
+        self.events["randomize_camera_offsets"] = EventTermCfg(
+            func=instinct_mdp.randomize_ray_offsets,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("camera"),
+                "offset_pose_ranges": {
+                    "x": (-0.01, 0.01),
+                    "y": (-0.01, 0.01),
+                    "z": (-0.01, 0.01),
+                    "roll": (-math.radians(2), math.radians(2)),
+                    "pitch": (-math.radians(10), math.radians(10)),
+                    "yaw": (-math.radians(2), math.radians(2)),
+                },
+                "distribution": "uniform",
+            },
+        )
+
     def disable_randomization(self) -> None:
         """Evaluation: no domain randomization and no observation noise (the reset keeps the reference state)."""
         for name in (
@@ -513,6 +650,8 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
             "odometry",
         ):
             self.events[name] = None
+        if "randomize_camera_offsets" in self.events:
+            self.events["randomize_camera_offsets"] = None
         reset_robot = self.events["reset_robot"].params
         reset_robot["randomize_pose_range"] = {"z": (0.0, 0.0)}
         reset_robot["randomize_velocity_range"] = {}
@@ -520,4 +659,6 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
         for group in self.observations.values():
             group.enable_corruption = False
         self.observations["policy"].terms["contact_targets"].params["noise"] = 0.0
+        if "depth_image" in self.observations["policy"].terms:
+            self.observations["policy"].terms["depth_image"].params["delayed_frame_ranges"] = (0, 0)
         self.observations["planner"].terms["planner_height_scan"].params["z_noise_std"] = 0.0

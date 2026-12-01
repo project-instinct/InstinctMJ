@@ -56,53 +56,37 @@ def depth_contour_noise(
     cfg: noise_cfg.DepthContourNoiseCfg,
     env_ids: torch.Tensor | Sequence[int],
 ) -> torch.Tensor:
-    device = cfg.device
-    contour_detection_kernel = torch.zeros(
-        (8, 1, 3, 3),
-        dtype=torch.float32,
-        device=device,
-    )
-    contour_detection_kernel[0, :, 1, 1] = 0.5
-    contour_detection_kernel[0, :, 0, 0] = -0.5
-    contour_detection_kernel[1, :, 1, 1] = 0.1
-    contour_detection_kernel[1, :, 0, 1] = -0.1
-    contour_detection_kernel[2, :, 1, 1] = 0.5
-    contour_detection_kernel[2, :, 0, 2] = -0.5
-    contour_detection_kernel[3, :, 1, 1] = 1.2
-    contour_detection_kernel[3, :, 1, 0] = -1.2
-    contour_detection_kernel[4, :, 1, 1] = 1.2
-    contour_detection_kernel[4, :, 1, 2] = -1.2
-    contour_detection_kernel[5, :, 1, 1] = 0.5
-    contour_detection_kernel[5, :, 2, 0] = -0.5
-    contour_detection_kernel[6, :, 1, 1] = 0.1
-    contour_detection_kernel[6, :, 2, 1] = -0.1
-    contour_detection_kernel[7, :, 1, 1] = 0.5
-    contour_detection_kernel[7, :, 2, 2] = -0.5
-
     original_shape = data.shape
     if data.dim() == 4 and data.shape[-1] == 1:
-        data = data.permute(0, 3, 1, 2)
+        x = data.permute(0, 3, 1, 2)
     elif data.dim() == 3:
-        data = data.unsqueeze(1)
+        x = data.unsqueeze(1)
+    else:
+        x = data
 
-    mask = (
-        F.max_pool2d(
-            torch.abs(F.conv2d(data, contour_detection_kernel, padding=1)).max(dim=1, keepdim=True)[0],
-            kernel_size=cfg.maxpool_kernel_size,
-            stride=1,
-            padding=int(cfg.maxpool_kernel_size / 2),
-        )
-        > cfg.contour_threshold
-    )
+    # Exact equivalent of the 8-channel 3x3 zero-padded contour conv2d, without cuDNN calls
+    # (avoids cuDNN benchmark autotuning stalls on variable partial-reset batch sizes).
+    xp = F.pad(x, (1, 1, 1, 1), mode="constant", value=0.0)
+    h, w = x.shape[-2], x.shape[-1]
+    c = x
+    d = torch.maximum((0.5 * (c - xp[..., 0:h, 0:w])).abs(), (0.1 * (c - xp[..., 0:h, 1 : w + 1])).abs())
+    d = torch.maximum(d, (0.5 * (c - xp[..., 0:h, 2 : w + 2])).abs())
+    d = torch.maximum(d, (1.2 * (c - xp[..., 1 : h + 1, 0:w])).abs())
+    d = torch.maximum(d, (1.2 * (c - xp[..., 1 : h + 1, 2 : w + 2])).abs())
+    d = torch.maximum(d, (0.5 * (c - xp[..., 2 : h + 2, 0:w])).abs())
+    d = torch.maximum(d, (0.1 * (c - xp[..., 2 : h + 2, 1 : w + 1])).abs())
+    d = torch.maximum(d, (0.5 * (c - xp[..., 2 : h + 2, 2 : w + 2])).abs())
 
-    data = torch.where(mask, torch.zeros_like(data), data)
+    if cfg.maxpool_kernel_size > 1:
+        d = F.max_pool2d(d, kernel_size=cfg.maxpool_kernel_size, stride=1, padding=int(cfg.maxpool_kernel_size / 2))
+    x = torch.where(d > cfg.contour_threshold, torch.zeros_like(x), x)
 
     if len(original_shape) == 4 and original_shape[-1] == 1:
-        data = data.permute(0, 2, 3, 1)
+        x = x.permute(0, 2, 3, 1)
     elif len(original_shape) == 3:
-        data = data.squeeze(1)
+        x = x.squeeze(1)
 
-    return data
+    return x
 
 
 def depth_artifact_noise(
@@ -479,16 +463,50 @@ def blind_spot_noise(
     return data_modified
 
 
+def _gaussian_1d_weights(k: int, sigma: float) -> list[float]:
+    half = k // 2
+    vals = [float(torch.exp(torch.tensor(-0.5 * ((i - half) / sigma) ** 2))) for i in range(k)]
+    s = sum(vals)
+    return [v / s for v in vals]
+
+
 def gaussian_blur_noise(
     data: torch.Tensor,
     cfg: noise_cfg.GaussianBlurNoiseCfg,
     env_ids: torch.Tensor | Sequence[int],
 ) -> torch.Tensor:
-    data = data.permute(0, 3, 1, 2)
-    blur_transform = GaussianBlur(kernel_size=cfg.kernel_size, sigma=cfg.sigma)
-    blurred = blur_transform(data)
-    blurred = blurred.permute(0, 2, 3, 1)
-    return blurred
+    # Separable reflect-padded Gaussian blur matching torchvision.transforms.GaussianBlur,
+    # using pure tensor slicing to avoid cuDNN benchmark autotune stalls (~90 ms) on variable
+    # partial-reset batch sizes.
+    k = cfg.kernel_size
+    kh, kw = (int(k), int(k)) if isinstance(k, int) else (int(k[0]), int(k[1]))
+    s = cfg.sigma
+    if isinstance(s, (tuple, list)):
+        sigma = float(random.uniform(float(s[0]), float(s[1])))
+    else:
+        sigma = float(s)
+    wh = _gaussian_1d_weights(kh, sigma)
+    ww = _gaussian_1d_weights(kw, sigma)
+    ph, pw = kh // 2, kw // 2
+
+    # data: (N, H, W, C) -> blur along W then H using reflect padding (matches torchvision)
+    x = data.permute(0, 3, 1, 2)  # (N, C, H, W)
+    h, w = x.shape[-2], x.shape[-1]
+    if pw > 0:
+        xw = F.pad(x, (pw, pw, 0, 0), mode="reflect")
+        out_w = ww[0] * xw[..., 0:w]
+        for j in range(1, kw):
+            out_w = out_w + ww[j] * xw[..., j : j + w]
+    else:
+        out_w = x
+    if ph > 0:
+        xh = F.pad(out_w, (0, 0, ph, ph), mode="reflect")
+        out = wh[0] * xh[..., 0:h, :]
+        for i in range(1, kh):
+            out = out + wh[i] * xh[..., i : i + h, :]
+    else:
+        out = out_w
+    return out.permute(0, 2, 3, 1)
 
 
 def random_gaussian_noise(
@@ -540,17 +558,18 @@ def _stereo_too_close_noise_all(
     full_block_mask = vertical_block_mask & too_close_mask
     half_block_mask = (~vertical_block_mask) & too_close_mask
 
-    # The original loops over a shuffled copy of ``full_block_values`` and overwrites ALL full-block pixels in every iteration, so
-    # only the last value (uniform over the values) and the last artifact buffer matter: draw just those.
-    pixel_value = random.choice(cfg.full_block_values)
-    artifacts_buffer = _add_depth_artifacts(
-        torch.ones_like(data),
-        cfg.full_block_artifacts_prob,
-        cfg.full_block_height_mean_std,
-        cfg.full_block_width_mean_std,
-        device=data.device,
-    )
-    data = torch.where(full_block_mask, (1 - artifacts_buffer) * pixel_value, data)
+    # Only sample expensive rectangular artifacts on images that actually have a full-block column.
+    fb_envs = full_block_mask.flatten(1).any(1).nonzero(as_tuple=False).squeeze(-1)
+    if fb_envs.numel() > 0:
+        pixel_value = random.choice(cfg.full_block_values)
+        artifacts_buffer = _add_depth_artifacts(
+            torch.ones_like(data[fb_envs]),
+            cfg.full_block_artifacts_prob,
+            cfg.full_block_height_mean_std,
+            cfg.full_block_width_mean_std,
+            device=data.device,
+        )
+        data[fb_envs] = torch.where(full_block_mask[fb_envs], (1 - artifacts_buffer) * pixel_value, data[fb_envs])
 
     half_block_spark = (
         _torch_rand_float(

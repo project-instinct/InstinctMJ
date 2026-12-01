@@ -62,17 +62,37 @@ def track_base_vel(
     return torch.exp(-lin_err / sigma_lin_vel**2 - ang_err / sigma_ang_vel**2)
 
 
+def _wrist_track_weights(robot: Entity, jids, wrist_scale: float, dtype, device) -> torch.Tensor:
+    cache_key = (id(robot), float(wrist_scale), str(jids))
+    w = getattr(_wrist_track_weights, "_cache", {}).get(cache_key)
+    if w is None or w.device != device or w.dtype != dtype:
+        names = robot.joint_names if isinstance(jids, slice) else [robot.joint_names[int(i)] for i in jids]
+        w = torch.tensor(
+            [wrist_scale if "wrist" in nm else 1.0 for nm in names],
+            dtype=dtype,
+            device=device,
+        )
+        if not hasattr(_wrist_track_weights, "_cache"):
+            _wrist_track_weights._cache = {}
+        _wrist_track_weights._cache[cache_key] = w
+    return w
+
+
 def track_joint_pos(
     env: ManagerBasedRlEnv,
     command_name: str,
     sigma: float = 2.0,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    wrist_scale: float = 1.0,
 ) -> torch.Tensor:
     """exp(-|wrap_pi(q - q*)|^2 / sigma_q^2) over the action joints."""
     term: AcpReferenceContacts = env.command_manager.get_term(command_name)
     ref_q = term.motion_reference.reference_frame.joint_pos[:, 0, asset_cfg.joint_ids]
     err = wrap_to_pi(term.robot.data.joint_pos[:, asset_cfg.joint_ids] - ref_q)
-    return torch.exp(-err.square().sum(-1) / sigma**2)
+    sq = err.square()
+    if wrist_scale != 1.0:
+        sq = sq * _wrist_track_weights(term.robot, asset_cfg.joint_ids, wrist_scale, sq.dtype, sq.device)
+    return torch.exp(-sq.sum(-1) / sigma**2)
 
 
 def track_joint_vel(
@@ -80,12 +100,16 @@ def track_joint_vel(
     command_name: str,
     sigma: float = 10.0,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    wrist_scale: float = 1.0,
 ) -> torch.Tensor:
     """exp(-|qd - qd*|^2 / sigma_qd^2) over the action joints."""
     term: AcpReferenceContacts = env.command_manager.get_term(command_name)
     ref_qd = term.motion_reference.reference_frame.joint_vel[:, 0, asset_cfg.joint_ids]
     err = term.robot.data.joint_vel[:, asset_cfg.joint_ids] - ref_qd
-    return torch.exp(-err.square().sum(-1) / sigma**2)
+    sq = err.square()
+    if wrist_scale != 1.0:
+        sq = sq * _wrist_track_weights(term.robot, asset_cfg.joint_ids, wrist_scale, sq.dtype, sq.device)
+    return torch.exp(-sq.sum(-1) / sigma**2)
 
 
 def track_contact_label(env: ManagerBasedRlEnv, command_name: str, force_threshold: float = 1.0) -> torch.Tensor:
@@ -246,6 +270,81 @@ def torque_limit_excess(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = Scen
     effort_limit = model.jnt_actfrcrange[:, robot.indexing.joint_ids, 1]
     applied = torch.maximum(torch.minimum(computed, effort_limit), -effort_limit)
     return (computed - applied).abs()[:, asset_cfg.joint_ids].sum(-1)
+
+
+def torque_ratio_penalty(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    soft_ratio: float = 0.60,
+    excess_scale: float = 4.0,
+    arm_mult: float = 2.0,
+) -> torch.Tensor:
+    """Normalized torque utilization + soft margin excess above ``soft_ratio`` of each joint's effort limit.
+
+    Every joint is normalized by its own ``effort_limit`` so small actuators (5 Nm wrists, 25 Nm shoulders)
+    receive the same relative protection as 139 Nm knees, with an optional ``arm_mult`` multiplier on
+    shoulder / elbow / wrist joints to encourage shifting load onto the legs.
+    """
+    robot: Entity = env.scene[asset_cfg.name]
+    model = env.sim.model
+    ctrl = env.sim.data.ctrl
+    computed = torch.zeros_like(robot.data.qfrc_actuator)
+    for actuator in robot.actuators:
+        base_actuator = _unwrap_base_actuator(actuator)
+        if not isinstance(base_actuator, BuiltinPdActuator):
+            raise TypeError(f"torque_ratio_penalty supports BuiltinPdActuator only, got {type(base_actuator).__name__}.")
+        n = base_actuator.num_targets
+        ids = actuator.global_ctrl_ids
+        pos_ids, vel_ids = ids[:n], ids[n:]
+        kp = model.actuator_gainprm[:, pos_ids, 0]
+        kd = model.actuator_gainprm[:, vel_ids, 0]
+        target_ids = actuator.target_ids
+        q = robot.data.joint_pos[:, target_ids]
+        qd = robot.data.joint_vel[:, target_ids]
+        computed[:, target_ids] = kp * (ctrl[:, pos_ids] - q) + kd * (ctrl[:, vel_ids] - qd)
+    effort_limit = model.jnt_actfrcrange[:, robot.indexing.joint_ids, 1].clamp(min=1e-6)
+    applied = torch.maximum(torch.minimum(computed, effort_limit), -effort_limit)
+    jids = asset_cfg.joint_ids
+    ratio_app = (applied / effort_limit)[:, jids]
+    ratio_cmd = (computed / effort_limit)[:, jids]
+    cache_key = (id(robot), float(arm_mult))
+    j_weights = getattr(torque_ratio_penalty, "_w_cache", {}).get(cache_key)
+    if j_weights is None or j_weights.device != ratio_app.device or j_weights.shape[-1] != ratio_app.shape[-1]:
+        names = robot.joint_names if isinstance(jids, slice) else [robot.joint_names[int(i)] for i in jids]
+        w_list = [arm_mult if any(k in nm for k in ("shoulder", "elbow", "wrist")) else 1.0 for nm in names]
+        j_weights = torch.tensor(w_list, dtype=ratio_app.dtype, device=ratio_app.device)
+        if not hasattr(torque_ratio_penalty, "_w_cache"):
+            torque_ratio_penalty._w_cache = {}
+        torque_ratio_penalty._w_cache[cache_key] = j_weights
+    return (j_weights * (ratio_app**2 + excess_scale * torch.relu(ratio_cmd.abs() - soft_ratio) ** 2)).sum(-1)
+
+
+def arm_quiet_penalty(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    vel_scale: float = 0.05,
+    action_rate_scale: float = 2.0,
+    wrist_mult: float = 2.5,
+) -> torch.Tensor:
+    """Penalize arm/wrist joint velocity and action-rate exclusively (legs & waist weight = 0) so arms move calmly and minimally."""
+    robot: Entity = env.scene[asset_cfg.name]
+    action_term = env.action_manager.get_term("joint_pos")
+    act_ids = action_term.target_ids
+    qd = robot.data.joint_vel[:, act_ids]
+    da = env.action_manager.action - env.action_manager.prev_action
+    cache_key = (id(robot), float(wrist_mult))
+    j_weights = getattr(arm_quiet_penalty, "_w_cache", {}).get(cache_key)
+    if j_weights is None or j_weights.device != qd.device or j_weights.shape[-1] != qd.shape[-1]:
+        names = [robot.joint_names[int(i)] for i in act_ids.tolist()]
+        w_list = [
+            wrist_mult if "wrist" in nm else (1.0 if ("shoulder" in nm or "elbow" in nm) else 0.0)
+            for nm in names
+        ]
+        j_weights = torch.tensor(w_list, dtype=qd.dtype, device=qd.device)
+        if not hasattr(arm_quiet_penalty, "_w_cache"):
+            arm_quiet_penalty._w_cache = {}
+        arm_quiet_penalty._w_cache[cache_key] = j_weights
+    return (j_weights * (vel_scale * qd.square() + action_rate_scale * da.square())).sum(-1)
 
 
 class contact_acc(ManagerTermBase):

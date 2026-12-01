@@ -27,6 +27,16 @@ __file_dir__ = os.path.dirname(os.path.realpath(__file__))
 
 ACP_G1_XML: str = os.path.join(__file_dir__, "resources/acp_g1/g1_29dof.xml")
 ACP_G1_MESHES_DIR: str = os.path.join(__file_dir__, "resources/acp_g1/meshes")
+ACP_G1_WRIST_LIMITS = {
+    "roll": (-1.97222, 1.97222),
+    "pitch": (-1.61443, 1.61443),
+    "yaw": (-1.61443, 1.61443),
+}
+ACP_G1_WRIST_AXES = {"roll": (1, 0, 0), "pitch": (0, 1, 0), "yaw": (0, 0, 1)}
+ACP_G1_WRIST_EFFORT = {"roll": 25.0, "pitch": 5.0, "yaw": 5.0}
+ACP_G1_WRIST_ARMATURE = {"roll": 0.003609725, "pitch": 0.00425, "yaw": 0.00425}
+ACP_G1_WRIST_COLLISION = "primitive"
+_WRIST_BODIES = tuple(f"{side}_wrist_{axis}_link" for side in ("left", "right") for axis in ACP_G1_WRIST_AXES)
 
 # Bodies whose collision meshes / cylinders are removed by ``simplified_collision``. The ankle *roll* links are deliberately absent: the
 # authors' 7 foot capsules define the ``foot`` contact body, they stay exactly as they are. The ankle *pitch* bodies get their small
@@ -199,10 +209,10 @@ _SIMPLIFIED_COLLISION_GEOMS: dict[str, tuple[tuple[int, tuple[float, float, floa
 }
 
 
-def _simplify_collision(spec: mujoco.MjSpec) -> None:
-    """Remove the collision mesh copies of ``SIMPLIFIED_COLLISION_BODIES`` and attach the analytic primitives (group 3, contype /
+def _simplify_collision(spec: mujoco.MjSpec, bodies: tuple[str, ...] = SIMPLIFIED_COLLISION_BODIES) -> None:
+    """Remove the collision mesh copies of the selected bodies and attach the analytic primitives (group 3, contype /
     conaffinity 1, density 0, contact parameters copied from the mesh they replace)."""
-    for body_name in SIMPLIFIED_COLLISION_BODIES:
+    for body_name in bodies:
         body = spec.body(body_name)
         # Defaults are the ACP collision class; they are overwritten by the values of the mesh being replaced below.
         friction = [1.0, 0.005, 1e-4]
@@ -256,7 +266,7 @@ def _simplify_collision(spec: mujoco.MjSpec) -> None:
             geom.rgba[:] = rgba
 
 
-def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = True) -> mujoco.MjSpec:
+def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = True, *, articulated_wrists: bool = False) -> mujoco.MjSpec:
     """The playground G1 without mocap target, sensors and motors; the pelvis (root) at a standing pose with identity orientation (the
     file spawns it prone).
 
@@ -276,6 +286,30 @@ def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = T
     pelvis.quat = [1.0, 0.0, 0.0, 0.0]
     if simplified_collision:
         _simplify_collision(spec)
+    elif articulated_wrists:
+        _simplify_collision(spec, _WRIST_BODIES)
+    if articulated_wrists:
+        for side in ("left", "right"):
+            # Leave room for the yaw housing to sweep past the roll housing.
+            # The palm sphere on the same body keeps its original fitted radius.
+            for geom in spec.body(f"{side}_wrist_yaw_link").geoms:
+                if geom.group == 3 and geom.type == _CAPSULE:
+                    geom.size[:2] *= 0.75
+        arm_scale = float(os.environ.get("ACP_ARM_EFFORT_SCALE", "1.0"))
+        for side in ("left", "right"):
+            for axis, direction in ACP_G1_WRIST_AXES.items():
+                body = spec.body(f"{side}_wrist_{axis}_link")
+                effort = ACP_G1_WRIST_EFFORT[axis] * arm_scale
+                body.add_joint(
+                    name=f"{side}_wrist_{axis}_joint",
+                    type=mujoco.mjtJoint.mjJNT_HINGE,
+                    axis=direction,
+                    range=ACP_G1_WRIST_LIMITS[axis],
+                    limited=mujoco.mjtLimited.mjLIMITED_TRUE,
+                    actfrcrange=(-effort, effort),
+                    actfrclimited=mujoco.mjtLimited.mjLIMITED_TRUE,
+                    armature=ACP_G1_WRIST_ARMATURE[axis],
+                )
     # Self-collision on by default (the ACP authors: only the self-collision *termination* is off; no term of the task counts robot-robot
     # contacts, the contact sensors and the reset penetration check match the terrain only): every robot collision geom is contype 1 /
     # conaffinity 1, MuJoCo still filters parent-child pairs. ``self_collision=False``: contype 2 / conaffinity 1 never matches between two
@@ -286,11 +320,11 @@ def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = T
     return spec
 
 
-def write_acp_g1_mjcf(simplified_collision: bool = False) -> str:
+def write_acp_g1_mjcf(simplified_collision: bool = False, *, articulated_wrists: bool = False) -> str:
     """The stripped model as a flat MJCF file (``~/.cache/instinct_mj``, content-addressed) for the kinematics of the motion reference
     (``robot_model_path``: no default classes, absolute mesh directory). Collision geoms do not affect the forward kinematics, so the
     default (meshes) file is also valid for the simplified model."""
-    spec = get_acp_g1_spec(simplified_collision=simplified_collision)
+    spec = get_acp_g1_spec(simplified_collision=simplified_collision, articulated_wrists=articulated_wrists)
     spec.meshdir = ACP_G1_MESHES_DIR
     xml = spec.to_xml()
     cache = os.path.expanduser("~/.cache/instinct_mj")

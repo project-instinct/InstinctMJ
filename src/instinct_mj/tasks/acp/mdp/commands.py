@@ -14,6 +14,8 @@ import yaml
 from mjlab.managers import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi, yaw_quat
 
+from instinct_mj.assets.acp_g1 import ACP_G1_WRIST_COLLISION
+from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.rl.acp.planner import CONTACT_BODIES, CONTACT_LINKS, TRACKED_LINKS
 
 if TYPE_CHECKING:
@@ -205,7 +207,12 @@ class AcpReferenceContacts(AcpCommandBase):
             if [str(n) for n in data["body_names"]] != list(CONTACT_BODIES):
                 raise ValueError(f"'{path}' body_names {list(data['body_names'])} != CONTACT_BODIES {CONTACT_BODIES}.")
             # the labels must be measured on the collision geometry the env simulates (v3_train6 / v3_final: the authors' meshes)
-            labelled_on = json.loads(str(data["params"])).get("simplified_collision") if "params" in data else None
+            label_params = json.loads(str(data["params"])) if "params" in data else {}
+            if ARTICULATED_WRISTS != bool(label_params.get("articulated_wrists", False)):
+                raise ValueError(f"'{path}' has incompatible wrist geometry. Re-label with the matching label_contacts wrist option.")
+            if ARTICULATED_WRISTS and label_params.get("wrist_collision") != ACP_G1_WRIST_COLLISION:
+                raise ValueError(f"'{path}' uses an older wrist collision model. Re-label with label_contacts --overwrite --articulated-wrists.")
+            labelled_on = label_params.get("simplified_collision")
             simulated = getattr(self._env.cfg, "simplified_collision", None)
             if labelled_on is not None and simulated is not None and bool(labelled_on) != bool(simulated) and self.cfg.allow_label_collision_mismatch:
                 if not getattr(AcpReferenceContacts, "_mismatch_noted", False):

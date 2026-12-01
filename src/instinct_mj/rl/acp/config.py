@@ -53,6 +53,19 @@ class ACPRunnerCfg:
     """WM-only contact command input (36: the 27 target values and their validity): the command the tracker's observation actually carries at that step (Stage 1: the reference targets with the observation noise; Stage 2: the per-env reference / planner mix; Stage 3: the planner's), stored in the buffer at collection and rebuilt from the observation in the imagination. Default off."""
     wm_contact_feedback: bool = False
     """WM-only contact probability feedback: measured at the start, then autoregressive with full gradients. Default off."""
+    # ---- visual latent (active only when the policy observation includes ``depth_image``) ----
+    latent_windows: int = 512
+    """Windows (of ``wm_batch``) on which the k-step visual-latent prediction loss is computed; every window still rolls out
+    with its latent (default 512)."""
+    latent_weight: float = 1.0
+    """Weight of the k-step visual-latent prediction loss (in units of target latent variance) relative to the dynamics loss (default 1.0)."""
+    latent_recon_images: int = 512
+    """Depth history stacks per world-model batch for the reconstruction loss that trains the policy's depth encoder (default 512)."""
+    latent_recon_weight: float = 1.0
+    """Weight of the L1 depth-stack reconstruction loss (default 1.0)."""
+    depth_recon_clean: bool = True
+    """When the camera has random noise stages, store clean frames and train the depth encoder to reconstruct the clean
+    depth stack (denoising); False reconstructs the noised stack directly and halves depth buffer memory (default True)."""
     profile_phases: bool = False
     """Log synchronized collection / WM(+termination head) / policy+critic wall times. Default off."""
     lazy_exact_heightmap: bool = True
@@ -258,6 +271,8 @@ class ACPRunnerCfg:
     skip_env_critic_obs: bool = True
     """Training: the env's "critic" observation group (reference kinematics / contact positions, never read by this runner: the critic features are analytic) is not
     computed, a zero tensor of its shape is returned (~20 % of a collection step at 2048 envs; no effect on learning)."""
+    wm_amp: str = "none"
+    """Autocast precision for the world-model MLP, critic MLP, and depth CNN / decoder: ``"none"`` (TF32, default on heightmap tasks) or ``"bf16"`` (bf16 matmuls/convs with fp32 state integration, FK, rewards and losses)."""
     return_resume_stats: bool = True
     """Save / restore the ReturnBins sample counts and effort with the sidecar (the probabilities are rebuilt without a new effort term)."""
     restart_iteration: bool = False

@@ -7,6 +7,7 @@ import torch
 from instinct_mj.rl.supermimic.buffer import ReplayBuffer
 from .mdp import ACT_DIM, ODO_HIST, STATE_DIM, XI_DYN_DIM
 from .motion import NUM_CONTACT
+from .vision import DepthSpec, reconstruct_depth1_stack, reconstruct_depth_stack
 
 
 class ACPReplayBuffer(ReplayBuffer):
@@ -16,7 +17,7 @@ class ACPReplayBuffer(ReplayBuffer):
     """Steps of real history an imagination start needs: the pelvis pose history of the odometry model (the proprio histories need 4)."""
     hist_keys = ("s", "a_prev")
 
-    def __init__(self, T: int, N: int, device: str):
+    def __init__(self, T: int, N: int, device: str, depth_spec: DepthSpec | None = None):
         fields = {
             "s": (STATE_DIM, torch.float32),
             "s1": (STATE_DIM, torch.float32),
@@ -40,9 +41,63 @@ class ACPReplayBuffer(ReplayBuffer):
             "odo_drift": (3, torch.float32),  # odometry drift of the episode at s
             "odo_delay": ((), torch.float32),  # odometry delay [s] of the episode at s
         }
+        self.depth_spec = depth_spec
+        self.depth_history_back = 0
+        self.depth_offsets: torch.Tensor | None = None
+        if depth_spec is not None:
+            fields.update(
+                {
+                    "depth_frame": (depth_spec.frame_shape, torch.uint8),
+                    "depth1_frame": (depth_spec.frame_shape, torch.uint8),
+                    "depth_delay": ((), torch.uint8),
+                }
+            )
+            if depth_spec.recon_clean:
+                fields.update(
+                    {
+                        "depth_clean": (depth_spec.frame_shape, torch.uint8),
+                        "depth1_clean": (depth_spec.frame_shape, torch.uint8),
+                    }
+                )
+            self.depth_history_back = depth_spec.history_back
+            self.history_back = max(ODO_HIST - 1, self.depth_history_back)
+            self.depth_offsets = depth_spec.frame_offsets(device)
         super().__init__(T, N, NUM_CONTACT, device, fields=fields)
         self._version = 0  # mutation counter (``add``): keys the cached complete-window tables
         self._cw_cache = None
+
+    def depth_at(self, age: torch.Tensor, env: torch.Tensor, *, clean: bool = False) -> torch.Tensor:
+        """Reconstruct ``(B, C, H, W)`` depth stacks at state ``s`` of transitions ``(age, env)``."""
+        assert self.depth_offsets is not None
+        key = "depth_clean" if clean else "depth_frame"
+        return reconstruct_depth_stack(self, age, env, self.depth_offsets, frame_key=key)
+
+    def depth1_at(self, age: torch.Tensor, env: torch.Tensor, *, clean: bool = False) -> torch.Tensor:
+        """Reconstruct ``(B, C, H, W)`` depth stacks at pre-reset state ``s1`` of transitions ``(age, env)``."""
+        assert self.depth_offsets is not None
+        f0 = "depth_clean" if clean else "depth_frame"
+        f1 = "depth1_clean" if clean else "depth1_frame"
+        return reconstruct_depth1_stack(self, age, env, self.depth_offsets, frame_key=f0, frame1_key=f1)
+
+    def window_depths(self, age0: torch.Tensor, env: torch.Tensor, k: int, Bz: int, Br: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reconstruct depth stacks for a batch of k-step WM windows ``(age0, env)``:
+        ``depth0`` ``(B, C, H, W)`` at window start, ``depth1`` ``(Bz, k, C, H, W)`` noised targets at each step,
+        ``recon_in`` ``(Br, C, H, W)`` noised stacks and ``recon_tgt`` ``(Br, C, H, W)`` clean (or noised) reconstruction targets."""
+        assert self.depth_spec is not None and self.depth_offsets is not None
+        depth0 = self.depth_at(age0, env)
+        ages_k = (age0[:Bz].unsqueeze(1) + torch.arange(k, device=self.device)).flatten()
+        env_k = env[:Bz].unsqueeze(1).expand(Bz, k).flatten()
+        depth1_flat = self.depth1_at(ages_k, env_k)
+        depth1 = depth1_flat.view(Bz, k, *self.depth_spec.shape)
+        recon_in = depth1_flat[:Br]
+        recon_tgt = self.depth1_at(ages_k[:Br], env_k[:Br], clean=True) if self.depth_spec.recon_clean else recon_in
+        return depth0, depth1, recon_in, recon_tgt
+
+    def starts_at(self, age: torch.Tensor, env: torch.Tensor, hist: int):
+        start, hist_d = super().starts_at(age, env, hist)
+        if self.depth_spec is not None:
+            start["depth"] = self.depth_at(age, env)
+        return start, hist_d
 
     def eligible_starts(self, ok_fn, env_range=None, max_age=None, key: str = "f") -> torch.Tensor:
         """As ``ReplayBuffer.eligible_starts``, restricted to states whose full real history is in the buffer: ``age >= min(ep_step,
@@ -103,6 +158,11 @@ class ACPReplayBuffer(ReplayBuffer):
         cum = torch.cat((ended.new_zeros(1, hi - lo), ended.cumsum(0)), 0)
         n = self.size - k + 1
         valid = (cum[k - 1:k - 1 + n] == cum[:n]).T.contiguous()  # (env, window start)
+        depth_back = getattr(self, "depth_history_back", 0)
+        if depth_back > 0:
+            ep0 = self.data["ep_step"][rows_all[:n], lo:hi].long()
+            age0 = torch.arange(n, device=self.device).unsqueeze(1)
+            valid = valid & (age0 >= torch.clamp(ep0, max=depth_back)).T
         counts = valid.sum(-1)
         flat_prefix = valid.flatten().cumsum(0)
         base = counts.cumsum(0) - counts

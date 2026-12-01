@@ -20,6 +20,7 @@ from instinct_mj.rl.supermimic.rotations import mat_to_6d, mat_to_quat, mm, mv, 
 from instinct_mj.rl.supermimic.terrain import HeightScanner
 
 from .kinematics import ACPKinematics
+from .layout import NUM_JOINTS, PROPRIO_HIST_STEPS, PROPRIO_STEP_DIM, flatten_proprio_history
 from .motion import NUM_CONTACT, PELVIS, ACPMotion
 from .planner import CONTACT_LINKS, TRACKED_LINKS
 from .sdf_contact import VIOLATION_D, VIOLATION_LINKS, VIOLATION_REF_CLEARANCE, VIOLATION_TAU, get_violation_sdf
@@ -28,16 +29,16 @@ FEET = [CONTACT_LINKS.index("left_ankle_roll_link"), CONTACT_LINKS.index("right_
 VIOLATION_IDS = [TRACKED_LINKS.index(n) for n in VIOLATION_LINKS]  # ``kin.forward_all`` rows of the contact_violation bodies
 from instinct_mj.tasks.acp.mdp.observations import WIDE_SCAN_NUM_X, WIDE_SCAN_NUM_Y, wide_scan_offsets
 
-ACT_DIM = 23
-PROPRIO_DIM = 3 + 3 + ACT_DIM * 3  # base ang vel, projected gravity, joint pos, joint vel, last action (one step)
+ACT_DIM = NUM_JOINTS
+PROPRIO_DIM = PROPRIO_STEP_DIM
 SCAN_NY, SCAN_NX = 11, 17  # planner scan, y-major (y outer, x inner), as the env
 TRACKER_Y, TRACKER_X = slice(2, 9), slice(4, 13)  # tracker scan = central 7 (y) x 9 (x) block
 SCAN_OFFSET = 0.5  # scan value = pelvis_z - ground_z - 0.5
-POLICY_OBS_DIM = 5 * PROPRIO_DIM + 63 + 3 * NUM_CONTACT + 3
+POLICY_OBS_DIM = PROPRIO_HIST_STEPS * PROPRIO_DIM + 63 + 3 * NUM_CONTACT + 3
 ODO_HIST = 6  # pelvis pose history length of the odometry model (``PelvisRayCastSensorCfg.history_length``)
 OBS_TERMS = ("base_ang_vel", "projected_gravity", "joint_pos", "joint_vel", "last_action")
 
-NUM_J = 23  # joints of the robot (the wrists of the playground G1 are welded); all of them are action joints
+NUM_J = NUM_JOINTS
 STATE_DIM = 3 + 4 + 3 + 3 + NUM_J + NUM_J
 INV_DIM = 6 + 3 + 3 + NUM_J + NUM_J
 
@@ -134,11 +135,49 @@ class ACPMDP:
                 self.kd_nom[j] = float(model.actuator_gainprm[ctrl[n + k], 0])
                 self.effort_limit[j] = float(abs(model.jnt_actfrcrange[int(robot.indexing.joint_ids[j])]).max())
         self.vel_limit = rm.get_term_cfg("dof_vel_limits").func.velocity_limits.to(device)
+        act_names = [robot.joint_names[int(i)] for i in self.act_ids.tolist()]
+        if "torque_ratio" in self.w:
+            p_tr = self.p["torque_ratio"]
+            arm_mult = float(p_tr.get("arm_mult", 2.0))
+            self.torque_ratio_j_weights = torch.tensor(
+                [arm_mult if any(k in nm for k in ("shoulder", "elbow", "wrist")) else 1.0 for nm in act_names],
+                dtype=torch.float32,
+                device=device,
+            )
+            self.torque_ratio_soft = float(p_tr.get("soft_ratio", 0.60))
+            self.torque_ratio_excess = float(p_tr.get("excess_scale", 4.0))
+        else:
+            self.torque_ratio_j_weights = None
+        if "arm_quiet" in self.w:
+            p_aq = self.p["arm_quiet"]
+            w_mult = float(p_aq.get("wrist_mult", 2.5))
+            self.arm_quiet_j_weights = torch.tensor(
+                [w_mult if "wrist" in nm else (1.0 if ("shoulder" in nm or "elbow" in nm) else 0.0) for nm in act_names],
+                dtype=torch.float32,
+                device=device,
+            )
+            self.arm_quiet_vel_scale = float(p_aq.get("vel_scale", 0.05))
+            self.arm_quiet_act_scale = float(p_aq.get("action_rate_scale", 2.0))
+        else:
+            self.arm_quiet_j_weights = None
+        wq_s = float(self.p["track_joint_pos"].get("wrist_scale", 1.0))
+        self.track_q_weights = (
+            torch.tensor([wq_s if "wrist" in nm else 1.0 for nm in act_names], dtype=torch.float32, device=device)
+            if wq_s != 1.0
+            else None
+        )
+        wqd_s = float(self.p["track_joint_vel"].get("wrist_scale", 1.0))
+        self.track_qd_weights = (
+            torch.tensor([wqd_s if "wrist" in nm else 1.0 for nm in act_names], dtype=torch.float32, device=device)
+            if wqd_s != 1.0
+            else None
+        )
         # observation noise (uniform half-widths) of the policy group
         terms = env.cfg.observations["policy"].terms
         half = lambda name: float(terms[name].noise.n_max) if terms[name].noise is not None else 0.0  # noqa: E731
         self.proprio_noise = torch.cat([torch.full((n,), half(name)) for n, name in zip((3, 3, ACT_DIM, ACT_DIM, ACT_DIM), OBS_TERMS)]).to(device)
-        self.scan_noise = half("tracker_height_scan")
+        self.has_tracker_scan = "tracker_height_scan" in terms
+        self.scan_noise = half("tracker_height_scan") if self.has_tracker_scan else 0.0
         self.target_noise = float(terms["contact_targets"].params["noise"])
         self.planner_z_noise = float(env.cfg.observations["planner"].terms["planner_height_scan"].params["z_noise_std"])
         self.goal_noise = half("goal_command")
@@ -161,6 +200,8 @@ class ACPMDP:
         self.xi_dim = XI_DIM
         self.xi_mean = torch.zeros(XI_DIM, device=device)  # the DR-range encoding of the context (``sim.dr_range_xi_stats``; set by the runner)
         self.xi_scale = torch.ones(XI_DIM, device=device)
+        self.feet_ids = torch.tensor(FEET, device=device, dtype=torch.long)
+        self.violation_ids = torch.tensor(VIOLATION_IDS, device=device, dtype=torch.long)
 
     # ---------------- sim context ----------------
     def normalize_xi(self, xi: torch.Tensor) -> torch.Tensor:
@@ -256,12 +297,14 @@ class ACPMDP:
     def noisy_tracker_scan(self, scan63: torch.Tensor) -> torch.Tensor:
         return scan63 + self.scan_noise * (2 * torch.rand_like(scan63) - 1)
 
-    def policy_obs(self, o_hist: torch.Tensor, scan63: torch.Tensor, targets27: torch.Tensor, goal3: torch.Tensor) -> torch.Tensor:
-        """Flat ``policy`` observation group (468) in the env's term order and flattening: the 5-step histories (oldest first, time
-        major) of base_ang_vel, projected_gravity, joint_pos, joint_vel, last_action (from ``o_hist`` (B, 5, 75)), then the tracker
-        height scan, the contact targets and the goal command."""
-        hist = [o_hist[..., a:b].flatten(1) for a, b in ((0, 3), (3, 6), (6, 29), (29, 52), (52, 75))]
-        return torch.cat((*hist, scan63, targets27, goal3), -1)
+    def policy_obs(self, o_hist: torch.Tensor, scan63: torch.Tensor | None, targets27: torch.Tensor, goal3: torch.Tensor) -> torch.Tensor:
+        """Flat non-depth ``policy`` observation in the env's term order and flattening: the 5-step histories (oldest first, time
+        major) of base_ang_vel, projected_gravity, joint_pos, joint_vel, last_action (from ``o_hist`` (B, 5, PROPRIO_DIM)),
+        optional tracker height scan (``None`` in depth-only mode), contact targets and goal command."""
+        hist = flatten_proprio_history(o_hist)
+        if scan63 is None:
+            return torch.cat((hist, targets27, goal3), -1)
+        return torch.cat((hist, scan63, targets27, goal3), -1)
 
     # ---------------- odometry (actor-side pelvis pose) ----------------
     def pose_history(self, pelvis_p: torch.Tensor, pelvis_R: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -333,9 +376,20 @@ class ACPMDP:
         kp, kd = self.kp_nom * xi[..., XI_KP], self.kd_nom * xi[..., XI_KD]
         clip = lambda tau: torch.maximum(torch.minimum(tau, self.effort_limit), -self.effort_limit)  # noqa: E731
         computed = kp * (target - q1) - kd * qd1
-        limit_excess = (computed - clip(computed)).abs()[..., self.act_ids].sum(-1)
+        clip_computed = clip(computed)
+        limit_excess = (computed - clip_computed).abs()[..., self.act_ids].sum(-1)
         applied = clip(kp * (target - (q1 - self.physics_dt * qd1)) - kd * (qd1 - (qd1 - qd0) / self.decimation))
-        return (applied[..., self.act_ids] ** 2).sum(-1), limit_excess
+        torque_l2 = (applied[..., self.act_ids] ** 2).sum(-1)
+        if self.torque_ratio_j_weights is not None:
+            lim_act = self.effort_limit[self.act_ids].clamp(min=1e-6)
+            ratio_app = clip_computed[..., self.act_ids] / lim_act
+            ratio_cmd = computed[..., self.act_ids] / lim_act
+            torque_ratio = (
+                self.torque_ratio_j_weights
+                * (ratio_app**2 + self.torque_ratio_excess * torch.relu(ratio_cmd.abs() - self.torque_ratio_soft) ** 2)
+            ).sum(-1)
+            return torque_l2, limit_excess, torque_ratio
+        return torque_l2, limit_excess, None
 
     def weights(self, eta_rew: torch.Tensor) -> dict[str, torch.Tensor | float]:
         """Reward weights of the env; with the Stage 2 reward schedule the three reference-contact terms of Table 3 are multiplied by
@@ -372,8 +426,11 @@ class ACPMDP:
         c = P["track_base_vel"]
         t["track_base_vel"] = torch.exp(-((pel_v - rv) ** 2).sum(-1) / sq(c["sigma_lin_vel"]) - ((pel_w - rw) ** 2).sum(-1) / sq(c["sigma_ang_vel"]))
         err_q = wrap_to_pi(q[..., ids] - m.q[f][..., ids])
-        t["track_joint_pos"] = torch.exp(-(err_q**2).sum(-1) / sq(P["track_joint_pos"]["sigma"]))
-        t["track_joint_vel"] = torch.exp(-((qd[..., ids] - m.qd[f][..., ids]) ** 2).sum(-1) / sq(P["track_joint_vel"]["sigma"]))
+        sq_q = err_q**2 if self.track_q_weights is None else (err_q**2) * self.track_q_weights
+        t["track_joint_pos"] = torch.exp(-sq_q.sum(-1) / sq(P["track_joint_pos"]["sigma"]))
+        err_qd = qd[..., ids] - m.qd[f][..., ids]
+        sq_qd = err_qd**2 if self.track_qd_weights is None else (err_qd**2) * self.track_qd_weights
+        t["track_joint_vel"] = torch.exp(-sq_qd.sum(-1) / sq(P["track_joint_vel"]["sigma"]))
         t["track_contact_label"] = (contact * (2.0 * m.flag(f, phase).float() - 1.0)).mean(-1)
         exec_b = mv(yaw_mat(pel_R).transpose(-1, -2).unsqueeze(1), bp - pel_p.unsqueeze(1))
         ref_b = mv(yaw_mat(rR).transpose(-1, -2).unsqueeze(1), ref_links - rp.unsqueeze(1))
@@ -398,7 +455,14 @@ class ACPMDP:
         t["track_planned_contact"] = torch.exp(-err / (sq(P["track_planned_contact"]["sigma"]) * mask.sum(-1).float().clamp(min=1.0)))
         t["action_rate"] = ((a - a_prev) ** 2).sum(-1)
         t["action_rate_2nd"] = ((a - 2 * a_prev + a_prev2) ** 2).sum(-1)
-        t["joint_torque"], t["torque_limits"] = self.torque_terms(q, qd, qd0, a, a_prev, xi)  # the 23 controlled joints
+        t["joint_torque"], t["torque_limits"], _torque_ratio = self.torque_terms(q, qd, qd0, a, a_prev, xi)  # the controlled joints
+        if _torque_ratio is not None:
+            t["torque_ratio"] = _torque_ratio
+        if self.arm_quiet_j_weights is not None:
+            t["arm_quiet"] = (
+                self.arm_quiet_j_weights
+                * (self.arm_quiet_vel_scale * qd[..., ids].square() + self.arm_quiet_act_scale * (a - a_prev).square())
+            ).sum(-1)
         excess = torch.relu(self.soft_lo - q) + torch.relu(q - self.soft_hi)
         t["dof_pos_limits"] = excess[..., ids].sum(-1).clamp(max=P["dof_pos_limits"]["max_value"])
         c = P["dof_vel_limits"]
@@ -454,19 +518,19 @@ class ACPMDP:
     def violation_distance(self, S, fk=None) -> torch.Tensor:
         """Smallest terrain distance (B,) of the ``contact_violation`` bodies (the torso) from the exact SDF of their collision primitives (``fk``: ``kin.forward_all``)."""
         full = self.kin.forward_all(*S) if fk is None else fk
-        return self.violation_sdf.distance(full[0][:, VIOLATION_IDS], full[1][:, VIOLATION_IDS]).min(-1).values
+        return self.violation_sdf.distance(full[0][:, self.violation_ids], full[1][:, self.violation_ids]).min(-1).values
 
     def violation_active(self, f, origin) -> torch.Tensor:
         """``contact_violation`` applies where the reference violation bodies are further than ``VIOLATION_REF_CLEARANCE`` from the terrain (B,) (as the env term)."""
         m = self.motion
-        d = self.violation_sdf.distance(m.track_p[f][:, VIOLATION_IDS] + origin.unsqueeze(1), m.track_R[f][:, VIOLATION_IDS]).min(-1).values
+        d = self.violation_sdf.distance(m.track_p[f][:, self.violation_ids] + origin.unsqueeze(1), m.track_R[f][:, self.violation_ids]).min(-1).values
         return d > VIOLATION_REF_CLEARANCE
 
     def tracking_errors(self, bp, f, origin) -> tuple[torch.Tensor, torch.Tensor]:
         """``base_xy_too_far`` / ``foot_pos_too_far`` errors: horizontal pelvis distance to the reference pelvis, largest 3-D foot distance to the reference foot."""
         ref = self.motion.link_p[f] + origin.unsqueeze(1)
         e_xy = (bp[:, PELVIS, :2] - ref[:, PELVIS, :2]).norm(dim=-1)
-        e_foot = (bp[:, FEET] - ref[:, FEET]).norm(dim=-1).max(-1).values
+        e_foot = (bp[:, self.feet_ids] - ref[:, self.feet_ids]).norm(dim=-1).max(-1).values
         return e_xy, e_foot
 
     def link_deviation(self, S, f, origin, fk=None) -> torch.Tensor:
@@ -533,4 +597,5 @@ class ACPMDP:
                           self.critic_scan(pel_p, pel_R), xi_n), -1)  # fmt: skip
 
     def critic_dim(self) -> int:
-        return INV_DIM + 6 + NUM_J + 27 + 27 + 3 * self.num_track + 3 + 6 + 52 + NUM_CONTACT + 27 + NUM_CONTACT + 3 + self.critic_scan_dim + self.xi_dim
+        ref_kin_dim = 6 + 2 * ACT_DIM
+        return INV_DIM + 6 + NUM_J + 27 + 27 + 3 * self.num_track + 3 + 6 + ref_kin_dim + NUM_CONTACT + 27 + NUM_CONTACT + 3 + self.critic_scan_dim + self.xi_dim

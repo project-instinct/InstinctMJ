@@ -184,8 +184,9 @@ def segments(simplified: bool = True, seed: int = 0, links: tuple[str, ...] = CO
     segment, a sphere geom a degenerate one (A = B). ``sdf_contact`` computes the terrain distance of a segment exactly, so the robot side has no approximation error. Mesh geoms (only in the
     ``simplified_collision=False`` model) have no exact form: they are covered by the fitted spheres (degenerate segments) as before."""
     from instinct_mj.assets.acp_g1 import get_acp_g1_spec
+    from .layout import ARTICULATED_WRISTS
 
-    model = get_acp_g1_spec(simplified_collision=simplified).compile()
+    model = get_acp_g1_spec(simplified_collision=simplified, articulated_wrists=ARTICULATED_WRISTS).compile()
     out = {}
     for link in links:
         rng = np.random.default_rng(seed)
