@@ -21,6 +21,14 @@ We aim to industrialize Reinforcement Learning for humanoid whole-body control, 
 
 **Keywords:** mjlab, mujoco-warp, instinct_rl, humanoid
 
+## Branches
+
+| Branch | Contents |
+|---|---|
+| [`main`](https://github.com/project-instinct/InstinctMJ/tree/main) | Core `mjlab`-native task suite (locomotion, shadowing, perceptive shadowing, parkour) trained with `instinct_rl` (PPO). |
+| [`supermimic`](https://github.com/project-instinct/InstinctMJ/tree/supermimic) | Perceptive shadowing and parkour trained with **SuperMimic** (learned world model + BPTT through imagined rollouts, Render and Latent depth-vision methods). |
+| [`acp`](https://github.com/project-instinct/InstinctMJ/tree/acp) | **ACP** (*Humanoid Mobility via Attention-based Contacts*) reproduction with SuperMimic: 3-stage contact-conditioned tracker and attention contact planner (height-scan and depth-camera variants). |
+
 ## Warning
 
 This codebase is under [CC BY-NC 4.0 license](LICENSE). You may not use the material for commercial purposes, for example to advertise commercial products or redistribute the code as part of a commercial offering.
