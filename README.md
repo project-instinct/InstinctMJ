@@ -8,8 +8,7 @@
 The `acp` branch reproduces **ACP**, *Humanoid Mobility via Attention-based Contacts*
 ([arXiv 2610.31608](https://arxiv.org/abs/2610.31608)), on the Unitree G1 in `mjlab` / MuJoCo Warp, with the paper's PPO replaced by
 **SuperMimic** ([HybridRobotics/supermimic](https://github.com/HybridRobotics/supermimic)): a learned world model and backpropagation
-through imagined rollouts. The ACP MDP and contact planner follow the paper; open choices are marked `# ACP-unspecified` and listed
-in [src/instinct_mj/rl/acp/PLAN.md](src/instinct_mj/rl/acp/PLAN.md).
+through imagined rollouts. The ACP MDP and contact planner follow the paper; open choices are marked `# ACP-unspecified` in code.
 
 ## Stages
 
@@ -72,7 +71,7 @@ the same `--agent.load-run` / `--agent.load-checkpoint`. Runs are written to `lo
   in `acp_env_cfg.make_*`.
 - `src/instinct_mj/rl/acp/`: the SuperMimic runner (`runner.py`, `stage3_runner.py`), the analytic MDP of the imagination (`mdp.py`,
   `stage3_mdp.py`), the planner (`planner.py`) and its hindsight training (`stage2.py`, `hindsight.py`), optimizers and CUDA-graph
-  updates (`optim.py`), the plan and the paper's numbers (`PLAN.md`).
+  updates (`optim.py`).
 - `src/instinct_mj/scripts/acp/`: evaluation and data tools.
 - `src/instinct_mj/rl/supermimic/`: the world model and helpers shared with the perceptive shadowing tasks.
 

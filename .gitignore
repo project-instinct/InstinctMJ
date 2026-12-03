@@ -61,3 +61,8 @@ MUJOCO_LOG.TXT
 # lark-cli skill bundle installed into the checkout, not part of the repository
 /.agents/
 /skills-lock.json
+
+# Local talks, internal planning notes and pilot docs (kept locally, not tracked)
+/talks/
+/src/instinct_mj/rl/acp/PLAN.md
+/src/instinct_mj/scripts/bm_tracking/README.md
