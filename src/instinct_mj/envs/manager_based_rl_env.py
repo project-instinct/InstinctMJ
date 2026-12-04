@@ -4,11 +4,8 @@ from collections.abc import Sequence
 
 import torch
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.sim import Simulation
 from mjlab.utils.logging import print_info
 from mjlab.viewer.debug_visualizer import DebugVisualizer
-from mjlab.viewer.offscreen_renderer import OffscreenRenderer
-from prettytable import PrettyTable
 
 from instinct_mj.managers import MultiRewardCfg
 
@@ -25,70 +22,12 @@ class InstinctRlEnv(ManagerBasedRlEnv):
         render_mode: str | None = None,
         **kwargs,
     ) -> None:
-        del kwargs  # Unused.
-        self.cfg = cfg
-        if self.cfg.seed is not None:
-            self.cfg.seed = self.seed(self.cfg.seed)
-        self._sim_step_counter = 0
         self._instinct_body_lin_acc_cache: dict[str, dict[str, object]] = {}
-        self.extras = {}
-        self.obs_buf = {}
-        # Initialize the manual-reset state here because InstinctRlEnv
-        # customizes scene construction instead of calling ManagerBasedRlEnv.__init__.
-        self._manual_reset_pending = torch.zeros(self.cfg.scene.num_envs, dtype=torch.bool, device=device)
-        # Scratch buffer for per-env command dt; see ManagerBasedRlEnv.step().
-        self._command_dt = torch.zeros(self.cfg.scene.num_envs, device=device)
+        super().__init__(cfg, device=device, render_mode=render_mode, **kwargs)
 
+    def _create_scene(self, device: str):
         # Use InstinctScene so terrain cfg.class_type is honored (e.g. hacked_generator importer).
-        self.scene = self.cfg.scene_class_type(self.cfg.scene, device=device)
-        self.sim = Simulation(
-            num_envs=self.scene.num_envs,
-            cfg=self.cfg.sim,
-            device=device,
-            spec=self.scene.spec,
-            variant_info=self.scene.collect_variant_info(),
-        )
-
-        self.scene.initialize(
-            mj_model=self.sim.mj_model,
-            model=self.sim.model,
-            data=self.sim.data,
-        )
-        if self.scene.sensor_context is not None:
-            self.sim.set_sensor_context(self.scene.sensor_context)
-
-        print_info("")
-        table = PrettyTable()
-        table.title = "Base Environment"
-        table.field_names = ["Property", "Value"]
-        table.align["Property"] = "l"
-        table.align["Value"] = "l"
-        table.add_row(["Number of environments", self.num_envs])
-        table.add_row(["Environment device", self.device])
-        table.add_row(["Environment seed", self.cfg.seed])
-        table.add_row(["Physics step-size", self.physics_dt])
-        table.add_row(["Environment step-size", self.step_dt])
-        print_info(table.get_string())
-        print_info("")
-
-        self.common_step_counter = 0
-        self.episode_length_buf = torch.zeros(cfg.scene.num_envs, device=device, dtype=torch.long)
-        self.render_mode = render_mode
-        self._offline_renderer: OffscreenRenderer | None = None
-        if self.render_mode == "rgb_array":
-            renderer = OffscreenRenderer(
-                model=self.sim.mj_model,
-                cfg=self.cfg.viewer,
-                scene=self.scene,
-                sim_model=self.sim.model,
-                expanded_fields=self.sim.expanded_fields,
-            )
-            renderer.initialize()
-            self._offline_renderer = renderer
-        self.metadata["render_fps"] = 1.0 / self.step_dt
-
-        self.load_managers()
-        self.setup_manager_visualizers()
+        return self.cfg.scene_class_type(self.cfg.scene, device=device)
 
     def load_managers(self) -> None:
         """Extend mjlab manager loading with InstinctLab multi-reward routing."""

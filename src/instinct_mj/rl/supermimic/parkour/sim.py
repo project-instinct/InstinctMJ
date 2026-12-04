@@ -41,7 +41,7 @@ class ParkourSimReader:
         self.torso_threshold = float(env.termination_manager.get_term_cfg("base_contact").params["threshold"])
         self.num_contacts = 3 + self.undesired_sensor.data.force_history.shape[1]
         self.command = env.command_manager.get_term("base_velocity")
-        self.delayed = [a for a in self.robot.actuators if getattr(a, "_delay_buffer", None) is not None]
+        self.delayed = [a for a in self.robot.actuators if a.has_delay]
 
     def state(self):
         """Exact simulator state (from ``qpos`` / ``qvel``, no derived-quantity staleness)."""
@@ -99,7 +99,7 @@ class ParkourSimReader:
         """(N, num_joints) actuation delay [physics steps] of every joint, sampled per episode by the delayed actuators."""
         lags = torch.zeros(self.env.num_envs, self.robot.num_joints, device=self.env.device)
         for act in self.delayed:
-            lags[:, act.target_ids.long()] = act._delay_buffer.current_lags.float().unsqueeze(-1)
+            lags[:, act.target_ids.long()] = act.delay_buffer.current_lags.float().unsqueeze(-1)
         return lags
 
     def friction(self) -> torch.Tensor:

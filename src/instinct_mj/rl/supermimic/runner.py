@@ -116,6 +116,8 @@ class SuperMimicRunner:
             if c["latent_policy_grad"] != 0.0:
                 raise ValueError("vision='latent': latent_policy_grad is used by the parkour runner only")
         self.unwrapped.cfg.auto_reset = False
+        # The env's "critic" group is never read in SuperMimic training (critic uses analytic features).
+        env.skip_observation_group("critic")
         torch.manual_seed(c["seed"])
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -341,8 +343,8 @@ class SuperMimicRunner:
             f1, phase1, origin1 = self.motion.current_frame()
             self.obs = obs1
             if len(done_ids) > 0:
-                self.unwrapped.reset(env_ids=done_ids)
-                self.obs = torch.where(done[:, None], env.get_observations()[0], obs1)  # post-reset obs of reset envs
+                obs_reset, _ = env.reset_envs(done_ids)
+                self.obs = torch.where(done[:, None], obs_reset, obs1)  # post-reset obs of reset envs
             self.buffer.add({
                 "s": flatten_state(S), "s1": flatten_state(S1), "a": a, "a_prev": a_prev, "contact": contact,
                 "origin": origin, "r": r_sim, "f": f, "phase": phase, "ep_step": ep_step.int(), "done": done,

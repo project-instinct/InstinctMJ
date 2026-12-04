@@ -150,6 +150,7 @@ class delayed_visualizable_image(ManagerTermBase):
         )  # (num_output_frames,)
 
         self.check_delay_bounds()
+        self._batch_indices = torch.arange(env.num_envs, device=env.device, dtype=torch.long).unsqueeze(1)
 
     def check_delay_bounds(self) -> None:
         """
@@ -197,30 +198,12 @@ class delayed_visualizable_image(ManagerTermBase):
         """
         Get the delayed frames from the sensor data.
         """
-        # obtain the input image
-        images = self.sensor.data.output[self.data_type].clone()  # (N, history, H, W, C)
-        # NOTE: Only depth-related data types with history are supported for now. where C = 1.
-        images = images.squeeze(
-            -1
-        )  # (N, history, H, W, C) -> (N, history, H, W), images[:, -1] shall be the latest frame.
-        # get the delayed frames
+        # Read-only view of (N, history, H, W, 1) -> (N, history, H, W); fancy gather below allocates output.
+        images = self.sensor.data.output[self.data_type].squeeze(-1)
         frame_indices = (
             self.sensor_history_length - self.frame_offset.unsqueeze(0) - self._num_delayed_frames.unsqueeze(1) - 1
-        )  # (N, num_output_frames)
-        frame_indices = frame_indices.to(torch.long)
-        # final safety check to avoid frame_indices being out of bounds
-        assert (frame_indices >= 0).all(), f"frame_indices should be non-negative, but got {frame_indices}"
-        assert (
-            frame_indices < self.sensor_history_length
-        ).all(), f"frame_indices should be less than the sensor history length {self.sensor_history_length}"
-        # Use advanced indexing: create batch indices and use them together with frame_indices
-        batch_indices = (
-            torch.arange(images.shape[0], device=images.device)
-            .unsqueeze(1)
-            .expand(-1, frame_indices.shape[1])
-            .to(torch.long)
-        )
-        delayed_frames = images[batch_indices, frame_indices]  # (N, num_output_frames, H, W)
+        ).to(torch.long)
+        delayed_frames = images[self._batch_indices, frame_indices]  # (N, num_output_frames, H, W)
         if debug_vis:
             # (N, num_output_frames, H, W) -> (num_output_frames, H, N, W) -> (num_output_frames * H, N * W)
             _debug_visualize_image(
