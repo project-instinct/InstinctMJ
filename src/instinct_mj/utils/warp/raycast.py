@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import numpy as np
 import torch
 import warp as wp
@@ -8,6 +10,13 @@ wp.config.quiet = True
 wp.init()
 
 from . import kernels
+
+
+def _warp_stream_context(torch_device: str | torch.device):
+    dev = torch.device(torch_device)
+    if dev.type == "cuda":
+        return wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(dev)), sync_enter=False)
+    return nullcontext()
 
 
 def convert_to_warp_mesh(points: np.ndarray, indices: np.ndarray, device: str) -> wp.Mesh:
@@ -66,26 +75,26 @@ def raycast_mesh(
         ray_face_id = None
         ray_face_id_wp = wp.empty((1,), dtype=wp.int32, device=torch_device)
 
-    # launch the warp kernel
-    wp.launch(
-        kernel=kernels.raycast_mesh_kernel,
-        dim=num_rays,
-        inputs=[
-            mesh.id,
-            ray_starts_wp,
-            ray_directions_wp,
-            ray_hits_wp,
-            ray_distance_wp,
-            ray_normal_wp,
-            ray_face_id_wp,
-            float(max_dist),
-            int(return_distance),
-            int(return_normal),
-            int(return_face_id),
-        ],
-        device=mesh.device,
-    )
-    wp.synchronize()
+    # launch the warp kernel on the caller's PyTorch CUDA stream (no global device sync)
+    with _warp_stream_context(torch_device):
+        wp.launch(
+            kernel=kernels.raycast_mesh_kernel,
+            dim=num_rays,
+            inputs=[
+                mesh.id,
+                ray_starts_wp,
+                ray_directions_wp,
+                ray_hits_wp,
+                ray_distance_wp,
+                ray_normal_wp,
+                ray_face_id_wp,
+                float(max_dist),
+                int(return_distance),
+                int(return_normal),
+                int(return_face_id),
+            ],
+            device=mesh.device,
+        )
 
     if return_distance:
         ray_distance = ray_distance.to(device).view(shape[0], shape[1])
@@ -169,33 +178,32 @@ def raycast_mesh_grouped(
         ray_face_id = None
         ray_face_id_wp = wp.empty((1,), dtype=wp.int32, device=torch_device)
 
-    # launch the warp kernel
-    wp.launch(
-        kernel=kernels.raycast_mesh_kernel_grouped_transformed,
-        dim=num_rays,
-        inputs=[
-            mesh_prototype_ids_wp,
-            mesh_transforms_wp,
-            mesh_inv_transforms_wp,
-            ray_group_ids_wp,
-            mesh_ids_for_group_wp,
-            mesh_ids_slice_for_group_wp,
-            ray_starts_wp,
-            ray_directions_wp,
-            ray_hits_wp,
-            ray_distance_wp,
-            ray_normal_wp,
-            ray_face_id_wp,
-            max_dist,
-            min_dist,
-            int(return_distance),
-            int(return_normal),
-            int(return_face_id),
-        ],
-        device=meshes[0].device,
-    )
-    # NOTE: Synchronize is not needed anymore, but we keep it for now.
-    wp.synchronize()
+    # launch the warp kernel on the caller's PyTorch CUDA stream (no global device sync)
+    with _warp_stream_context(torch_device):
+        wp.launch(
+            kernel=kernels.raycast_mesh_kernel_grouped_transformed,
+            dim=num_rays,
+            inputs=[
+                mesh_prototype_ids_wp,
+                mesh_transforms_wp,
+                mesh_inv_transforms_wp,
+                ray_group_ids_wp,
+                mesh_ids_for_group_wp,
+                mesh_ids_slice_for_group_wp,
+                ray_starts_wp,
+                ray_directions_wp,
+                ray_hits_wp,
+                ray_distance_wp,
+                ray_normal_wp,
+                ray_face_id_wp,
+                max_dist,
+                min_dist,
+                int(return_distance),
+                int(return_normal),
+                int(return_face_id),
+            ],
+            device=meshes[0].device,
+        )
 
     if return_distance:
         ray_distance = ray_distance.to(device).view(shape[0], shape[1])

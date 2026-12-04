@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "mjlab-native port of InstinctLab for humanoid RL and instinct_rl workflows."
 readme = "README.md"
 license = {file = "LICENSE"}
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 dependencies = [
   "tyro>=1.0.1",
   "prettytable>=3.0.0",
@@ -26,10 +26,10 @@ dependencies = [
   "pandas",
   "coacd",
   "shapely>=2.0",
-  "warp-lang>=1.14.0",
-  "mujoco-warp~=3.11.0",
-  "mujoco~=3.11.0",
-  "mjlab==1.6.0",
+  "warp-lang>=1.15.0",
+  "mujoco-warp~=4.0.1",
+  "mujoco-core[rendering]~=4.0.1",
+  "mjlab==1.6.1",
   "instinct_rl",
 ]
 
