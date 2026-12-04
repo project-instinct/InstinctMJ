@@ -139,19 +139,6 @@ def _resolve_rollout_steps(cfg: PlayConfig) -> int | None:
     return None
 
 
-def _force_viewer_realtime_1x(viewer) -> None:
-    """Set viewer playback speed to 1x at startup."""
-    multipliers = list(getattr(viewer, "SPEED_MULTIPLIERS", ()))
-    if len(multipliers) == 0:
-        return
-    if 1.0 in multipliers:
-        speed_index = multipliers.index(1.0)
-    else:
-        speed_index = min(range(len(multipliers)), key=lambda i: abs(multipliers[i] - 1.0))
-    viewer._speed_index = int(speed_index)
-    viewer._time_multiplier = float(multipliers[speed_index])
-
-
 def _patch_world_free_camera(viewer: NativeMujocoViewer) -> None:
     cfg = getattr(viewer, "cfg", None)
     if cfg is None or not hasattr(cfg, "OriginType"):
@@ -518,11 +505,11 @@ def run_play(task_id: str, cfg: PlayConfig) -> None:
     if viewer_backend == "native":
         viewer = NativeMujocoViewer(viewer_env, policy)
         _patch_world_free_camera(viewer)
-        _force_viewer_realtime_1x(viewer)
+        viewer.reset_speed()
         viewer.run(num_steps=rollout_steps)
     elif viewer_backend == "viser":
         viewer = ViserPlayViewer(viewer_env, policy)
-        _force_viewer_realtime_1x(viewer)
+        viewer.reset_speed()
         viewer.run(num_steps=rollout_steps)
     elif viewer_backend == "none":
         _run_headless_rollout(

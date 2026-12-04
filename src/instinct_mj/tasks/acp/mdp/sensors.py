@@ -94,9 +94,10 @@ class PelvisRayCastSensor(RayCastSensor):
         rolled_quat[:, 0] = quat
         self.history_pos_w = torch.where(advance, rolled_pos, self.history_pos_w)
         self.history_quat_w = torch.where(advance, rolled_quat, self.history_quat_w)
-        self.history_pos_w[self.reset_pending] = pos[self.reset_pending].unsqueeze(1)
-        self.history_quat_w[self.reset_pending] = quat[self.reset_pending].unsqueeze(1)
-        self.reset_pending[:] = False
+        reset_mask = self.reset_pending.view(-1, 1, 1)
+        self.history_pos_w = torch.where(reset_mask, pos.unsqueeze(1), self.history_pos_w)
+        self.history_quat_w = torch.where(reset_mask, quat.unsqueeze(1), self.history_quat_w)
+        self.reset_pending.zero_()
         lag = (self.odometry_delay_s / self.cfg.history_dt).clamp(0.0, self.cfg.history_length - 1.0)
         lower = lag.floor().long()
         upper = (lower + 1).clamp(max=self.cfg.history_length - 1)
@@ -110,24 +111,45 @@ class PelvisRayCastSensor(RayCastSensor):
         self.estimated_quat_w = est_quat / est_quat.norm(dim=-1, keepdim=True)
 
     def prepare_rays(self) -> None:
-        super().prepare_rays()
-        true_pos = self._cached_frame_pos[:, 0]
-        true_quat = quat_from_matrix(self._cached_frame_mat[:, 0])
-        self._update_estimated_pose(true_pos, true_quat)
-        B, N = true_pos.shape[0], self._num_rays_per_frame
-        if self.cfg.use_estimated_pose:
-            frame_pos, frame_mat = self.estimated_pos_w.unsqueeze(1), matrix_from_quat(self.estimated_quat_w).unsqueeze(1)
-            rot = self._compute_alignment_rotation(frame_mat.reshape(B, 3, 3))
-            origins = frame_pos + torch.einsum("bij,nj->bni", rot, self._local_offsets)
-            rays = torch.einsum("bij,nj->bni", rot, self._local_directions)
-            self._cached_frame_pos, self._cached_frame_mat, self._cached_world_rays = frame_pos, frame_mat, rays
+        assert self._data is not None and self._model is not None
+        assert self._local_offsets is not None and self._local_directions is not None
+        assert len(self._frame_infos) == 1
+        frame_type, obj_id, _ = self._frame_infos[0]
+        if frame_type == "body":
+            true_pos = self._data.xpos[:, obj_id]
+            true_mat = self._data.xmat[:, obj_id].view(-1, 3, 3)
+            true_quat = self._data.xquat[:, obj_id]
+        elif frame_type == "site":
+            true_pos = self._data.site_xpos[:, obj_id]
+            true_mat = self._data.site_xmat[:, obj_id].view(-1, 3, 3)
+            true_quat = quat_from_matrix(true_mat)
         else:
-            origins = self._cached_world_origins
-        origins = origins.clone()
+            true_pos = self._data.geom_xpos[:, obj_id]
+            true_mat = self._data.geom_xmat[:, obj_id].view(-1, 3, 3)
+            true_quat = quat_from_matrix(true_mat)
+
+        self._update_estimated_pose(true_pos, true_quat)
+        B = true_pos.shape[0]
+        if self.cfg.use_estimated_pose:
+            frame_pos = self.estimated_pos_w.unsqueeze(1)
+            frame_mat = matrix_from_quat(self.estimated_quat_w).unsqueeze(1)
+            rot = self._compute_alignment_rotation(frame_mat[:, 0])
+        else:
+            frame_pos = true_pos.unsqueeze(1)
+            frame_mat = true_mat.unsqueeze(1)
+            rot = self._compute_alignment_rotation(true_mat)
+
+        origins = frame_pos + torch.einsum("bij,nj->bni", rot, self._local_offsets)
         origins[..., 2] += self.cfg.ray_offset
+        world_rays = torch.einsum("bij,nj->bni", rot, self._local_directions)
+
+        self._cached_frame_pos = frame_pos
+        self._cached_frame_mat = frame_mat
         self._cached_world_origins = origins
+        self._cached_world_rays = world_rays
+
         wp.to_torch(self._ray_pnt).view(B, self._num_rays, 3).copy_(origins)
-        wp.to_torch(self._ray_vec).view(B, self._num_rays, 3).copy_(self._cached_world_rays)
+        wp.to_torch(self._ray_vec).view(B, self._num_rays, 3).copy_(world_rays)
 
         pnt2 = wp.to_torch(self._ray_pnt2).view(B, self._num_rays, 3)
         pnt2.copy_(origins)

@@ -69,7 +69,7 @@ class _SelfCollisionCost:
         sim = self.env.sim
         data = sim.wp_data
         contact = data.contact
-        if (self.env._sim_step_counter - 1) % self.env.cfg.decimation == 0:
+        if (self.env.sim_step_counter - 1) % self.env.cfg.decimation == 0:
             self.cost.zero_()
         self.first.fill_(data.naconmax)
         wp.launch(
@@ -90,6 +90,9 @@ def self_collision_cost(env):
 
 
 class TerrainTrackingEnv(ManagerBasedRlEnv):
+    def _has_substep_callbacks(self) -> bool:
+        return super()._has_substep_callbacks() or ("self_collision" not in self.scene.sensors)
+
     def load_managers(self):
         super().load_managers()
         if "self_collision" not in self.scene.sensors:

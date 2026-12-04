@@ -124,6 +124,9 @@ class GroupedRayCasterCamera(GroupedRayCaster):
         self._update_period_s: float = max(float(cfg.update_period), 0.0)
         self._elapsed_since_refresh: torch.Tensor = torch.empty(0)
         self._refresh_mask: torch.Tensor = torch.empty(0, dtype=torch.bool)
+        self._last_refresh_all: bool = True
+        self._last_refresh_ids: torch.Tensor | None = None
+        self._partial_reset_ids: torch.Tensor | None = None
         self._has_fresh_sense = False
 
     def __str__(self) -> str:
@@ -227,26 +230,30 @@ class GroupedRayCasterCamera(GroupedRayCaster):
     def reset(self, env_ids: Sequence[int] | None = None):
         # reset the timestamps
         super().reset(env_ids)
-        # resolve None
-        if env_ids is None:
-            env_ids = self._ALL_INDICES
         device = self._runtime_device
         assert device is not None
-        env_ids = torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        if env_ids is None:
+            env_ids_t = self._ALL_INDICES
+            is_partial = False
+        else:
+            env_ids_t = torch.as_tensor(env_ids, device=device, dtype=torch.long)
+            is_partial = int(env_ids_t.numel()) < self._num_envs
         # reset the data
         # note: this recomputation is useful if one performs events such as randomizations on the camera poses.
-        pos_w, quat_w = self._compute_camera_world_poses(env_ids)
-        self._camera_data.pos_w[env_ids] = pos_w
-        self._camera_data.quat_w_world[env_ids] = quat_w
+        pos_w, quat_w = self._compute_camera_world_poses(env_ids_t)
+        self._camera_data.pos_w[env_ids_t] = pos_w
+        self._camera_data.quat_w_world[env_ids_t] = quat_w
         # Reset the frame count
-        self._frame[env_ids] = 0
+        self._frame[env_ids_t] = 0
         if self._update_period_s > 0.0:
-            self._elapsed_since_refresh[env_ids] = self._update_period_s
-        self._refresh_mask[env_ids] = True
+            self._elapsed_since_refresh[env_ids_t] = self._update_period_s
+        self._refresh_mask[env_ids_t] = True
+        self._partial_reset_ids = env_ids_t if is_partial else None
         self._has_fresh_sense = False
 
     def update(self, dt: float) -> None:
         super().update(dt)
+        self._partial_reset_ids = None
         if self._update_period_s <= 0.0:
             self._has_fresh_sense = False
             return
@@ -341,21 +348,45 @@ class GroupedRayCasterCamera(GroupedRayCaster):
     def prepare_rays(self) -> None:
         """PRE-GRAPH: Prepare grouped camera rays from camera world poses."""
 
-        env_ids = self._ALL_INDICES
-        pos_w, quat_w = self._compute_camera_world_poses(env_ids)
+        pos_w, quat_w = self._compute_camera_world_poses(None)
+        partial_reset_ids = self._partial_reset_ids
+        self._partial_reset_ids = None
         partial_refresh = False
-        refresh_ids = env_ids
-        if self._update_period_s > 0.0:
+        refresh_ids: torch.Tensor | None = None
+        if (
+            partial_reset_ids is not None
+            and self._update_period_s <= 0.0
+            and self._cached_world_origins is not None
+            and self._cached_world_rays is not None
+        ):
+            # Partial reset (e.g. ACP/SuperMimic post-step reset(env_ids=done_ids)):
+            # only cast/noise/append-history for reset envs; non-reset envs already
+            # sensed this step.
+            partial_refresh = True
+            refresh_ids = partial_reset_ids
+            self._refresh_mask.zero_()
+            self._refresh_mask[refresh_ids] = True
+            self._last_refresh_all = False
+            self._last_refresh_ids = refresh_ids
+            if refresh_ids.numel() > 0:
+                self._camera_data.pos_w[refresh_ids] = pos_w[refresh_ids]
+                self._camera_data.quat_w_world[refresh_ids] = quat_w[refresh_ids]
+                self._frame[refresh_ids] += 1
+        elif self._update_period_s > 0.0:
             refresh_mask = self._elapsed_since_refresh >= (self._update_period_s - 1e-8)
             self._refresh_mask = refresh_mask
-            if torch.all(refresh_mask):
+            if bool(torch.all(refresh_mask)):
                 self._elapsed_since_refresh = torch.remainder(self._elapsed_since_refresh, self._update_period_s)
-                self._camera_data.pos_w[env_ids] = pos_w
-                self._camera_data.quat_w_world[env_ids] = quat_w
+                self._camera_data.pos_w.copy_(pos_w)
+                self._camera_data.quat_w_world.copy_(quat_w)
                 self._frame += 1
+                self._last_refresh_all = True
+                self._last_refresh_ids = None
             else:
                 partial_refresh = True
                 refresh_ids = refresh_mask.nonzero(as_tuple=False).squeeze(-1)
+                self._last_refresh_all = False
+                self._last_refresh_ids = refresh_ids
                 if refresh_ids.numel() > 0:
                     self._elapsed_since_refresh[refresh_ids] = torch.remainder(
                         self._elapsed_since_refresh[refresh_ids], self._update_period_s
@@ -365,57 +396,75 @@ class GroupedRayCasterCamera(GroupedRayCaster):
                     self._frame[refresh_ids] += 1
         else:
             self._refresh_mask.fill_(True)
-            self._camera_data.pos_w[env_ids] = pos_w
-            self._camera_data.quat_w_world[env_ids] = quat_w
+            self._camera_data.pos_w.copy_(pos_w)
+            self._camera_data.quat_w_world.copy_(quat_w)
             self._frame += 1
+            self._last_refresh_all = True
+            self._last_refresh_ids = None
 
+        rot_mat = math_utils.matrix_from_quat(quat_w)
         if partial_refresh and self._cached_world_origins is not None and self._cached_world_rays is not None:
             # Partial refresh (e.g. partial env reset): only rotate rays for refreshed envs and
             # pass zero-length directions for stale envs so Warp raycast skips them.
+            assert refresh_ids is not None
             ray_starts_w = self._cached_world_origins
             ray_dirs_backend = torch.zeros_like(self._cached_world_rays)
             n_ref = int(refresh_ids.numel())
             if n_ref > 0:
-                q_ref = quat_w[refresh_ids].unsqueeze(1).expand(-1, self.num_rays, -1).reshape(-1, 4)
-                rs_local = self.ray_starts[refresh_ids] if self.ray_starts.shape[0] == self._num_envs else self.ray_starts.expand(n_ref, -1, -1)
-                rd_local = self.ray_directions[refresh_ids] if self.ray_directions.shape[0] == self._num_envs else self.ray_directions.expand(n_ref, -1, -1)
-                rs_w = math_utils.quat_apply(q_ref, rs_local.reshape(-1, 3)).view(n_ref, self.num_rays, 3) + pos_w[refresh_ids].unsqueeze(1)
-                rd_w = math_utils.quat_apply(q_ref, rd_local.reshape(-1, 3)).view(n_ref, self.num_rays, 3)
+                rot_ref_t = rot_mat[refresh_ids].transpose(-1, -2)
+                rs_local = (
+                    self.ray_starts[refresh_ids]
+                    if self.ray_starts.shape[0] == self._num_envs
+                    else self.ray_starts.expand(n_ref, -1, -1)
+                )
+                rd_local = (
+                    self.ray_directions[refresh_ids]
+                    if self.ray_directions.shape[0] == self._num_envs
+                    else self.ray_directions.expand(n_ref, -1, -1)
+                )
+                rs_w = torch.bmm(rs_local, rot_ref_t) + pos_w[refresh_ids].unsqueeze(1)
+                rd_w = torch.bmm(rd_local, rot_ref_t)
                 ray_starts_w[refresh_ids] = rs_w
                 self._cached_world_rays[refresh_ids] = rd_w
                 ray_dirs_backend[refresh_ids] = rd_w
             self._write_world_rays_to_backend(ray_starts_w, ray_dirs_backend)
             self._cached_frame_pos = pos_w.unsqueeze(1)
-            self._cached_frame_mat = math_utils.matrix_from_quat(quat_w).unsqueeze(1)
+            self._cached_frame_mat = rot_mat.unsqueeze(1)
             return
 
-        quat_w_expanded = quat_w.unsqueeze(1).expand(-1, self.num_rays, -1).reshape(-1, 4)
-        ray_starts_flat = self.ray_starts.reshape(-1, 3)
-        ray_dirs_flat = self.ray_directions.reshape(-1, 3)
-        ray_starts_w = math_utils.quat_apply(quat_w_expanded, ray_starts_flat).view(self._num_envs, self.num_rays, 3)
+        rot_mat_t = rot_mat.transpose(-1, -2)
+        ray_starts_w = torch.bmm(self.ray_starts, rot_mat_t)
         ray_starts_w += pos_w.unsqueeze(1)
-        ray_directions_w = math_utils.quat_apply(quat_w_expanded, ray_dirs_flat).view(self._num_envs, self.num_rays, 3)
+        ray_directions_w = torch.bmm(self.ray_directions, rot_mat_t)
 
         self._write_world_rays_to_backend(ray_starts_w, ray_directions_w)
 
         self._cached_world_origins = ray_starts_w
         self._cached_world_rays = ray_directions_w
         self._cached_frame_pos = pos_w.unsqueeze(1)
-        self._cached_frame_mat = math_utils.matrix_from_quat(quat_w).unsqueeze(1)
+        self._cached_frame_mat = rot_mat.unsqueeze(1)
 
     def postprocess_rays(self) -> None:
-        super().postprocess_rays()
-        partial_refresh = self._update_period_s > 0.0 and not bool(torch.all(self._refresh_mask))
-        if partial_refresh:
-            refresh_ids = self._refresh_mask.nonzero(as_tuple=False).squeeze(-1)
+        if self._needs_filter_continue or self.cfg.debug_vis or "normals" in self.cfg.data_types:
+            super().postprocess_rays()
+        else:
+            # Fast path: only distances are needed by depth camera outputs.
+            assert self._ray_dist is not None
+            distances_raw = wp.to_torch(self._ray_dist)
+            distances_raw.masked_fill_(distances_raw > self.cfg.max_distance, -1.0)
+            self._distances = distances_raw
+            self._invalidate_cache()
+
+        if not self._last_refresh_all:
+            refresh_ids = self._last_refresh_ids
+            assert refresh_ids is not None
             if refresh_ids.numel() == 0:
                 self._has_fresh_sense = True
                 return
         else:
             refresh_ids = None
 
-        raycast_data = self.raycast_data
-        distances = raycast_data.distances if refresh_ids is None else raycast_data.distances[refresh_ids]
+        distances = self._distances if refresh_ids is None else self._distances[refresh_ids]
         local_dir_x = self.ray_directions[:, :, 0]
         if refresh_ids is not None and local_dir_x.shape[0] == self._num_envs:
             local_dir_x = local_dir_x[refresh_ids]
@@ -427,7 +476,9 @@ class GroupedRayCasterCamera(GroupedRayCaster):
             miss = distances < 0
             distance_to_image_plane = distances * local_dir_x
             if self.cfg.depth_clipping_behavior == "max":
-                distance_to_image_plane = torch.where(miss, distance_to_image_plane.new_full((), self.cfg.max_distance), distance_to_image_plane)
+                distance_to_image_plane = torch.where(
+                    miss, distance_to_image_plane.new_full((), self.cfg.max_distance), distance_to_image_plane
+                )
                 distance_to_image_plane = torch.clamp(distance_to_image_plane, max=self.cfg.max_distance)
             elif self.cfg.depth_clipping_behavior == "zero":
                 distance_to_image_plane = torch.where(
@@ -436,7 +487,9 @@ class GroupedRayCasterCamera(GroupedRayCaster):
                     distance_to_image_plane,
                 )
             else:
-                distance_to_image_plane = torch.where(miss, distance_to_image_plane.new_full((), float("nan")), distance_to_image_plane)
+                distance_to_image_plane = torch.where(
+                    miss, distance_to_image_plane.new_full((), float("nan")), distance_to_image_plane
+                )
             out_img = distance_to_image_plane.view(-1, *self.image_shape, 1)
             if refresh_ids is None:
                 self._camera_data.output["distance_to_image_plane"] = out_img
@@ -449,7 +502,11 @@ class GroupedRayCasterCamera(GroupedRayCaster):
             if self.cfg.depth_clipping_behavior == "max":
                 ray_depth_camera = torch.clamp(ray_depth_camera, max=self.cfg.max_distance)
             elif self.cfg.depth_clipping_behavior == "zero":
-                ray_depth_camera = torch.where(ray_depth_camera > self.cfg.max_distance, torch.zeros_like(ray_depth_camera), ray_depth_camera)
+                ray_depth_camera = torch.where(
+                    ray_depth_camera > self.cfg.max_distance,
+                    torch.zeros_like(ray_depth_camera),
+                    ray_depth_camera,
+                )
             out_cam = ray_depth_camera.view(-1, *self.image_shape, 1)
             if refresh_ids is None:
                 self._camera_data.output["distance_to_camera"] = out_cam
@@ -457,10 +514,13 @@ class GroupedRayCasterCamera(GroupedRayCaster):
                 self._camera_data.output["distance_to_camera"][refresh_ids] = out_cam
 
         if "normals" in self.cfg.data_types:
+            raycast_data = self.raycast_data
             if refresh_ids is None:
                 self._camera_data.output["normals"] = raycast_data.normals_w.view(-1, *self.image_shape, 3)
             else:
-                self._camera_data.output["normals"][refresh_ids] = raycast_data.normals_w[refresh_ids].view(-1, *self.image_shape, 3)
+                self._camera_data.output["normals"][refresh_ids] = raycast_data.normals_w[refresh_ids].view(
+                    -1, *self.image_shape, 3
+                )
 
         self._has_fresh_sense = True
 
@@ -621,7 +681,9 @@ class GroupedRayCasterCamera(GroupedRayCaster):
         ray_starts = torch.zeros_like(ray_directions, device=device)
         return ray_starts, ray_directions
 
-    def _compute_view_world_poses(self, env_ids: Sequence[int] | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _compute_view_world_poses(
+        self, env_ids: Sequence[int] | torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Obtains the pose of the view the camera is attached to in the world frame.
 
         Returns:
@@ -631,16 +693,19 @@ class GroupedRayCasterCamera(GroupedRayCaster):
         runtime_data = self._runtime_data
         metadata = self._require_attachment_frame_metadata()
         assert device is not None and runtime_data is not None
-        env_ids = torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        env_sel: slice | torch.Tensor = (
+            slice(None) if env_ids is None else torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        )
         pos_w, frame_mat = self._compute_attached_frame_world_pose(env_ids)
         if metadata.frame_type == "body":
-            quat_w = runtime_data.xquat[env_ids, metadata.body_id]
+            quat_w = runtime_data.xquat[env_sel, metadata.body_id]
         else:
             quat_w = math_utils.quat_from_matrix(frame_mat)
-        # return the pose
-        return pos_w.clone(), quat_w.clone()
+        return pos_w, quat_w
 
-    def _compute_camera_world_poses(self, env_ids: Sequence[int] | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _compute_camera_world_poses(
+        self, env_ids: Sequence[int] | torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Computes the pose of the camera in the world frame.
 
         This function applies the offset pose to the pose of the view the camera is attached to.
@@ -650,13 +715,13 @@ class GroupedRayCasterCamera(GroupedRayCaster):
         """
         device = self._runtime_device
         assert device is not None
-        env_ids = torch.as_tensor(env_ids, device=device, dtype=torch.long)
-        # get the pose of the view the camera is attached to
+        env_sel: slice | torch.Tensor = (
+            slice(None) if env_ids is None else torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        )
         pos_w, quat_w = self._compute_view_world_poses(env_ids)
-        # apply offsets
-        # need to apply quat because offset relative to parent frame
-        pos_w += math_utils.quat_apply(quat_w, self._offset_pos[env_ids])
-        quat_w = math_utils.quat_mul(quat_w, self._offset_quat[env_ids])
+        # apply offsets (non-mutating so view tensors from runtime_data stay untouched)
+        pos_w = pos_w + math_utils.quat_apply(quat_w, self._offset_pos[env_sel])
+        quat_w = math_utils.quat_mul(quat_w, self._offset_quat[env_sel])
 
         return pos_w, quat_w
 

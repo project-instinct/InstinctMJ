@@ -42,12 +42,7 @@ class GroupedRayCaster(RayCastSensor):
         self._mesh_filter_enabled: bool = False
         self._allowed_geom_lut: torch.Tensor | None = None
         self._active_hop_capacity = 0
-        self._active_hop_pnt = torch.empty(0, 0, 3)
-        self._active_hop_vec = torch.empty(0, 0, 3)
-        self._active_hop_dist = torch.empty(0, 0)
-        self._active_hop_geomid = torch.empty(0, 0, dtype=torch.int32)
-        self._active_hop_normal = torch.empty(0, 0, 3)
-        self._active_hop_bodyexclude = torch.empty(0, dtype=torch.int32)
+        self._active_hop_buckets: dict[int, tuple[torch.Tensor, ...]] = {}
         self._ray_bodyexclude_value = -1
         self._attachment_frame_metadata: _AttachmentFrameMetadata | None = None
         self._runtime_mj_model = None
@@ -103,10 +98,6 @@ class GroupedRayCaster(RayCastSensor):
     def prepare_rays(self) -> None:
         """PRE-GRAPH: Transform per-env local rays to world frame."""
         frame_pos, frame_mat = self._compute_attached_frame_world_pose()
-
-        # note: we clone here because we are read-only operations
-        frame_pos = frame_pos.clone()
-        frame_mat = frame_mat.clone()
 
         rot_mat = self._compute_alignment_rotation(frame_mat)
         world_offsets = torch.einsum("bij,bnj->bni", rot_mat, self.ray_starts)
@@ -173,26 +164,26 @@ class GroupedRayCaster(RayCastSensor):
         self,
         env_ids: Sequence[int] | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if env_ids is None:
-            env_ids = self._ALL_INDICES
         device = self._runtime_device
         runtime_data = self._runtime_data
         metadata = self._require_attachment_frame_metadata()
         assert device is not None and runtime_data is not None
-        env_ids = torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        env_sel: slice | torch.Tensor = (
+            slice(None) if env_ids is None else torch.as_tensor(env_ids, device=device, dtype=torch.long)
+        )
         frame_type = metadata.frame_type
         obj_id = metadata.obj_id
         body_id = metadata.body_id
         if frame_type == "body":
-            frame_pos = runtime_data.xpos[env_ids, body_id]
-            frame_mat = runtime_data.xmat[env_ids, body_id].view(-1, 3, 3)
+            frame_pos = runtime_data.xpos[env_sel, body_id]
+            frame_mat = runtime_data.xmat[env_sel, body_id].view(-1, 3, 3)
         else:
-            body_pos = runtime_data.xpos[env_ids, body_id]
-            body_mat = runtime_data.xmat[env_ids, body_id].view(-1, 3, 3)
+            body_pos = runtime_data.xpos[env_sel, body_id]
+            body_mat = runtime_data.xmat[env_sel, body_id].view(-1, 3, 3)
             if frame_type == "site":
-                frame_mat = runtime_data.site_xmat[env_ids, obj_id].view(-1, 3, 3)
+                frame_mat = runtime_data.site_xmat[env_sel, obj_id].view(-1, 3, 3)
             else:
-                frame_mat = runtime_data.geom_xmat[env_ids, obj_id].view(-1, 3, 3)
+                frame_mat = runtime_data.geom_xmat[env_sel, obj_id].view(-1, 3, 3)
             # Keep InstinctLab semantics: the attached frame origin comes from the
             # parent body's full pose plus the local site/geom offset. ray_alignment
             # only affects how ray starts/directions are rotated below.
@@ -230,54 +221,55 @@ class GroupedRayCaster(RayCastSensor):
                 f"GroupedRayCaster mesh filter matched no MuJoCo geoms.\n\tmesh_prim_paths: {self.cfg.mesh_prim_paths}"
             )
 
+        allowed_set = set(allowed_geom_ids)
         allowed_geom_lut = torch.zeros(int(mj_model.ngeom), device=device, dtype=torch.bool)
-        allowed_geom_lut[torch.tensor(sorted(set(allowed_geom_ids)), device=device, dtype=torch.long)] = True
+        allowed_geom_lut[torch.tensor(sorted(allowed_set), device=device, dtype=torch.long)] = True
         self._allowed_geom_lut = allowed_geom_lut
-        self._mesh_filter_enabled = True
+
+        # If every geom eligible for the native geomgroup/bodyexclude filter is already
+        # allowed, runtime mesh-path filtering can never reject a hit.
+        active_groups = set(range(6)) if self.cfg.include_geom_groups is None else set(self.cfg.include_geom_groups)
+        all_candidates_allowed = True
+        for geom_id in range(int(mj_model.ngeom)):
+            if int(mj_model.geom_group[geom_id]) not in active_groups:
+                continue
+            if self._ray_bodyexclude_value >= 0 and int(mj_model.geom_bodyid[geom_id]) == self._ray_bodyexclude_value:
+                continue
+            if geom_id not in allowed_set:
+                all_candidates_allowed = False
+                break
+        self._mesh_filter_enabled = not all_candidates_allowed
 
     def _apply_hit_filter_and_continue(self) -> None:
-        geom_ids = self._read_backend_hit_geom_ids().to(dtype=torch.long)
         distances, hit_pos_w, normals_w = self._get_mutable_raycast_outputs()
         hit_mask = distances >= 0.0
-        if not torch.any(hit_mask):
-            return
-
         if self._mesh_filter_enabled:
-            allowed_mask = torch.zeros_like(hit_mask)
-            allowed_mask[hit_mask] = self._allowed_geom_lut[geom_ids[hit_mask]]
+            geom_ids = self._read_backend_hit_geom_ids().to(dtype=torch.long)
+            allowed_mask = self._allowed_geom_lut[geom_ids.clamp(min=0)]
+            reject_mask = hit_mask & ((~allowed_mask) | (distances <= self._min_distance))
         else:
-            allowed_mask = torch.ones_like(hit_mask)
-
-        reject_mask = hit_mask & ((~allowed_mask) | (distances <= self._min_distance))
+            reject_mask = hit_mask & (distances <= self._min_distance)
         if not torch.any(reject_mask):
             return
 
-        final_distances = distances.clone()
-        final_hit_pos = hit_pos_w.clone()
-        final_normals = normals_w.clone()
-
-        # Rejected hits are initialized to miss.
-        final_distances[reject_mask] = -1.0
-        final_hit_pos[reject_mask] = self._cached_world_origins[reject_mask]
-        final_normals[reject_mask] = 0.0
+        # Rejected hits are initialized to miss (branchless: avoids boolean-mask syncs).
+        reject_3d = reject_mask.unsqueeze(-1)
+        final_distances = torch.where(reject_mask, distances.new_full((), -1.0), distances)
+        final_hit_pos = torch.where(reject_3d, self._cached_world_origins, hit_pos_w)
+        final_normals = torch.where(reject_3d, torch.zeros_like(normals_w), normals_w)
 
         world_rays = self._cached_world_rays
         eps = self._mesh_filter_epsilon
         max_hops = self._mesh_filter_max_hops
 
-        current_origins = hit_pos_w.clone()
-        current_origins[reject_mask] = hit_pos_w[reject_mask] + world_rays[reject_mask] * eps
-
-        traveled = torch.zeros_like(distances)
-        traveled[reject_mask] = distances[reject_mask] + eps
+        current_origins = torch.where(reject_3d, hit_pos_w + world_rays * eps, hit_pos_w)
+        traveled = torch.where(reject_mask, distances + eps, torch.zeros_like(distances))
         remaining = self.cfg.max_distance - traveled
         active = reject_mask & (remaining > 0.0)
-        if not torch.any(active):
-            self._update_mutable_raycast_outputs(final_distances, final_hit_pos, final_normals)
-            return
 
         for _ in range(max_hops):
-            if not torch.any(active):
+            active_pairs = torch.nonzero(active, as_tuple=False)
+            if active_pairs.shape[0] == 0:
                 break
 
             (
@@ -286,109 +278,113 @@ class GroupedRayCaster(RayCastSensor):
                 active_distances,
                 active_geom_ids,
                 active_normals,
-            ) = self._raycast_active_rays(active=active, current_origins=current_origins, world_rays=world_rays)
+            ) = self._raycast_active_rays(
+                active_pairs=active_pairs, current_origins=current_origins, world_rays=world_rays
+            )
 
             active_remaining = remaining[active_env_ids, active_ray_ids]
             active_hit = (active_distances >= 0.0) & (active_distances <= active_remaining)
-            if not torch.any(active_hit):
-                break
-
             if self._mesh_filter_enabled:
-                active_allowed = torch.zeros_like(active_hit)
-                active_allowed[active_hit] = self._allowed_geom_lut[active_geom_ids[active_hit]]
+                active_allowed = self._allowed_geom_lut[active_geom_ids.clamp(min=0)]
             else:
                 active_allowed = active_hit
 
             active_origins = current_origins[active_env_ids, active_ray_ids]
             active_dirs = world_rays[active_env_ids, active_ray_ids]
             active_hit_pos = active_origins + active_dirs * active_distances.unsqueeze(-1)
-            active_total_distances = traveled[active_env_ids, active_ray_ids] + active_distances
+            active_traveled = traveled[active_env_ids, active_ray_ids]
+            active_total_distances = active_traveled + active_distances
 
             active_accept = active_hit & active_allowed & (active_total_distances > self._min_distance)
-            if torch.any(active_accept):
-                accept_env_ids = active_env_ids[active_accept]
-                accept_ray_ids = active_ray_ids[active_accept]
-                final_distances[accept_env_ids, accept_ray_ids] = active_total_distances[active_accept]
-                final_hit_pos[accept_env_ids, accept_ray_ids] = active_hit_pos[active_accept]
-                final_normals[accept_env_ids, accept_ray_ids] = active_normals[active_accept]
+            active_accept_3d = active_accept.unsqueeze(-1)
 
-            active_continue = active_hit & (~active_accept)
-            if not torch.any(active_continue):
-                break
-
-            continue_env_ids = active_env_ids[active_continue]
-            continue_ray_ids = active_ray_ids[active_continue]
-            continue_hit_pos = active_hit_pos[active_continue]
-            continue_dirs = active_dirs[active_continue]
-            continue_distances = active_distances[active_continue]
-            current_origins[continue_env_ids, continue_ray_ids] = continue_hit_pos + continue_dirs * eps
-            traveled[continue_env_ids, continue_ray_ids] = (
-                traveled[continue_env_ids, continue_ray_ids] + continue_distances + eps
+            # Branchless scatter back accepted hits (no torch.any syncs inside the hop loop).
+            prev_dist = final_distances[active_env_ids, active_ray_ids]
+            prev_pos = final_hit_pos[active_env_ids, active_ray_ids]
+            prev_norm = final_normals[active_env_ids, active_ray_ids]
+            final_distances[active_env_ids, active_ray_ids] = torch.where(
+                active_accept, active_total_distances, prev_dist
             )
-            remaining[continue_env_ids, continue_ray_ids] = (
-                self.cfg.max_distance - traveled[continue_env_ids, continue_ray_ids]
+            final_hit_pos[active_env_ids, active_ray_ids] = torch.where(
+                active_accept_3d, active_hit_pos, prev_pos
+            )
+            final_normals[active_env_ids, active_ray_ids] = torch.where(
+                active_accept_3d, active_normals, prev_norm
+            )
+
+            next_traveled = active_traveled + active_distances + eps
+            next_remaining = self.cfg.max_distance - next_traveled
+            active_continue = active_hit & (~active_accept) & (next_remaining > 0.0)
+            active_continue_3d = active_continue.unsqueeze(-1)
+
+            current_origins[active_env_ids, active_ray_ids] = torch.where(
+                active_continue_3d, active_hit_pos + active_dirs * eps, active_origins
+            )
+            traveled[active_env_ids, active_ray_ids] = torch.where(
+                active_continue, next_traveled, active_traveled
+            )
+            remaining[active_env_ids, active_ray_ids] = torch.where(
+                active_continue, next_remaining, active_remaining
             )
             active.zero_()
-            continue_valid = remaining[continue_env_ids, continue_ray_ids] > 0.0
-            if torch.any(continue_valid):
-                active[continue_env_ids[continue_valid], continue_ray_ids[continue_valid]] = True
+            active[active_env_ids, active_ray_ids] = active_continue
 
         self._update_mutable_raycast_outputs(final_distances, final_hit_pos, final_normals)
 
-    def _ensure_active_hop_buffers(self, capacity: int) -> None:
-        if capacity <= self._active_hop_capacity:
-            return
+    def _get_active_hop_bucket(self, min_capacity: int) -> tuple[torch.Tensor, ...]:
+        # Power-of-two bucket keeps tensors contiguous for wp.from_torch with zero copies.
+        cap = 1 << (min_capacity - 1).bit_length()
+        bucket = self._active_hop_buckets.get(cap)
+        if bucket is not None:
+            return bucket
         distances, _, _ = self._get_mutable_raycast_outputs()
         device = distances.device
-        self._active_hop_pnt = torch.empty((self._num_envs, capacity, 3), device=device, dtype=torch.float32)
-        self._active_hop_vec = torch.empty((self._num_envs, capacity, 3), device=device, dtype=torch.float32)
-        self._active_hop_dist = torch.empty((self._num_envs, capacity), device=device, dtype=torch.float32)
-        self._active_hop_geomid = torch.empty((self._num_envs, capacity), device=device, dtype=torch.int32)
-        self._active_hop_normal = torch.empty((self._num_envs, capacity, 3), device=device, dtype=torch.float32)
-        self._active_hop_bodyexclude = torch.full(
-            (capacity,),
+        pnt = torch.zeros((self._num_envs, cap, 3), device=device, dtype=torch.float32)
+        vec = torch.zeros((self._num_envs, cap, 3), device=device, dtype=torch.float32)
+        vec[..., 2] = 1.0
+        dist = torch.full((self._num_envs, cap), -1.0, device=device, dtype=torch.float32)
+        geomid = torch.full((self._num_envs, cap), -1, device=device, dtype=torch.int32)
+        normal = torch.zeros((self._num_envs, cap, 3), device=device, dtype=torch.float32)
+        bodyexclude = torch.full(
+            (cap,),
             self._ray_bodyexclude_value,
             device=device,
             dtype=torch.int32,
         )
-        # Initialize once so non-active slots stay numerically safe.
-        self._active_hop_pnt.zero_()
-        self._active_hop_vec.zero_()
-        self._active_hop_vec[..., 2] = 1.0
-        self._active_hop_dist.fill_(-1.0)
-        self._active_hop_geomid.fill_(-1)
-        self._active_hop_normal.zero_()
-        self._active_hop_capacity = capacity
+        bucket = (pnt, vec, dist, geomid, normal, bodyexclude)
+        self._active_hop_buckets[cap] = bucket
+        if cap > self._active_hop_capacity:
+            self._active_hop_capacity = cap
+        return bucket
 
     def _raycast_active_rays(
         self,
         *,
-        active: torch.Tensor,
+        active_pairs: torch.Tensor,
         current_origins: torch.Tensor,
         world_rays: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        active_pairs = torch.nonzero(active, as_tuple=False)
         active_env_ids = active_pairs[:, 0].to(dtype=torch.long)
         active_ray_ids = active_pairs[:, 1].to(dtype=torch.long)
 
         # Compute compact per-env slot ids (0..num_active_rays_in_env-1) using only active rows.
         num_active_total = active_env_ids.numel()
-        flat_ids = torch.arange(num_active_total, device=active.device, dtype=torch.long)
-        is_env_head = torch.ones(num_active_total, device=active.device, dtype=torch.bool)
+        flat_ids = torch.arange(num_active_total, device=active_pairs.device, dtype=torch.long)
+        is_env_head = torch.ones(num_active_total, device=active_pairs.device, dtype=torch.bool)
         is_env_head[1:] = active_env_ids[1:] != active_env_ids[:-1]
         env_group_ids = torch.cumsum(is_env_head.to(dtype=torch.int64), dim=0) - 1
         env_group_heads = flat_ids[is_env_head]
         active_slot_ids = flat_ids - env_group_heads[env_group_ids]
 
         max_active = int(active_slot_ids.max().item()) + 1
-        self._ensure_active_hop_buffers(max_active)
-
-        active_hop_pnt = self._active_hop_pnt[:, :max_active, :]
-        active_hop_vec = self._active_hop_vec[:, :max_active, :]
-        active_hop_dist = self._active_hop_dist[:, :max_active]
-        active_hop_geomid = self._active_hop_geomid[:, :max_active]
-        active_hop_normal = self._active_hop_normal[:, :max_active, :]
-        active_hop_bodyexclude = self._active_hop_bodyexclude[:max_active]
+        (
+            active_hop_pnt,
+            active_hop_vec,
+            active_hop_dist,
+            active_hop_geomid,
+            active_hop_normal,
+            active_hop_bodyexclude,
+        ) = self._get_active_hop_bucket(max_active)
 
         # Only touch active slots; inactive slots are ignored after scatter-back.
         active_hop_pnt[active_env_ids, active_slot_ids] = current_origins[active_env_ids, active_ray_ids]
@@ -404,14 +400,14 @@ class GroupedRayCaster(RayCastSensor):
         rays(
             m=runtime_model.struct,  # type: ignore[attr-defined]
             d=runtime_data.struct,  # type: ignore[attr-defined]
-            pnt=wp.from_torch(active_hop_pnt.contiguous(), dtype=wp.vec3),
-            vec=wp.from_torch(active_hop_vec.contiguous(), dtype=wp.vec3),
+            pnt=wp.from_torch(active_hop_pnt, dtype=wp.vec3),
+            vec=wp.from_torch(active_hop_vec, dtype=wp.vec3),
             geomgroup=self._geomgroup,  # pyright: ignore[reportArgumentType]
             flg_static=True,
-            bodyexclude=wp.from_torch(active_hop_bodyexclude.contiguous(), dtype=wp.int32),
-            dist=wp.from_torch(active_hop_dist.contiguous(), dtype=wp.float32),
-            geomid=wp.from_torch(active_hop_geomid.contiguous(), dtype=wp.int32),
-            normal=wp.from_torch(active_hop_normal.contiguous(), dtype=wp.vec3),
+            bodyexclude=wp.from_torch(active_hop_bodyexclude, dtype=wp.int32),
+            dist=wp.from_torch(active_hop_dist, dtype=wp.float32),
+            geomid=wp.from_torch(active_hop_geomid, dtype=wp.int32),
+            normal=wp.from_torch(active_hop_normal, dtype=wp.vec3),
             rc=render_context,
         )
 

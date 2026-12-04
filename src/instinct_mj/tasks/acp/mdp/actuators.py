@@ -40,13 +40,13 @@ class SharedDelayPdActuator(BuiltinPdActuator):
     def _init_delay_buffer(self, num_envs: int, device: str) -> None:
         if not self.has_delay:
             return
-        leader = self.entity._actuators[0]
+        leader = self.entity.actuators[0]
         if leader is self:
             super()._init_delay_buffer(num_envs, device)
             return
-        assert isinstance(leader, SharedDelayPdActuator) and leader._delay_buffer is not None
+        assert isinstance(leader, SharedDelayPdActuator) and leader.delay_buffer is not None
         self._delay_buffer = FollowerDelayBuffer(
-            leader._delay_buffer,
+            leader.delay_buffer,
             min_lag=self.cfg.delay_min_lag,
             max_lag=self.cfg.delay_max_lag,
             batch_size=num_envs,

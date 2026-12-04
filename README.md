@@ -2,7 +2,7 @@
 
 [![mjlab](https://img.shields.io/badge/framework-mjlab-4C7AF2.svg)](https://github.com/mujocolab/mjlab)
 [![MuJoCo Warp](https://img.shields.io/badge/simulator-MuJoCo%20Warp-silver.svg)](https://github.com/google-deepmind/mujoco_warp)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://docs.python.org/3/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://docs.python.org/3/)
 [![instinct_rl](https://img.shields.io/badge/training-instinct__rl-brightgreen.svg)](https://github.com/project-instinct/instinct_rl)
 
 The `acp` branch reproduces **ACP**, *Humanoid Mobility via Attention-based Contacts*
@@ -42,8 +42,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh   # or: pip install uv
 uv sync
 ```
 
-- Python 3.10–3.13, Linux x86_64.
-- `mjlab 1.6.0` must be next to this directory as `../mjlab` (installed editable from that path).
+- Python 3.11–3.13 (`requires-python = ">=3.11,<3.14"`), Linux x86_64.
+- `mjlab 1.6.1` (`stable/mjlab-v1.6.1`, with MuJoCo Warp 4.0.1 support) must be next to this directory as `../mjlab` (installed editable from that path).
+- `mujoco-core 4.0.1`, `mujoco-warp 4.0.1`, and `warp-lang >= 1.15.0` (locked at `1.20.0`) are installed by `uv sync`.
 - `instinct_rl 1.0.2` is installed from the commit recorded in `uv.lock`.
 
 ## Data

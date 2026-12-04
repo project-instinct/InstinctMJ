@@ -117,10 +117,7 @@ def read_camera_clean_frame(cam) -> torch.Tensor:
 def read_depth_delay(env) -> torch.Tensor:
     """Per-env integer camera delay (N,) ``uint8`` matching ``delayed_visualizable_image``'s index arithmetic:
     ``int(hist_len - 1 - offset - d) == hist_len - 1 - offset - ceil(d)`` for non-negative float ``d``."""
-    om = env.observation_manager
-    term_names = om._group_obs_term_names["policy"]
-    idx = term_names.index("depth_image")
-    term_cfg = om._group_obs_term_cfgs["policy"][idx]
+    term_cfg = env.observation_manager.get_term_cfg("policy", "depth_image")
     delayed = getattr(term_cfg.func, "_num_delayed_frames", None)
     if delayed is None:
         return torch.zeros(env.num_envs, dtype=torch.uint8, device=env.device)

@@ -38,7 +38,7 @@ class ACPSimReader(SimReader):
         self.contacts = env.command_manager.get_term(CONTACTS_COMMAND)
         self.goal_term = env.command_manager.get_term(GOAL_COMMAND)
         self.contact_threshold = env.reward_manager.get_term_cfg("track_contact_label").params["force_threshold"]
-        self.has_delay = all(actuator._delay_buffer is not None for actuator in self.robot.actuators)
+        self.has_delay = all(actuator.has_delay for actuator in self.robot.actuators)
 
     def contact(self) -> torch.Tensor:
         """c_meas (N, 9) in ``CONTACT_LINKS`` order: max over the sensor history window of |F_z| > threshold (the reward's definition)."""
@@ -55,7 +55,7 @@ class ACPSimReader(SimReader):
         bias = torch.zeros(self.env.num_envs, NUM_J, device=self.env.device)
         ids = self.env.action_manager.get_term("joint_pos").target_ids
         bias[:, ids] = self.robot.data.encoder_bias[:, ids]
-        lag = self.robot.actuators[0]._delay_buffer.current_lags.float() if self.has_delay else torch.zeros_like(bias[:, 0])
+        lag = self.robot.actuators[0].delay_buffer.current_lags.float() if self.has_delay else torch.zeros_like(bias[:, 0])
         return torch.cat((bias, lag.unsqueeze(-1)), -1)
 
     def odometry(self) -> tuple[torch.Tensor, torch.Tensor]:

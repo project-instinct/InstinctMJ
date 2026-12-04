@@ -259,20 +259,6 @@ class ACPRunner:
         self.writer = None
         _, _ = env.reset()
 
-    def _skip_env_observation_group(self, group: str) -> None:
-        """Training only: the env's observation ``group`` returns a constant zero tensor of its shape instead of being computed (no noise, no
-        random numbers, nothing reads it; play / export build their own env)."""
-        om = self.unwrapped.observation_manager
-        if group not in om._group_obs_term_names:
-            return
-        zeros = torch.zeros_like(om.compute_group(group))
-        compute_group = om.compute_group
-
-        def skipped(group_name, update_history=False, env_ids=None):
-            return zeros if group_name == group else compute_group(group_name, update_history, env_ids)
-
-        om.compute_group = skipped
-
     def setup_training(self) -> None:
         """Build everything that only training needs (called by ``learn``). The simulator runs with ``auto_reset=False`` from here on."""
         if dist.is_initialized():
@@ -301,16 +287,11 @@ class ACPRunner:
         if self.planner is not None:  # training / imagination: the compiled (fused) planner attention, same math as nn.MultiheadAttention
             self.planner.compile_forward()
         if c.get("skip_env_critic_obs", True):  # the env's "critic" group is never read in training (the critic features are analytic), ~20 % of a collection step
-            self._skip_env_observation_group("critic")
-            ctx = getattr(self.unwrapped.sim, "_sensor_context", None)
+            env.skip_observation_group("critic")
+            ctx = self.unwrapped.scene.sensor_context
             if ctx is not None and any(s.cfg.name == "critic_height_scanner" for s in ctx.raycast_sensors):
-                import warp as wp
                 ctx.raycast_sensors = [s for s in ctx.raycast_sensors if s.cfg.name != "critic_height_scanner"]
-                sim = self.unwrapped.sim
-                if sim.use_cuda_graph and sim.sense_graph is not None:
-                    with wp.ScopedDevice(sim.wp_device), wp.ScopedCapture() as capture:
-                        sim._sense_kernel()
-                    sim.sense_graph = capture.graph
+                self.unwrapped.sim.set_sensor_context(ctx)
         torch.manual_seed(c["seed"])
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -785,23 +766,18 @@ class ACPRunner:
             time_out = self.unwrapped.reset_time_outs.bool().clone()  # the episode cap, the clip end (dataset_exhausted), the reset guard
             S1 = reader.state()
             bad = ~torch.stack([torch.isfinite(x).flatten(1).all(-1) for x in S1]).all(0)
-            any_bad = bool(bad.any())  # (read once: the branch below needs the same answer)
-            if any_bad:
-                # a blown-up simulation (non-finite state, seen on the ladder clips) is a failure of that episode: the transition is kept as a terminated one
-                # from s to s, so that no non-finite value reaches the running normalizers, the replay buffer or the world model
-                print(f"[collect] non-finite simulator state in envs {bad.nonzero().squeeze(-1).tolist()[:8]} (clips {self.motion.clip_id[f][bad][:8].tolist()}, "
-                      f"episode steps {ep_step[bad][:8].tolist()}): episode terminated", flush=True)
-                S1 = tuple(torch.where(bad.view(-1, *[1] * (x0.dim() - 1)), x0, x1) for x0, x1 in zip(S, S1))
-                done, terminated = done | bad, terminated | bad
+            # Branchless sanitization for non-finite states (avoids a GPU->CPU sync on every step;
+            # warning print and sparse resets/injections are coalesced into a single host sync below).
+            S1_clean = tuple(torch.where(bad.view(-1, *[1] * (x0.dim() - 1)), x0, x1) for x0, x1 in zip(S, S1))
+            done = done | bad
+            terminated = terminated | bad
             if self.has_depth:
                 depth1_frame = quantize_depth(read_camera_noised_frame(self.camera))
-                if any_bad:
-                    depth1_frame = torch.where(bad[:, None, None], depth_frame, depth1_frame)
+                depth1_frame = torch.where(bad[:, None, None], depth_frame, depth1_frame)
                 depth_fields = {"depth_frame": depth_frame, "depth1_frame": depth1_frame, "depth_delay": depth_delay}
                 if self.depth_spec.recon_clean:
                     depth1_clean = quantize_depth(read_camera_clean_frame(self.camera))
-                    if any_bad:
-                        depth1_clean = torch.where(bad[:, None, None], depth_clean, depth1_clean)
+                    depth1_clean = torch.where(bad[:, None, None], depth_clean, depth1_clean)
                     depth_fields["depth_clean"] = depth_clean
                     depth_fields["depth1_clean"] = depth1_clean
             contact = reader.contact() if self.read_contact else self.no_contact
@@ -810,33 +786,38 @@ class ACPRunner:
             xi = self.xi_of(torch.arange(self.N, device=self.device), xi_dyn)
             r_sim = rew.sum(-1).clone()
             if self.planner is not None and self.env_reward:  # Stages 2 / 3: the env reward of the stage's own weights (eta_rew) and of the planner's targets, as the imagination (bins)
-                r_sim = self.sync_env_reward(obs1, extras1["observations"]["planner"], S1)
-            if any_bad:
-                contact, goal1, r_sim = torch.where(bad[:, None], torch.zeros_like(contact), contact), torch.where(bad[:, None], goal, goal1), torch.where(bad, torch.zeros_like(r_sim), r_sim)
+                r_sim = self.sync_env_reward(obs1, extras1["observations"]["planner"], S1_clean)
+            contact = torch.where(bad[:, None], torch.zeros_like(contact), contact)
+            goal1 = torch.where(bad[:, None], goal, goal1)
+            r_sim = torch.where(bad, torch.zeros_like(r_sim), r_sim)
+            S1 = S1_clean
             clip = self.motion.clip_id[f]
             at_clip_end = f1 >= self.motion.clip_end[clip]
             if self.reset_bins is not None and self.planner is None:  # Stage 1 bins: upstream truncates on reaching the last valid frame, not one step beyond it.
                 done = done | at_clip_end
-            done_ids = done.nonzero(as_tuple=False).squeeze(-1)
+            inj = (mdp.link_deviation(S1, f1, origin1) > c_inject) & ~done if c_inject > 0 else torch.zeros_like(done)
+            # Single coalesced GPU->CPU sync for (bad, done, inj) instead of 3 serial syncs per step.
+            any_bad, any_done, any_inj = torch.stack((bad.any(), done.any(), inj.any())).tolist()
+            if any_bad:
+                print(f"[collect] non-finite simulator state in envs {bad.nonzero().squeeze(-1).tolist()[:8]} (clips {self.motion.clip_id[f][bad][:8].tolist()}, "
+                      f"episode steps {ep_step[bad][:8].tolist()}): episode terminated", flush=True)
+            done_ids = done.nonzero(as_tuple=False).squeeze(-1) if any_done else None
             if self.reset_bins is not None:  # official ReturnSampler: the frame before the step, the reward and how the episode ended; a step that times out AND terminates counts as the time-out
                 fell, clip_end_hit, timed_out = episode_end_flags(terminated, time_out, at_clip_end | self.unwrapped.termination_manager.get_term("dataset_exhausted").bool(), done, bad)
                 start = self.motion.clip_start[clip]
                 self.reset_bins.record(clip, f - start, f1 - start, r_sim, fell, clip_end_hit, timed_out)
             if self.recorder is not None:
                 self.record_step(self.obs, planner_obs_in, est_pos, est_yaw, force_z, contact_pos, f, phase, ctx)
-                if len(done_ids) > 0:
+                if done_ids is not None:
                     self.record_episodes(done_ids, stats)
             self.before_reset(ctx, done, terminated, contact)
             self.obs, self.planner_obs = obs1, extras1["observations"]["planner"]
-            if len(done_ids) > 0:
-                self.unwrapped.reset(env_ids=done_ids)
-                obs_reset, extras_reset = env.get_observations()
+            if done_ids is not None:
+                obs_reset, extras_reset = env.reset_envs(done_ids)
                 self.obs = torch.where(done[:, None], obs_reset, obs1)
                 self.planner_obs = torch.where(done[:, None], extras_reset["observations"]["planner"], self.planner_obs)
-            inj = torch.zeros_like(done)
             if c_inject > 0:  # reference injection: an env that left the reference moves to the reference state instead of ending its episode
-                inj = (mdp.link_deviation(S1, f1, origin1) > c_inject) & ~done
-                if inj.any():
+                if any_inj:
                     self.inject_reference(inj.nonzero(as_tuple=False).squeeze(-1), f1, origin1)
                     obs_new, extras_new = env.get_observations()
                     self.obs = torch.where(inj[:, None], obs_new, self.obs)

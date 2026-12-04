@@ -120,6 +120,30 @@ class InstinctRlVecEnvWrapper(VecEnv):
         packed_obs = self._pack_observations(obs_dict)
         return packed_obs["policy"], {"observations": packed_obs}
 
+    def reset_envs(self, env_ids: torch.Tensor) -> tuple[torch.Tensor, dict]:
+        """Reset a subset of envs and pack the post-reset observations without recomputing."""
+        obs_dict, _ = self.unwrapped.reset(env_ids=env_ids)
+        packed_obs = self._pack_observations(obs_dict)
+        return packed_obs["policy"], {"observations": packed_obs}
+
+    def skip_observation_group(self, group: str) -> None:
+        """Replace an unused observation group with cached zeros during training."""
+        om = self.unwrapped.observation_manager
+        if group not in om.active_terms:
+            return
+        dim = om.group_obs_dim[group]
+        zeros = (
+            torch.zeros((self.num_envs, *dim), device=self.device)
+            if isinstance(dim, tuple)
+            else {n: torch.zeros((self.num_envs, *d), device=self.device) for n, d in zip(om.active_terms[group], dim)}
+        )
+        compute_group = om.compute_group
+
+        def _skipped(group_name, update_history=False, env_ids=None):
+            return zeros if group_name == group else compute_group(group_name, update_history, env_ids)
+
+        om.compute_group = _skipped
+
     def reset(self) -> tuple[torch.Tensor, dict]:
         obs_dict, extras = self.env.reset()
         packed_obs = self._pack_observations(obs_dict)
