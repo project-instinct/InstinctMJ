@@ -203,6 +203,22 @@ class ACPRunner:
         self.has_tracker_scan = "tracker_height_scan" in policy_fmt
         self.depth_spec = inspect_depth_spec(self.unwrapped, obs_format, recon_clean=c.get("depth_recon_clean", True))
         self.has_depth = self.depth_spec is not None
+        if self.has_depth and policy_cfg.get("class_name") != "EncoderActorCritic":
+            from instinct_mj.tasks.acp.config.g1.rl_cfg import AcpDepthPolicyCfg
+            from instinct_mj.utils.dict import class_to_dict
+
+            depth_policy_cfg = class_to_dict(AcpDepthPolicyCfg())
+            for k in ("init_noise_std", "actor_hidden_dims", "critic_hidden_dims", "activation"):
+                if k in policy_cfg:
+                    depth_policy_cfg[k] = policy_cfg[k]
+            policy_cfg = depth_policy_cfg
+            c["policy"] = copy.deepcopy(policy_cfg)
+            print("[acp] tracker_perception includes depth_image: using EncoderActorCritic with default Conv2d depth encoder.", flush=True)
+        elif not self.has_depth and policy_cfg.get("class_name") == "EncoderActorCritic":
+            policy_cfg = {k: v for k, v in policy_cfg.items() if k not in ("encoder_configs", "critic_encoder_configs")}
+            policy_cfg["class_name"] = "ActorCritic"
+            c["policy"] = copy.deepcopy(policy_cfg)
+            print("[acp] tracker_perception has no depth_image: using ActorCritic (MLP).", flush=True)
         self.ac = modules.build_actor_critic(
             policy_cfg.pop("class_name"), policy_cfg, obs_format, num_actions=env.num_actions, num_rewards=env.num_rewards
         ).to(device)

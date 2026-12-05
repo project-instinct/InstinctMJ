@@ -18,9 +18,11 @@ through imagined rollouts. The ACP MDP and contact planner follow the paper; ope
 | 2 | `Instinct-ACP-Stage2-G1-v1` | `Instinct-ACP-Depth-Stage2-G1-v1` | the attention contact planner (hindsight labels) while the tracker moves from the reference to the planner's contact commands |
 | 3 | `Instinct-ACP-Stage3-G1-v1` | `Instinct-ACP-Depth-Stage3-G1-v1` | reference tracking and goal reaching with the planner throughout, two critics (Vm, Vfs) |
 
-Each stage starts from the previous stage's checkpoint. The play variants (`...-Play-v1`) run the trained policy. The depth variants
-add a head-mounted ray-caster depth camera and visual-latent world model (`--env.tracker-perception both` by default, or `depth` for
-depth-only). Setting `ACP_ARTICULATED_WRISTS=1` enables 29-joint articulated wrists instead of the default 23-joint welded wrists.
+Each stage starts from the previous stage's checkpoint. The play variants (`...-Play-v1`) run the trained policy. The tracker
+exteroception switches cleanly between height scan and head-mounted ray-caster depth camera via `tracker_perception` in the env config
+(`"heightmap"` or `"depth"`, or CLI `--env.tracker-perception heightmap|depth`), and the runner automatically adapts the policy
+architecture (MLP vs. Conv2d depth encoder + visual-latent world model). Setting `ACP_ARTICULATED_WRISTS=1` enables 29-joint
+articulated wrists instead of the default 23-joint welded wrists.
 
 ## Learning loop
 
@@ -49,9 +51,10 @@ uv sync
 
 ## Data
 
-Set `MOTION_FOLDER` in `src/instinct_mj/tasks/acp/config/g1/acp_tracking_cfg.py` to a `TerrainMotion` folder: `metadata.yaml`
-(motion files, terrain ids, groups), the motion `.npz` files with their `.contacts.npz` contact labels, and `terrains/` (STL plus
-analytic `geoms.yaml`). The datasets are not released with this branch.
+Download the ACP `TerrainMotion` dataset from [BotWorld](https://botworld.enkeebot.com/asset/94201b8e-0cba-4bfb-86d0-95f1a5c3f291),
+then set `MOTION_FOLDER` in `src/instinct_mj/tasks/acp/config/g1/acp_tracking_cfg.py` (or pass `ACP_DATASET=<dir>` with
+`instinct_mj.scripts.acp.train_on_dataset`) to the extracted folder containing `metadata.yaml` (motion files, terrain ids, groups),
+the motion `.npz` files with their `.contacts.npz` contact labels, and `terrains/` (STL plus analytic `geoms.yaml`).
 
 ## Usage
 

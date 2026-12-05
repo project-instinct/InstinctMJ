@@ -15,6 +15,7 @@ Values the paper does not give are marked ``# ACP-unspecified``.
 import math
 import os
 from dataclasses import MISSING, dataclass, field
+from typing import Literal
 
 import mjlab.envs.mdp as mdp
 from mjlab.managers import CurriculumTermCfg, EventTermCfg
@@ -35,7 +36,8 @@ from instinct_mj.tasks.acp.robot_limits import ACP_G1_JOINT_VELOCITY_LIMITS
 from instinct_mj.tasks.acp.scene_cfg import AcpSceneCfg, make_acp_depth_camera
 
 PROPRIO_HISTORY_LENGTH = PROPRIO_HIST_STEPS
-TRACKER_PERCEPTION_MODES = ("heightmap", "depth", "both")
+TrackerPerception = Literal["heightmap", "depth"]
+TRACKER_PERCEPTION_MODES = ("heightmap", "depth")
 
 # Velocity limits of the joints of the robot: ``robot_limits.ACP_G1_JOINT_VELOCITY_LIMITS`` (the authors' model has none; datasheet values, see there).
 
@@ -76,12 +78,12 @@ def make_observations(
     depth_delay_range: tuple[int, int] = (0, 1),
     depth_debug_vis: bool = False,
 ) -> dict[str, ObsGroupCfg]:
-    """``policy`` (tracker: heightmap / depth / both), ``planner`` (561) and ``critic`` (353, privileged) groups."""
+    """``policy`` (tracker: heightmap or depth), ``planner`` (561) and ``critic`` (353, privileged) groups."""
     if tracker_perception not in TRACKER_PERCEPTION_MODES:
         raise ValueError(f"tracker_perception must be one of {TRACKER_PERCEPTION_MODES}, got {tracker_perception!r}")
     action_joints = SceneEntityCfg("robot", joint_names=ACTION_JOINT_NAMES)
-    use_heightmap = tracker_perception in ("heightmap", "both")
-    use_depth = tracker_perception in ("depth", "both")
+    use_heightmap = tracker_perception == "heightmap"
+    use_depth = tracker_perception == "depth"
 
     policy_terms = {
         # proprioception, 5-step history (oldest first), flattened term-major
@@ -180,7 +182,7 @@ def make_observations(
     }
 
     return {
-        # Keep concatenate_terms=True for heightmap-only (unchanged v1); False for depth/both so (C, H, W) shape is preserved for Conv2dHeadModel.
+        # Keep concatenate_terms=True for heightmap (unchanged v1); False for depth so (C, H, W) shape is preserved for Conv2dHeadModel.
         "policy": ObsGroupCfg(terms=policy_terms, enable_corruption=True, concatenate_terms=not use_depth),
         "planner": ObsGroupCfg(terms=planner_terms, enable_corruption=True, concatenate_terms=True),
         "critic": ObsGroupCfg(terms=critic_terms, enable_corruption=False, concatenate_terms=True),
@@ -568,11 +570,10 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
     curriculum: dict = field(default_factory=make_curriculum)
     terminations: dict = field(default_factory=make_terminations)
 
-    # ---- tracker perception (heightmap-only by default; "depth" or "both" enable the head depth camera + history) ----
-    tracker_perception: str = "heightmap"
-    """Tracker exteroception mode: "heightmap" (default v1: 9 x 7 scan, no camera), "depth" (multi-frame depth stack only,
-    replacing the tracker scan), or "both" (9 x 7 height scan paired with multi-frame depth stack, e.g. for tunnels/overhangs).
-    Planner, world model and critic keep the 17 x 11 height scanner in all modes."""
+    # ---- tracker perception ("heightmap" or "depth") ----
+    tracker_perception: TrackerPerception = "heightmap"
+    """Tracker exteroception mode: "heightmap" (default v1: 9 x 7 scan, no camera) or "depth" (multi-frame 30 x 20 depth
+    stack replacing the tracker scan). Planner, world model and critic keep the 17 x 11 height scanner in both modes."""
     depth_shape: tuple[int, int] = (20, 30)
     """Processed depth image resolution ``(H, W)`` (default ``(20, 30)``, i.e. 30 x 20 width x height)."""
     depth_history_frames: int = 8
@@ -586,12 +587,42 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
     depth_noise: bool = True
     """Enable D435i sensor noise stages (contour, artifact, stereo Gaussian, blur, too-close) before normalize / crop."""
 
+    def _perception_signature(self) -> tuple:
+        return (
+            self.tracker_perception,
+            tuple(int(x) for x in self.depth_shape),
+            int(self.depth_history_frames),
+            int(self.depth_history_skip),
+            tuple(int(x) for x in self.depth_delay_range),
+            tuple(float(x) for x in self.depth_range),
+            bool(self.depth_noise),
+        )
+
+    def sync_perception(self) -> None:
+        """Re-apply ``configure_perception()`` only if ``tracker_perception`` or ``depth_*`` fields changed since last applied."""
+        if getattr(self, "_applied_perception", None) != self._perception_signature():
+            self.configure_perception()
+
     def configure_perception(self) -> None:
-        """Apply ``tracker_perception`` to ``scene.sensors``, ``observations['policy']`` and ``events``.
-        No-op for the default ``tracker_perception == 'heightmap'`` so v1 configs stay untouched."""
+        """Apply ``tracker_perception`` ("heightmap" or "depth") to ``scene.sensors``, ``observations['policy']`` and ``events``.
+        Bidirectional and idempotent: switching back to ``'heightmap'`` removes the camera sensor, ``depth_image`` observation and
+        camera-offset randomization and restores the heightmap-only ``policy`` group."""
         if self.tracker_perception not in TRACKER_PERCEPTION_MODES:
             raise ValueError(f"tracker_perception must be one of {TRACKER_PERCEPTION_MODES}, got {self.tracker_perception!r}")
+        rand_disabled = bool(getattr(self, "_randomization_disabled", False))
+        other_sensors = tuple(s for s in self.scene.sensors if getattr(s, "name", None) != "camera")
         if self.tracker_perception == "heightmap":
+            self.scene.sensors = other_sensors
+            self.events.pop("randomize_camera_offsets", None)
+            pol = self.observations["policy"]
+            if "depth_image" in pol.terms or "tracker_height_scan" not in pol.terms or not pol.concatenate_terms:
+                obs = make_observations(tracker_perception="heightmap")
+                self.observations["policy"] = obs["policy"]
+                if rand_disabled:
+                    self.observations["policy"].enable_corruption = False
+                    if "contact_targets" in self.observations["policy"].terms:
+                        self.observations["policy"].terms["contact_targets"].params["noise"] = 0.0
+            self._applied_perception = self._perception_signature()
             return
         frames = max(int(self.depth_history_frames), 1)
         skip = max(int(self.depth_history_skip), 1)
@@ -606,34 +637,41 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
             update_period=step_dt,
         )
         # Replace any existing camera sensor so __post_init__ stays idempotent across subclasses (e.g. PLAY).
-        other_sensors = tuple(s for s in self.scene.sensors if getattr(s, "name", None) != "camera")
         self.scene.sensors = other_sensors + (cam_cfg,)
         obs = make_observations(
             tracker_perception=self.tracker_perception,
             depth_history_frames=frames,
             depth_history_skip=skip,
-            depth_delay_range=self.depth_delay_range,
+            depth_delay_range=(0, 0) if rand_disabled else self.depth_delay_range,
         )
         self.observations["policy"] = obs["policy"]
-        self.events["randomize_camera_offsets"] = EventTermCfg(
-            func=instinct_mdp.randomize_ray_offsets,
-            mode="startup",
-            params={
-                "asset_cfg": SceneEntityCfg("camera"),
-                "offset_pose_ranges": {
-                    "x": (-0.01, 0.01),
-                    "y": (-0.01, 0.01),
-                    "z": (-0.01, 0.01),
-                    "roll": (-math.radians(2), math.radians(2)),
-                    "pitch": (-math.radians(10), math.radians(10)),
-                    "yaw": (-math.radians(2), math.radians(2)),
+        if rand_disabled:
+            self.observations["policy"].enable_corruption = False
+            if "contact_targets" in self.observations["policy"].terms:
+                self.observations["policy"].terms["contact_targets"].params["noise"] = 0.0
+            self.events["randomize_camera_offsets"] = None
+        else:
+            self.events["randomize_camera_offsets"] = EventTermCfg(
+                func=instinct_mdp.randomize_ray_offsets,
+                mode="startup",
+                params={
+                    "asset_cfg": SceneEntityCfg("camera"),
+                    "offset_pose_ranges": {
+                        "x": (-0.01, 0.01),
+                        "y": (-0.01, 0.01),
+                        "z": (-0.01, 0.01),
+                        "roll": (-math.radians(2), math.radians(2)),
+                        "pitch": (-math.radians(10), math.radians(10)),
+                        "yaw": (-math.radians(2), math.radians(2)),
+                    },
+                    "distribution": "uniform",
                 },
-                "distribution": "uniform",
-            },
-        )
+            )
+        self._applied_perception = self._perception_signature()
 
     def disable_randomization(self) -> None:
         """Evaluation: no domain randomization and no observation noise (the reset keeps the reference state)."""
+        self._randomization_disabled = True
         for name in (
             "physics_material",
             "torso_added_mass",

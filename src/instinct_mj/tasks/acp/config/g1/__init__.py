@@ -189,7 +189,7 @@ register_instinct_task(
     runner_entry_point=ACP_STAGE3_RUNNER_ENTRY_POINT,
 )
 
-# Depth-enabled variants (default tracker_perception="both": 9 x 7 heightmap + 30 x 20 depth history; override with --env.tracker-perception depth).
+# Depth-enabled variants (tracker_perception="depth": 30 x 20 depth history replacing the 9 x 7 heightmap; override with --env.tracker-perception heightmap|depth).
 register_instinct_task(
     task_id="Instinct-ACP-Depth-Track-G1-v1",
     env_cfg_factory=_acp_depth_track_env_cfg,

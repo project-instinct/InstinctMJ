@@ -296,19 +296,18 @@ class G1AcpTrackV1EnvCfg_PLAY(G1AcpTrackV1EnvCfg):
 
 @dataclass(kw_only=True)
 class G1AcpDepthTrackV1EnvCfg(G1AcpTrackV1EnvCfg):
-    """Stage 1 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'`` pairs the 9 x 7
-    height scan with the 30 x 20 depth stack for overhangs / tunnels; pass ``--env.tracker-perception depth`` for depth-only)."""
+    """Stage 1 with head-mounted 30 x 20 depth camera + history (``tracker_perception='depth'``)."""
 
     scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=2048))
-    tracker_perception: str = "both"
+    tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthTrackV1"
 
 
 @dataclass(kw_only=True)
 class G1AcpDepthStage2V1EnvCfg(G1AcpStage2V1EnvCfg):
-    """Stage 2 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'``)."""
+    """Stage 2 with head-mounted 30 x 20 depth camera + history (``tracker_perception='depth'``)."""
 
-    tracker_perception: str = "both"
+    tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthStage2V1"
 
 
@@ -316,5 +315,5 @@ class G1AcpDepthStage2V1EnvCfg(G1AcpStage2V1EnvCfg):
 class G1AcpDepthTrackV1EnvCfg_PLAY(G1AcpTrackV1EnvCfg_PLAY):
     """Evaluation for the depth-enabled ACP Stage 1 / Stage 2 tracker."""
 
-    tracker_perception: str = "both"
+    tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthTrackV1_play"

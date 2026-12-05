@@ -37,7 +37,7 @@ def g1_acp_stage3_instinct_rl_cfg() -> G1AcpStage3RunnerCfg:
 
 @dataclass(kw_only=True)
 class G1AcpDepthStage3RunnerCfg(G1AcpStage3RunnerCfg):
-    """Stage 3 runner cfg with Conv2d depth encoder (supports both ``tracker_perception='both'`` and ``'depth'``)."""
+    """Stage 3 runner cfg with Conv2d depth encoder (``tracker_perception='depth'``)."""
 
     policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
     wm_amp: str = "bf16"

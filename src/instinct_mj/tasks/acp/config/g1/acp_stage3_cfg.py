@@ -57,9 +57,9 @@ class G1AcpStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg):
 
 @dataclass(kw_only=True)
 class G1AcpDepthStage3V1EnvCfg(G1AcpStage3V1EnvCfg):
-    """Stage 3 with head-mounted 30 x 20 depth camera + history (default ``tracker_perception='both'``)."""
+    """Stage 3 with head-mounted 30 x 20 depth camera + history (``tracker_perception='depth'``)."""
 
-    tracker_perception: str = "both"
+    tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthStage3V1"
 
 
@@ -67,6 +67,6 @@ class G1AcpDepthStage3V1EnvCfg(G1AcpStage3V1EnvCfg):
 class G1AcpDepthStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg_PLAY):
     """Evaluation for the depth-enabled ACP Stage 3 tracker."""
 
-    tracker_perception: str = "both"
+    tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthStage3V1_play"
 

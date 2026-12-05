@@ -15,6 +15,11 @@ class AcpRlEnv(InstinctRlEnv):
     step logic changes (nothing between the physics loop and the terminations writes state; the actuator forces ``qfrc_actuator`` come from the
     control the last substep used, which the refresh keeps)."""
 
+    def __init__(self, cfg, *args, **kwargs):
+        if hasattr(cfg, "sync_perception"):
+            cfg.sync_perception()
+        super().__init__(cfg=cfg, *args, **kwargs)
+
     def load_managers(self) -> None:
         super().load_managers()
         self._skip_next_sim_forward = False
