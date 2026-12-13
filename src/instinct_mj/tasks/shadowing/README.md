@@ -133,6 +133,35 @@ instinct-train Instinct-Perceptive-Vae-G1-v0
 instinct-play Instinct-Perceptive-Vae-G1-Play-v0 --load-run <run_name>
 ```
 
+### SuperMimic (world-model tracking)
+
+**Task IDs:**
+- `Instinct-SuperMimic-Plane-G1-v0` / `Instinct-SuperMimic-Plane-G1-Play-v0`: instinct_rl's `SuperMimic` algorithm
+- `Instinct-SuperMimic-PPO-Plane-G1-v0` / `Instinct-SuperMimic-PPO-Plane-G1-Play-v0`: the paper's PPO-Sim baseline (same env and networks, BeyondMimic's PPO)
+
+[SuperMimic](https://arxiv.org/abs/2610.28480) trains the tracker by backpropagating through 32-step imagined rollouts of a learned
+world model; the simulator only collects data. Ported from InstinctLab's `tasks/shadowing/supermimic`: the env is the BeyondMimic G1
+plane task with the paper's MDP (Table A.1-A.3: K = 10 goal window, 10-frame proprioceptive history, paper rewards / terminations,
+no pushes, return-based reset sampling over 1 s bins), plus the `wm_state` / `ref_cursor` / `sim_context` observation groups the
+algorithm reads. `supermimic_imagination.py` is the task's differentiable view of the MDP (instinct_rl's `ImaginationInterface`),
+built at runtime by `supermimic_provider.py`; `tests/test_supermimic_parity.py` checks that its observations and rewards equal the
+env's.
+
+1. The dataset defaults to InstinctLab's `~/Datasets/UbisoftLAFAN1_GMR_g1_29dof_torsoBase_retargetted_instinctnpz` with the paper's
+   40 clips (`config/g1/lafan1_paper_40clips.yaml`). Override with `--env.dataset <dir>` and `--env.motion-selection <yaml>`
+   (`None` loads every clip of the folder).
+
+2. Train (algorithm settings: `--agent.algorithm.<field>`, see `InstinctRlSuperMimicAlgorithmCfg` in `rl/config.py`):
+```bash
+instinct-train Instinct-SuperMimic-Plane-G1-v0
+instinct-train Instinct-SuperMimic-PPO-Plane-G1-v0
+```
+
+3. Play:
+```bash
+instinct-play Instinct-SuperMimic-Plane-G1-Play-v0 --load-run <run_name>
+```
+
 ## Common Options
 
 - `--num-envs`: Number of parallel environments (default varies by task)

@@ -97,7 +97,7 @@ class ConfigParityTest(unittest.TestCase):
             "curriculum",
             "monitors",
         )
-        self.assertEqual(len(list_tasks()), 16)
+        self.assertEqual(len(list_tasks()), 20)
         for task_name in list_tasks():
             for play in (False, True):
                 cfg = _load_env_cfg_or_none(task_name, play)
