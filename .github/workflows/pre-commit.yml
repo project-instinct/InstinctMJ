@@ -1,0 +1,23 @@
+name: pre-commit
+
+on:
+  push:
+    branches: [main, supermimic, acp]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # pyupgrade v3.15 of .pre-commit-config.yaml does not run on 3.14
+      - uses: pre-commit/action@v3.0.1

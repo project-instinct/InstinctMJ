@@ -17,7 +17,6 @@ instinct_mj.egg-info/
 *.o
 *.obj
 
-.github/
 .venv/
 venv/
 .vscode/
