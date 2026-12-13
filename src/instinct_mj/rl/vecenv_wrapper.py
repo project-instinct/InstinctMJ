@@ -164,6 +164,12 @@ class InstinctRlVecEnvWrapper(VecEnv):
         extras.setdefault("step", {})
         extras.setdefault("episode", {})
         extras["observations"] = packed_obs
+        # pre-reset observations of the episodes that ended in this step (``compute_final_obs``), flat per group
+        final_obs = extras.pop("final_obs", None)
+        if final_obs is not None:
+            extras["final_observations"] = {
+                group: self._flatten_group(group_name=group, group_obs=obs) for group, obs in final_obs.items()
+            }
         if not self.unwrapped.cfg.is_finite_horizon:
             extras["time_outs"] = truncated
 

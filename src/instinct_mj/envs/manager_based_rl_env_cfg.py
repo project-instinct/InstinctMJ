@@ -43,3 +43,24 @@ class InstinctRlEnvCfg(ManagerBasedRlEnvCfg):
 
     monitor_manager_class_type: type = MonitorManager
     """The manager class the environment constructs for ``monitors``."""
+
+    compute_final_obs: bool = False
+    """Also report the observations of the episodes that end in a step, taken from their terminal state before the reset.
+
+  The env resets a finished episode inside ``step``, so the observation it returns is the next episode's first frame.
+  With this on, ``extras["final_obs"]`` holds ``{group: obs}`` of every env computed on the pre-reset state (only the rows
+  of the reset envs are meaningful) whenever a step resets an env; the instinct_rl wrapper ships it as
+  ``infos["final_observations"]`` (instinct_rl's SuperMimic fits the world model on the episode-ending transitions with it).
+  """
+
+    final_obs_groups: tuple[str, ...] = ()
+    """Observation groups computed for ``final_obs`` (empty: every group)."""
+
+    refresh_kinematics_before_rewards: bool = False
+    """Refresh the derived kinematics (body poses / velocities) before the terminations and rewards of a step.
+
+  mjlab computes them right after the physics substeps, when ``xpos`` / ``xquat`` / ``cvel`` still lag ``qpos`` / ``qvel`` by
+  one substep, and refreshes only before the observations. A model-based learner (SuperMimic) recomputes the reward from the
+  observed state, so with this on the env's reward and termination are evaluated on exactly that state (one extra
+  ``refresh_kinematics`` per step).
+  """

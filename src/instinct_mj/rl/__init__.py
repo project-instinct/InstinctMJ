@@ -11,6 +11,8 @@ from .config import (
     InstinctRlNormalizerCfg,
     InstinctRlOnPolicyRunnerCfg,
     InstinctRlPpoAlgorithmCfg,
+    InstinctRlSuperMimicAlgorithmCfg,
+    InstinctRlSuperMimicRunnerCfg,
     InstinctRlVaeActorCriticCfg,
 )
 from .module_cfg import (
@@ -37,6 +39,8 @@ __all__ = [
     "InstinctRlOnPolicyRunnerCfg",
     "InstinctRlParallelBlockCfg",
     "InstinctRlPpoAlgorithmCfg",
+    "InstinctRlSuperMimicAlgorithmCfg",
+    "InstinctRlSuperMimicRunnerCfg",
     "InstinctRlTransformerHeadCfg",
     "InstinctRlVaeActorCriticCfg",
     "InstinctRlVecEnvWrapper",

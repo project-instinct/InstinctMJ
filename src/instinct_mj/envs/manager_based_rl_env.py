@@ -49,12 +49,32 @@ class InstinctRlEnv(ManagerBasedRlEnv):
         self.monitor_manager = self.cfg.monitor_manager_class_type(self.cfg.monitors, self)
         print_info(f"[INFO] Monitor Manager: {self.monitor_manager}")
 
+        if getattr(self.cfg, "refresh_kinematics_before_rewards", False):
+            # terminations are the first thing ``step`` computes after the physics substeps, rewards follow them
+            compute_terminations = self.termination_manager.compute
+
+            def _compute_terminations_on_fresh_kinematics(*args, **kwargs):
+                self.sim.refresh_kinematics()
+                return compute_terminations(*args, **kwargs)
+
+            self.termination_manager.compute = _compute_terminations_on_fresh_kinematics
+
     def setup_manager_visualizers(self) -> None:
         super().setup_manager_visualizers()
         self.manager_visualizers["monitor_manager"] = self.monitor_manager
 
     def step(self, action: torch.Tensor):
-        obs, reward, terminated, truncated, extras = super().step(action)
+        # ``final_obs`` belongs to this step only (``self.extras`` persists across steps)
+        self.extras.pop("final_obs", None)
+        self._final_obs = None
+        self._collect_final_obs = bool(getattr(self.cfg, "compute_final_obs", False))
+        try:
+            obs, reward, terminated, truncated, extras = super().step(action)
+        finally:
+            self._collect_final_obs = False
+        if self._final_obs is not None:
+            extras["final_obs"] = self._final_obs
+            self._final_obs = None
         monitor_infos = self.monitor_manager.update(dt=self.step_dt)
         extras.setdefault("step", {})
         extras["step"].update(monitor_infos)
@@ -72,12 +92,31 @@ class InstinctRlEnv(ManagerBasedRlEnv):
         else:
             env_ids = env_ids.to(device=self.device, dtype=torch.int64)
 
+        if getattr(self, "_collect_final_obs", False):
+            self._final_obs = self._compute_final_obs()
+
         monitor_infos = self.monitor_manager.reset(env_ids, is_episode=True)
 
         super()._reset_idx(env_ids)
 
         self.extras["log"] = self.extras.get("log", {})
         self.extras["log"].update(monitor_infos)
+
+    def _compute_final_obs(self) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+        """Observations of every env on the terminal state of this step, before the auto-reset (``cfg.compute_final_obs``).
+
+        The derived quantities (link poses / velocities) lag ``qpos`` / ``qvel`` by the last physics substep until the forward
+        call after the reset block, so they are refreshed first: the terminal state is then the same kind of state the step
+        reports for the envs that keep running. The history buffers are not advanced.
+        """
+        self.sim.refresh_kinematics()
+        om = self.observation_manager
+        groups = self.cfg.final_obs_groups or tuple(om.active_terms)
+        out = {}
+        for group in groups:
+            obs = om.compute_group(group, update_history=False)
+            out[group] = {k: v.clone() for k, v in obs.items()} if isinstance(obs, dict) else obs.clone()
+        return out
 
     """
   Properties.

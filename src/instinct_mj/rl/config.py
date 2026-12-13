@@ -91,6 +91,53 @@ class InstinctRlPpoAlgorithmCfg:
 
 
 @dataclass
+class InstinctRlSuperMimicAlgorithmCfg:
+    """instinct_rl's ``SuperMimic`` algorithm (``instinct_rl.algorithms.supermimic``).
+
+    Standalone (not a PPO cfg subclass): the runner forwards the dict verbatim and ``SuperMimic`` rejects unknown keyword
+    arguments, so the field names are the ``SuperMimic.__init__`` parameter names. ``inputs`` names the runtime providers
+    (``"module:function"``, called with ``(env, obs_format)`` by the runner), e.g. the task's ``ImaginationInterface``.
+    Defaults follow the paper (arXiv:2610.28480v1, Sec. 3 / Table A.5) as in InstinctLab's G1 agent cfg.
+    """
+
+    class_name: str = "SuperMimic"
+    inputs: dict[str, str] = field(default_factory=dict)
+    horizon: int = 32
+    """H: imagined rollout length."""
+    wm_horizon: int = 8
+    """k: autoregressive window the world model is fit on."""
+    num_imagined: int = 4096
+    wm_batches_per_update: int = 10
+    wm_batch_size: int = 2048
+    critic_epochs: int = 5
+    critic_mini_batches: int = 4
+    updates_per_iteration: int = 2
+    wm_warmup_iterations: int = 250
+    """World-model-only iterations before the first policy update (the replay starts empty)."""
+    world_model_learning_rate: float = 2e-4
+    policy_learning_rate: float = 2e-4
+    critic_learning_rate: float = 2e-4
+    policy_grad_value_clip: float = 0.1
+    policy_chunk_size: int = 2048
+    """Imagined rollouts per differentiable policy pass (bounds activation memory; gradients are accumulated)."""
+    policy_cuda_graph: bool = True
+    world_model_cuda_graph: bool = True
+    mixed_precision: str | None = None
+    policy_ema_decay: float | None = None
+    fused_optimizers: bool = False
+    collection_noise_std: float = 0.1
+    gamma: float = 0.99
+    lam: float = 0.95
+    use_critic: bool = True
+    replay_capacity: int = 1000
+    replay_checkpoint: str = "latest"
+    learning_rate: float = 2e-4
+    """Reported by the runner's logger; the effective rates are the per-learner ones above."""
+    world_model_predict_delta: str = "all"
+    world_model_hidden_sizes: tuple[int, ...] = (2048, 2048, 2048)
+
+
+@dataclass
 class InstinctRlNormalizerCfg:
     class_name: str = "EmpiricalNormalization"
 
@@ -118,6 +165,15 @@ class InstinctRlOnPolicyRunnerCfg:
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain_dict(self)
+
+
+@dataclass
+class InstinctRlSuperMimicRunnerCfg(InstinctRlOnPolicyRunnerCfg):
+    """``OnPolicyRunner`` driving instinct_rl's ``SuperMimic`` algorithm (same runner, the algorithm cfg differs)."""
+
+    algorithm: InstinctRlSuperMimicAlgorithmCfg = field(default_factory=InstinctRlSuperMimicAlgorithmCfg)
+    num_steps_per_env: int = 5
+    """Paper Table A.5: update-to-data ratio 0.4; with ``updates_per_iteration = 2`` that is 5 env steps per iteration."""
 
 
 # ---------------------------------------------------------------------------

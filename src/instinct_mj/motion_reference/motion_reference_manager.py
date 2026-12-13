@@ -313,6 +313,15 @@ class MotionReferenceManager(Sensor):
         return self._frame_interval_s
 
     @property
+    def reference_time_s(self) -> torch.Tensor:
+        """Time since the start of each env's assigned motion, in seconds. Shape: (num_envs,).
+
+        Tasks that need reference frames ahead of the current one (e.g. to imagine future steps) sample the motion buffers
+        at this cursor instead of ``reference_frame``, which only exposes the current frame and is memoised against it.
+        """
+        return self._timestamp
+
+    @property
     def ALL_INDICES(self) -> torch.Tensor:
         return self._ALL_INDICES
 
@@ -795,10 +804,16 @@ class MotionReferenceManager(Sensor):
             # to the MJCF file's parent so that MuJoCo can resolve relative mesh paths.
             prev_cwd = os.getcwd()
             os.chdir(os.path.dirname(os.path.abspath(self.cfg.robot_model_path)))
-            self._robot_kinematics_chain = pk.build_chain_from_mjcf(model_content).to(
-                dtype=torch.float, device=self.device
-            )
-            os.chdir(prev_cwd)
+            try:
+                # MuJoCo >= 4.0 returns np.int32 for joint.type[0], which does not match mjtJoint enum dict keys in pytorch_kinematics.
+                import pytorch_kinematics.mjcf as _pk_mjcf
+
+                _pk_mjcf.JOINT_TYPE_MAP = {int(_k): _v for _k, _v in _pk_mjcf.JOINT_TYPE_MAP.items()}
+                self._robot_kinematics_chain = pk.build_chain_from_mjcf(model_content).to(
+                    dtype=torch.float, device=self.device
+                )
+            finally:
+                os.chdir(prev_cwd)
         else:
             self._robot_kinematics_chain = pk.build_chain_from_urdf(model_content).to(
                 dtype=torch.float, device=self.device
