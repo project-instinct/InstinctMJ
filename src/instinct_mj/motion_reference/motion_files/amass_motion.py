@@ -17,7 +17,7 @@ from instinct_mj.utils.torch import ConcatBatchTensor
 if TYPE_CHECKING:
     from .amass_motion_cfg import AmassMotionCfg
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import numpy as np
 import pytorch_kinematics as pk

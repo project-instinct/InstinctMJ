@@ -1671,9 +1671,7 @@ def random_multi_box_terrain(
     if isinstance(cfg.box_height_mean, (tuple, list)):
         if cfg.box_height_mean[0] < box_height_range:
             raise RuntimeError("The minimum box height mean is smaller than the box height half range.")
-        box_height_mean = cfg.box_height_mean[0] + difficulty * (
-            cfg.box_height_mean[1] - cfg.box_height_mean[0]
-        )
+        box_height_mean = cfg.box_height_mean[0] + difficulty * (cfg.box_height_mean[1] - cfg.box_height_mean[0])
     else:
         box_height_mean = cfg.box_height_mean
         if box_height_mean < box_height_range:
@@ -1682,9 +1680,7 @@ def random_multi_box_terrain(
     if isinstance(cfg.box_length_mean, (tuple, list)):
         if cfg.box_length_mean[0] < box_length_range:
             raise RuntimeError("The minimum box length mean is smaller than the box length half range.")
-        box_length_mean = cfg.box_length_mean[0] + difficulty * (
-            cfg.box_length_mean[1] - cfg.box_length_mean[0]
-        )
+        box_length_mean = cfg.box_length_mean[0] + difficulty * (cfg.box_length_mean[1] - cfg.box_length_mean[0])
     else:
         box_length_mean = cfg.box_length_mean
         if box_length_mean < box_length_range:
@@ -1693,9 +1689,7 @@ def random_multi_box_terrain(
     if isinstance(cfg.box_width_mean, (tuple, list)):
         if cfg.box_width_mean[0] < box_width_range:
             raise RuntimeError("The minimum box width mean is smaller than the box width half range.")
-        box_width_mean = cfg.box_width_mean[0] + difficulty * (
-            cfg.box_width_mean[1] - cfg.box_width_mean[0]
-        )
+        box_width_mean = cfg.box_width_mean[0] + difficulty * (cfg.box_width_mean[1] - cfg.box_width_mean[0])
     else:
         box_width_mean = cfg.box_width_mean
         if box_width_mean < box_width_range:
@@ -1756,10 +1750,9 @@ def random_multi_box_terrain(
         )
         geometries.append(TerrainGeometry(geom=box_geom))
 
-        box_transform = (
-            trimesh.transformations.translation_matrix((x, y, box_height / 2.0))
-            @ trimesh.transformations.rotation_matrix(theta, (0.0, 0.0, 1.0))
-        )
+        box_transform = trimesh.transformations.translation_matrix(
+            (x, y, box_height / 2.0)
+        ) @ trimesh.transformations.rotation_matrix(theta, (0.0, 0.0, 1.0))
         surface_meshes.append(
             trimesh.creation.box(extents=(box_width, box_length, box_height), transform=box_transform)
         )

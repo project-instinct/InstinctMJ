@@ -188,10 +188,14 @@ def g1_shadowing_ppo_runner_cfg() -> InstinctRlOnPolicyRunnerCfg:
     run_name = "".join(
         [
             _policy_run_name(policy),
-            # "_newStd" if ckpt_manipulator == "newStd" else "",
-            # ("_obsNorm" if not isinstance(normalizers, dict) else ""),
-            # f"_entropyCoeff{algorithm.entropy_coef:.0e}" if algorithm.entropy_coef else "",
-            f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "",
+            (
+                # "_newStd" if ckpt_manipulator == "newStd" else "",
+                # ("_obsNorm" if not isinstance(normalizers, dict) else ""),
+                # f"_entropyCoeff{algorithm.entropy_coef:.0e}" if algorithm.entropy_coef else "",
+                f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}"
+                if "CUDA_VISIBLE_DEVICES" in os.environ
+                else ""
+            ),
         ]
     )
     return InstinctRlOnPolicyRunnerCfg(

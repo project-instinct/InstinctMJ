@@ -14,8 +14,8 @@ from instinct_mj.terrains.height_field.hf_terrains_cfg import (
     PerlinPyramidStairsTerrainCfg,
     PerlinSquareGapTerrainCfg,
 )
-from instinct_mj.terrains.trimesh import PerlinMeshRandomMultiBoxTerrainCfg
 from instinct_mj.terrains.terrain_generator_cfg import FiledTerrainGeneratorCfg
+from instinct_mj.terrains.trimesh import PerlinMeshRandomMultiBoxTerrainCfg
 
 # ---------------------------------------------------------------------------
 # Constants

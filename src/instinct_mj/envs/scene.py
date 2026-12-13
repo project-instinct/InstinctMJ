@@ -7,11 +7,11 @@ from mjlab.utils.spec import attach_unprefixed
 class InstinctScene(Scene):
     """Scene variant that builds the terrain through ``cfg.class_type``.
 
-  This mirrors IsaacLab's ``InteractiveScene``, which constructs every terrain
-  as ``cfg.class_type(cfg)`` with no special-casing, so both the plain terrain
-  entity and the Instinct terrain importer (e.g. the ``hacked_generator``
-  variant) stay overridable from config.
-  """
+    This mirrors IsaacLab's ``InteractiveScene``, which constructs every terrain
+    as ``cfg.class_type(cfg)`` with no special-casing, so both the plain terrain
+    entity and the Instinct terrain importer (e.g. the ``hacked_generator``
+    variant) stay overridable from config.
+    """
 
     def _add_terrain(self) -> None:
         if self._cfg.terrain is None:

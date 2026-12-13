@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import csv
 import os
-from typing import TYPE_CHECKING, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 from mjlab.actuator import BuiltinPdActuator, BuiltinPositionActuator, BuiltinVelocityActuator
@@ -419,9 +420,9 @@ class MotionReferenceMonitorTerm(MonitorTerm):
                 ),
             }
         else:
-            should_compute_sample_stat = self._env.common_step_counter % self.cfg.params.get(
-                "sample_stat_interval", 10
-            ) == 0  # type: ignore
+            should_compute_sample_stat = (
+                self._env.common_step_counter % self.cfg.params.get("sample_stat_interval", 10) == 0
+            )  # type: ignore
             stat = {}
             motion_reference = self._env.scene[self.cfg.params["asset_cfg"].name]
             if should_compute_sample_stat and hasattr(motion_reference, "_buffer_sample_weights"):

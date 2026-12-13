@@ -19,7 +19,6 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
-from instinct_mj.terrains import TerrainEntityCfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer.viewer_config import ViewerConfig
 
@@ -31,6 +30,7 @@ from instinct_mj.assets.unitree_g1 import (
     beyondmimic_g1_29dof_actuator_cfgs,
 )
 from instinct_mj.envs.manager_based_rl_env_cfg import InstinctRlEnvCfg
+from instinct_mj.terrains import TerrainEntityCfg
 
 G1_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG
 

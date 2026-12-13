@@ -8,7 +8,7 @@ import onnxruntime as ort
 import torch
 
 if TYPE_CHECKING:
-    from typing import Callable
+    from collections.abc import Callable
 
 
 def _build_ort_providers() -> list[str]:

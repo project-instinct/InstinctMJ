@@ -61,9 +61,7 @@ def randomize_rigid_body_mass(
         default_masses = _default_body_masses(env, target_env_ids, model_body_id)
         default_mass = default_masses.flatten()[0]
         if not torch.allclose(default_masses, default_mass.expand_as(default_masses)):
-            raise ValueError(
-                "pseudo-inertia add/abs randomization requires a shared default mass per selected body."
-            )
+            raise ValueError("pseudo-inertia add/abs randomization requires a shared default mass per selected body.")
         mass = float(default_mass.item())
         if operation == "add":
             scale_range = (

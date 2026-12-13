@@ -1,5 +1,1 @@
-from .mesh_terrains_cfg import (
-    MotionMatchedTerrainCfg,
-    PerlinMeshRandomMultiBoxTerrainCfg,
-    STLHeightfieldTerrainCfg,
-)
+from .mesh_terrains_cfg import MotionMatchedTerrainCfg, PerlinMeshRandomMultiBoxTerrainCfg, STLHeightfieldTerrainCfg

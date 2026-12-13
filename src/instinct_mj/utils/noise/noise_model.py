@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from typing import TYPE_CHECKING, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 # Scalar noise models use mjlab native implementations. Instinct-specific
 # image-noise models remain as extensions below.
+
 
 def _torch_rand_float(
     lower: float,

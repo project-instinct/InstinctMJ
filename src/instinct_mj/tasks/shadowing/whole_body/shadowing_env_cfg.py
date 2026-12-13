@@ -16,8 +16,6 @@ from mjlab.managers import TerminationTermCfg as DoneTermCfg
 from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, SensorCfg
 from mjlab.terrains import TerrainGeneratorCfg
-
-from instinct_mj.terrains import TerrainEntityCfg
 from mjlab.utils.noise import UniformNoiseCfg
 from mjlab.utils.spec_config import MaterialCfg, TextureCfg
 
@@ -39,6 +37,7 @@ from instinct_mj.monitors import (
     ShadowingVelocityMonitorTerm,
     TorqueMonitorSensorCfg,
 )
+from instinct_mj.terrains import TerrainEntityCfg
 from instinct_mj.terrains.height_field import PerlinPlaneTerrainCfg
 
 

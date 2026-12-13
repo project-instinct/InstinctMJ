@@ -4,19 +4,20 @@ from typing import List
 import mujoco
 import numpy as np
 from mjlab.terrains import SubTerrainCfg as SubTerrainBaseCfg
-from instinct_mj.terrains.height_field.hf_terrains_cfg import PerlinPlaneTerrainCfg
 
+from instinct_mj.terrains.height_field.hf_terrains_cfg import PerlinPlaneTerrainCfg
 
 from . import mesh_terrains
 
 
 @dataclass
 class WallTerrainCfgMixin:
-    wall_prob: List[float] = field(
+    wall_prob: list[float] = field(
         default_factory=lambda: [0.0, 0.0, 0.0, 0.0]
     )  # Probability of generating walls on [left, right, front, back] sides
     wall_height: float = 5.0  # Height of the walls
     wall_thickness: float = 0.05  # Thickness of the walls
+
 
 @dataclass(kw_only=True)
 class PerlinMeshRandomMultiBoxTerrainCfg(SubTerrainBaseCfg, WallTerrainCfgMixin):
@@ -45,7 +46,6 @@ class PerlinMeshRandomMultiBoxTerrainCfg(SubTerrainBaseCfg, WallTerrainCfgMixin)
         rng: np.random.Generator,
     ):
         return mesh_terrains.random_multi_box_terrain(self, difficulty, spec, rng)
-
 
 
 @dataclass(kw_only=True)

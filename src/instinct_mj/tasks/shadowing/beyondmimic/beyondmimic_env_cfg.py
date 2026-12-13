@@ -10,7 +10,6 @@ from mjlab.managers import SceneEntityCfg
 from mjlab.managers import TerminationTermCfg as DoneTermCfg
 from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, SensorCfg
-from instinct_mj.terrains import TerrainEntityCfg
 from mjlab.utils.noise import UniformNoiseCfg
 from mjlab.utils.spec_config import MaterialCfg, TextureCfg
 
@@ -26,6 +25,7 @@ from instinct_mj.monitors import (
     ShadowingPositionMonitorTerm,
     ShadowingRotationMonitorTerm,
 )
+from instinct_mj.terrains import TerrainEntityCfg
 
 
 def _edit_beyondmimic_scene_spec(spec: mujoco.MjSpec) -> None:

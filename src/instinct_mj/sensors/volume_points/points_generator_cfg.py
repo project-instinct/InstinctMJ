@@ -1,5 +1,5 @@
+from collections.abc import Callable
 from dataclasses import MISSING, dataclass
-from typing import Callable
 
 import torch
 

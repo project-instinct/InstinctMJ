@@ -61,6 +61,7 @@ class TrainConfig:
             agent=load_instinct_rl_cfg(task_id),
         )
 
+
 def _resolve_device(cfg: TrainConfig) -> str:
     if cfg.device is not None:
         return cfg.device

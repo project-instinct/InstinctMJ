@@ -157,6 +157,7 @@ def _patch_world_free_camera(viewer: NativeMujocoViewer) -> None:
 
     viewer._setup_camera = _wrapped_setup_camera
 
+
 def _build_dummy_policy(agent_mode: str, action_shape: tuple[int, ...], device: str):
     if agent_mode == "zero":
 

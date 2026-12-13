@@ -317,7 +317,7 @@ class HfTerrainBaseCfg(SubTerrainCfg):
     slope_threshold: float | None = None
     flat_patch_sampling: dict[str, FlatPatchSamplingCfg] | None = None
     base_thickness_ratio: float = 1.0
-    wall_prob: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    wall_prob: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     wall_height: float = 5.0
     wall_thickness: float = 0.05
 
@@ -444,7 +444,7 @@ class WallTerrainCfgMixin:
     vertical_scale: float = 0.005
     slope_threshold: float | None = None
     flat_patch_sampling: dict[str, FlatPatchSamplingCfg] | None = None
-    wall_prob: List[float] = field(
+    wall_prob: list[float] = field(
         default_factory=lambda: [0.0, 0.0, 0.0, 0.0]
     )  # Probability of generating walls on [left, right, front, back] sides
     wall_height: float = 5.0  # Height of the walls
@@ -455,7 +455,7 @@ class WallTerrainCfgMixin:
 class PerlinPlaneTerrainCfg(HfTerrainBaseCfg, WallTerrainCfgMixin):
     flat_patch_sampling: dict[str, FlatPatchSamplingCfg] | None = None
 
-    noise_scale: float | List[float] = 0.05
+    noise_scale: float | list[float] = 0.05
     noise_frequency: int = 20
 
     fractal_octaves: int = 2

@@ -28,7 +28,8 @@ _DR_ADD_CURRENT = dr.Operation(
 
 uniform_mass_scale_to_alpha = dr.Distribution(
     name="uniform_mass_scale_to_alpha",
-    sample=lambda lo, hi, shape, device: 0.5 * torch.log(
+    sample=lambda lo, hi, shape, device: 0.5
+    * torch.log(
         math_utils.sample_uniform(
             torch.exp(2.0 * lo),
             torch.exp(2.0 * hi),
@@ -227,8 +228,7 @@ def randomize_camera_offsets(
     # The public model-field DR functions resolve camera targets and environment
     # ids through asset_cfg, then sample from the given installation-error ranges.
     position_ranges = {
-        axis: offset_pose_ranges.get(axis_name, (0.0, 0.0))
-        for axis, axis_name in enumerate(("x", "y", "z"))
+        axis: offset_pose_ranges.get(axis_name, (0.0, 0.0)) for axis, axis_name in enumerate(("x", "y", "z"))
     }
     dr.cam_pos(
         env,

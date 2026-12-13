@@ -305,12 +305,8 @@ class GroupedRayCaster(RayCastSensor):
             final_distances[active_env_ids, active_ray_ids] = torch.where(
                 active_accept, active_total_distances, prev_dist
             )
-            final_hit_pos[active_env_ids, active_ray_ids] = torch.where(
-                active_accept_3d, active_hit_pos, prev_pos
-            )
-            final_normals[active_env_ids, active_ray_ids] = torch.where(
-                active_accept_3d, active_normals, prev_norm
-            )
+            final_hit_pos[active_env_ids, active_ray_ids] = torch.where(active_accept_3d, active_hit_pos, prev_pos)
+            final_normals[active_env_ids, active_ray_ids] = torch.where(active_accept_3d, active_normals, prev_norm)
 
             next_traveled = active_traveled + active_distances + eps
             next_remaining = self.cfg.max_distance - next_traveled
@@ -320,12 +316,8 @@ class GroupedRayCaster(RayCastSensor):
             current_origins[active_env_ids, active_ray_ids] = torch.where(
                 active_continue_3d, active_hit_pos + active_dirs * eps, active_origins
             )
-            traveled[active_env_ids, active_ray_ids] = torch.where(
-                active_continue, next_traveled, active_traveled
-            )
-            remaining[active_env_ids, active_ray_ids] = torch.where(
-                active_continue, next_remaining, active_remaining
-            )
+            traveled[active_env_ids, active_ray_ids] = torch.where(active_continue, next_traveled, active_traveled)
+            remaining[active_env_ids, active_ray_ids] = torch.where(active_continue, next_remaining, active_remaining)
             active.zero_()
             active[active_env_ids, active_ray_ids] = active_continue
 
