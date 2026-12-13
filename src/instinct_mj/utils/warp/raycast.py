@@ -135,7 +135,7 @@ def raycast_mesh_grouped(
     shape = ray_starts.shape
     device = ray_starts.device
     # device of the mesh
-    meshes = [m for m in mesh_prototypes.values()][0]
+    meshes = [*mesh_prototypes.values()][0]
     torch_device = wp.device_to_torch(meshes[0].device)
     # reshape the tensors
     ray_starts = ray_starts.to(torch_device).view(-1, 3).contiguous()

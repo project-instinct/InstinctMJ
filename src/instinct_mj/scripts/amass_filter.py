@@ -296,7 +296,7 @@ def determine_motion_validity(filepath, args: AmassFilterConfig) -> tuple[str, b
                 "Possible sit detected:",
                 filepath,
                 f"at {sit_idx}",
-                f"foot_center_offset min: {min([x for x in foot_center_forward_offset[sit_idx].cpu().numpy()])}",
+                f"foot_center_offset min: {min([*foot_center_forward_offset[sit_idx].cpu().numpy()])}",
                 "num_support_links min:"
                 f" {min([np.format_float_positional(x, precision=2) for x in num_support_links[sit_idx].cpu().numpy()])}",
             )

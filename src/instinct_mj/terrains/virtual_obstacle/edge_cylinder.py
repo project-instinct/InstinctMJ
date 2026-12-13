@@ -382,7 +382,7 @@ class PluckerEdgeCylinder(EdgeCylinder):
         for i, g in enumerate(inv_idx):
             groups.setdefault(g, []).append(i)
         # only keep groups with >1 element
-        same_para_groups = [idx_list for idx_list in groups.values()]
+        same_para_groups = [*groups.values()]
         new_edge_coords = []
 
         for group in same_para_groups:
