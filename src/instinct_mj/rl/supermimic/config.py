@@ -115,8 +115,8 @@ class SuperMimicRunnerCfg:
     """Discount factor (default 0.99)."""
     lam: float = 0.95
     """GAE lambda of the critic targets (default 0.95)."""
-    action_noise: float = 0.1
-    """Std of the Gaussian exploration noise added to the actions during real-env collection (default 0.1)."""
+    action_noise: float = 0.0
+    """Std of the Gaussian exploration noise added to the actions during real-env collection (default 0: the official collection acts with the deterministic actor; was 0.1)."""
     critic_epochs: int = 5
     """Critic fitting epochs per policy update (default 5)."""
     critic_minibatches: int = 4
@@ -129,8 +129,8 @@ class SuperMimicRunnerCfg:
     """Initial learning rate (default 2e-4)."""
     lr_decay_iters: int = 250_000
     """Iterations of the cosine decay from ``lr`` to ``lr * lr_final_ratio``, constant afterwards (default 250000)."""
-    lr_final_ratio: float = 0.03
-    """Final learning rate as a fraction of ``lr`` (default 0.03)."""
+    lr_final_ratio: float = 1.0
+    """Final learning rate as a fraction of ``lr`` (default 1: constant, as the official runner has no schedule; was 0.03)."""
 
     # ---- performance ----
     amp: str = "bf16"

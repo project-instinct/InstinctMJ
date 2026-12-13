@@ -235,7 +235,6 @@ class ParkourSuperMimicRunner:
             obs = normalize(mdp.policy_obs(o_hist, z.new_zeros(z.shape[0], *DEPTH_SHAPE)))
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=policy_autocast):
                 a = ac.actor(torch.cat((obs[:, :d0], obs[:, d0 + self.depth_dim :], z_pi), -1)).float()
-            a = torch.clamp(a, -20, 20)
             S1, logits, z1 = wm.step(S, a, torch.cat((xi, a_prev), -1), scan, z)
             timers1 = mdp.advance_feet_timers(timers, torch.sigmoid(logits[:, :2]))
             o_hist1 = torch.cat((o_hist[:, 1:], mdp.add_proprio_noise(mdp.proprio(S1, a, cmd)).unsqueeze(1)), 1)
@@ -272,7 +271,7 @@ class ParkourSuperMimicRunner:
             if self.pol_norm is not None:
                 self.pol_norm.update(self.obs)
             a = self.ac.act_inference(self.normalize_policy_obs(self.obs))
-            a = torch.clamp(a + self.cfg["action_noise"] * torch.randn_like(a), -20, 20)
+            a = a + self.cfg["action_noise"] * torch.randn_like(a)
 
             obs1, rew, dones, infos = env.step(a)
             # ---- pre-reset data of this transition ----

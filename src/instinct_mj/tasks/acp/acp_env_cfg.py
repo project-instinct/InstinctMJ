@@ -13,7 +13,6 @@ Values the paper does not give are marked ``# ACP-unspecified``.
 """
 
 import math
-import os
 from dataclasses import MISSING, dataclass, field
 from typing import Literal
 
@@ -58,13 +57,27 @@ def make_commands(*, require_full_clip: bool = True) -> dict:
     }
 
 
-def make_actions() -> dict[str, mdp.JointPositionActionCfg]:
-    """23 joint-position offsets around the default pose, scale 0.25."""
+def official_action_scale() -> dict[str, float]:
+    """Per-joint action scale of the official SuperMimic G1 (mjlab ``G1_ACTION_SCALE``): ``0.25 * effort_limit / stiffness`` of every actuator group, here of the ACP PD gains
+    (0.16-0.36 rad; the official BeyondMimic gains give 0.35-0.55 rad)."""
+    from instinct_mj.tasks.acp.config.g1 import acp_tracking_cfg as g1_cfg  # (lazy: that module imports this one)
+
+    groups = (*g1_cfg.acp_g1_actuator_cfgs, *(g1_cfg.acp_g1_wrist_actuator_cfgs if ARTICULATED_WRISTS else ()))
+    return {name: 0.25 * act.effort_limit / act.stiffness for act in groups for name in act.target_names_expr}
+
+
+def action_scale(value: float | str = 0.25) -> dict[str, float]:
+    """``AcpTrackEnvCfg.action_scale``: a number (0.25 = the ACP paper: one scale for every joint) or "official" (:func:`official_action_scale`)."""
+    return official_action_scale() if value == "official" else {".*": float(value)}
+
+
+def make_actions(scale: float | str = 0.25) -> dict[str, mdp.JointPositionActionCfg]:
+    """23 joint-position offsets around the default pose, scale 0.25 (``scale="official"``: per joint 0.25 * effort / kp)."""
     return {
         "joint_pos": mdp.JointPositionActionCfg(
             entity_name="robot",
             actuator_names=ACTION_JOINT_NAMES,
-            scale={".*": 0.25},
+            scale=action_scale(scale),
             use_default_offset=True,
         ),
     }
@@ -215,11 +228,6 @@ def make_rewards() -> dict[str, RewTermCfg]:
                 **command,
                 "sigma": 2.0,
                 "asset_cfg": action_joints,
-                **(
-                    {"wrist_scale": float(os.environ["ACP_WRIST_TRACK_SCALE"])}
-                    if float(os.environ.get("ACP_WRIST_TRACK_SCALE", "1.0")) != 1.0
-                    else {}
-                ),
             },
         ),
         "track_joint_vel": RewTermCfg(
@@ -229,11 +237,6 @@ def make_rewards() -> dict[str, RewTermCfg]:
                 **command,
                 "sigma": 10.0,
                 "asset_cfg": action_joints,
-                **(
-                    {"wrist_scale": float(os.environ["ACP_WRIST_TRACK_SCALE"])}
-                    if float(os.environ.get("ACP_WRIST_TRACK_SCALE", "1.0")) != 1.0
-                    else {}
-                ),
             },
         ),
         "track_contact_label": RewTermCfg(
@@ -295,30 +298,6 @@ def make_rewards() -> dict[str, RewTermCfg]:
             params={**command, "max_value": 1e4, "mode": "vel1"},  # Table 3: min(1e4, sum_b |p''_b|)
         ),
     }
-    tr_w = float(os.environ.get("ACP_TORQUE_RATIO_WEIGHT", "0.0"))
-    if tr_w != 0.0:
-        rewards["torque_ratio"] = RewTermCfg(
-            func=acp_mdp.torque_ratio_penalty,
-            weight=-abs(tr_w),
-            params={
-                "asset_cfg": action_joints,
-                "soft_ratio": float(os.environ.get("ACP_TORQUE_SOFT_RATIO", "0.60")),
-                "excess_scale": float(os.environ.get("ACP_TORQUE_EXCESS_SCALE", "4.0")),
-                "arm_mult": float(os.environ.get("ACP_ARM_TORQUE_MULT", "2.0")),
-            },
-        )
-    aq_w = float(os.environ.get("ACP_ARM_QUIET_WEIGHT", "0.0"))
-    if aq_w != 0.0:
-        rewards["arm_quiet"] = RewTermCfg(
-            func=acp_mdp.arm_quiet_penalty,
-            weight=-abs(aq_w),
-            params={
-                "asset_cfg": action_joints,
-                "vel_scale": float(os.environ.get("ACP_ARM_QUIET_VEL_SCALE", "0.05")),
-                "action_rate_scale": float(os.environ.get("ACP_ARM_QUIET_ACT_SCALE", "2.0")),
-                "wrist_mult": float(os.environ.get("ACP_ARM_QUIET_WRIST_MULT", "2.5")),
-            },
-        )
     return rewards
 
 
@@ -570,6 +549,33 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
     curriculum: dict = field(default_factory=make_curriculum)
     terminations: dict = field(default_factory=make_terminations)
 
+    dataset: str | None = None
+    """Motion dataset folder (motion files, ``metadata.yaml`` and the contact sidecars). None: the motion folder of the task config (``MOTION_FOLDER`` in ``acp_tracking_cfg.py``)."""
+    action_scale: float | str = 0.25
+    """Joint-position action scale: a number (0.25, the ACP paper: one scale for every joint) or "official" (the official SuperMimic G1 per-joint ``0.25 * effort / kp``).
+    The actor / world model learn in these action units: a checkpoint only fits the scale it was trained with."""
+
+    wrist_track_scale: float = 1.0
+    """Multiplier of the wrist joints in the ``track_joint_pos`` / ``track_joint_vel`` errors (1: as the other joints; articulated wrists)."""
+    torque_ratio_weight: float = 0.0
+    """Weight of the ``torque_ratio`` penalty (applied torque / effort limit above ``torque_soft_ratio``); 0: the term is not added."""
+    torque_soft_ratio: float = 0.60
+    """Ratio of the effort limit below which ``torque_ratio`` is quadratic only."""
+    torque_excess_scale: float = 4.0
+    """Weight of the commanded-torque excess over ``torque_soft_ratio`` in ``torque_ratio``."""
+    arm_torque_mult: float = 2.0
+    """Multiplier of the arm joints in ``torque_ratio``."""
+    arm_quiet_weight: float = 0.0
+    """Weight of the ``arm_quiet`` penalty (arm joint velocity and action rate); 0: the term is not added."""
+    arm_quiet_vel_scale: float = 0.05
+    """Weight of the squared joint velocity in ``arm_quiet``."""
+    arm_quiet_act_scale: float = 2.0
+    """Weight of the squared action rate in ``arm_quiet``."""
+    arm_quiet_wrist_mult: float = 2.5
+    """Multiplier of the wrist joints in ``arm_quiet``."""
+    arm_effort_scale: float = 1.0
+    """Derating of the arm / wrist actuator effort limits (hardware headroom; 1: the rated limits)."""
+
     # ---- tracker perception ("heightmap" or "depth") ----
     tracker_perception: TrackerPerception = "heightmap"
     """Tracker exteroception mode: "heightmap" (default v1: 9 x 7 scan, no camera) or "depth" (multi-frame 30 x 20 depth
@@ -602,6 +608,34 @@ class AcpTrackEnvCfg(InstinctRlEnvCfg):
         """Re-apply ``configure_perception()`` only if ``tracker_perception`` or ``depth_*`` fields changed since last applied."""
         if getattr(self, "_applied_perception", None) != self._perception_signature():
             self.configure_perception()
+
+    def configure_actions(self) -> None:
+        """Apply ``action_scale`` to the joint-position action term (idempotent)."""
+        self.actions["joint_pos"].scale = action_scale(self.action_scale)
+
+    def configure_rewards(self) -> None:
+        """Apply the optional reward shaping fields (``wrist_track_scale``, ``torque_ratio_*``, ``arm_quiet_*``) to ``rewards["rewards"]`` (idempotent)."""
+        rewards = self.rewards["rewards"]
+        for name in ("track_joint_pos", "track_joint_vel"):
+            if self.wrist_track_scale != 1.0:
+                rewards[name].params["wrist_scale"] = self.wrist_track_scale
+            else:
+                rewards[name].params.pop("wrist_scale", None)
+        action_joints = SceneEntityCfg("robot", joint_names=ACTION_JOINT_NAMES)
+        rewards.pop("torque_ratio", None)
+        if self.torque_ratio_weight != 0.0:
+            rewards["torque_ratio"] = RewTermCfg(
+                func=acp_mdp.torque_ratio_penalty,
+                weight=-abs(self.torque_ratio_weight),
+                params={"asset_cfg": action_joints, "soft_ratio": self.torque_soft_ratio, "excess_scale": self.torque_excess_scale, "arm_mult": self.arm_torque_mult},
+            )
+        rewards.pop("arm_quiet", None)
+        if self.arm_quiet_weight != 0.0:
+            rewards["arm_quiet"] = RewTermCfg(
+                func=acp_mdp.arm_quiet_penalty,
+                weight=-abs(self.arm_quiet_weight),
+                params={"asset_cfg": action_joints, "vel_scale": self.arm_quiet_vel_scale, "action_rate_scale": self.arm_quiet_act_scale, "wrist_mult": self.arm_quiet_wrist_mult},
+            )
 
     def configure_perception(self) -> None:
         """Apply ``tracker_perception`` ("heightmap" or "depth") to ``scene.sensors``, ``observations['policy']`` and ``events``.

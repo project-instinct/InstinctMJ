@@ -9,7 +9,8 @@ The fields below are the orthogonal ACP research options; the ``contact_source``
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import os
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -31,7 +32,10 @@ class ACPRunnerCfg:
 
     # ---- world model ----
     wm_window: int = 8
-    """Window length k of the multi-step world-model fit (default 8)."""
+    """Window length of the multi-step world-model fit in official units (default 8): the replay window is 8 frames."""
+    wm_official_window: bool = True
+    """Official ``WorldModelLearner._rollout`` predicts one step short of the window: ``wm_window`` frames supervise ``wm_window - 1`` transitions
+    (default True). False supervises ``wm_window`` transitions (the former behavior). The replay ratio always uses ``wm_window``."""
     wm_batches: int = 10
     """World-model gradient steps per update (default 10)."""
     wm_batch: int = 2048
@@ -95,8 +99,8 @@ class ACPRunnerCfg:
     """Discount factor (default 0.99)."""
     lam: float = 0.95
     """GAE lambda of the critic targets (default 0.95)."""
-    action_noise: float = 0.1
-    """Gaussian exploration noise of the real-env collection, as zita-ch/supermimic_vibed: std ``action_noise`` x alpha_j [rad] on the joint target, alpha_j the per-joint
+    action_noise: float = 0.0
+    """Gaussian exploration noise of the real-env collection (default 0: the official collection acts with the deterministic actor; 0.1 was zita-ch/supermimic_vibed): std ``action_noise`` x alpha_j [rad] on the joint target, alpha_j the per-joint
     SuperMimic action scale 0.25 * effort / (armature * (20 pi)^2) (``runner.sm_action_scale``: 0.35-0.55 rad; 0.1 -> 0.035-0.055 rad) (default 0.1)."""
     wm_scan: str = "planner"
     """Height scan of the world model and the critics (privileged; the actor and the planner keep the paper's 9 x 7 / 17 x 11): "planner" (default) = the 17 x 11 scan of the planner
@@ -251,6 +255,8 @@ class ACPRunnerCfg:
     """Capture the world-model gradient step (rollout, loss, backward, clip, optimizer step) as one CUDA graph after a few eager steps (official ``CapturedUpdate``).
     With ``compile`` the rollout and the loss are compiled in the default mode first and then captured (official: compile, then capture; never "reduce-overhead" inside the
     capture). Needs no contact-input world model and ``term_source`` analytic."""
+    step_wm_compile_mode: str = "reduce-overhead"
+    """``torch.compile`` mode of the single-step world model of the collection (only without ``cuda_graph_policy`` / ``cuda_graph_imagine``, which capture it)."""
     cuda_graph_policy: bool = True
     """Capture the policy update (H-step imagination, return, BPTT backward, gradient clipping, actor optimizer step, critic targets and the critic fit) as one
     CUDA graph after a few eager updates (:class:`CapturedUpdate`), replacing ~2000 kernel launches per update by one replay. The sampling of the imagination starts stays outside
@@ -258,7 +264,7 @@ class ACPRunnerCfg:
     (restoring parameters and optimizer state) instead of by a host check. Stage 1 only: needs ``cuda_graph_wm``, ``contact_source`` reference without a planner,
     ``term_source`` analytic, no wmres / ``imagine_ref_replay_eps`` / ``abpt_one_step_weight`` / ``imagine_link_hazard_eps`` /
     ``checkpoint_imagination``. ``step_wm`` is compiled in the default mode (the outer graph replaces "reduce-overhead"). Re-recorded when the learning rate changes by more than 0.5 %."""
-    norm_after_collect: bool = False
+    norm_after_collect: bool = True
     """Update the policy / WM normalizer statistics after the collection of an iteration from the queued real data (official ``_flush_normalization``)."""
     skip_env_critic_obs: bool = True
     """Training: the env's "critic" observation group (reference kinematics / contact positions, never read by this runner: the critic features are analytic) is not

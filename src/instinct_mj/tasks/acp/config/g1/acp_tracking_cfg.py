@@ -55,9 +55,6 @@ def get_training_g1_spec():
     return get_acp_g1_spec(articulated_wrists=ARTICULATED_WRISTS)
 
 
-# Optional arm/wrist actuator effort derating for guaranteed hardware headroom (default 1.0 = rated hardware limits).
-_ARM_EFFORT_SCALE = float(os.environ.get("ACP_ARM_EFFORT_SCALE", "1.0"))
-
 # PD gains (kp, kd) of the authors' deploy config; effort limits and armatures as the BeyondMimic G1 asset.
 acp_g1_actuator_cfgs: tuple[ActuatorCfg, ...] = (
     # PD gains (kp, kd) of the authors' deploy config (REPORT.md section 3.4); effort limits = ctrlrange of the playground MJCF motors
@@ -67,13 +64,13 @@ acp_g1_actuator_cfgs: tuple[ActuatorCfg, ...] = (
     _pd((".*_ankle_pitch_joint", ".*_ankle_roll_joint"), 35.0, 0.8, 50.0),
     _pd(("waist_yaw_joint",), 88.0, 2.0, 88.0),
     _pd(("waist_roll_joint", "waist_pitch_joint"), 50.0, 1.0, 50.0),
-    _pd((".*_shoulder_pitch_joint",), 35.0, 0.8, 25.0 * _ARM_EFFORT_SCALE),
-    _pd((".*_shoulder_roll_joint", ".*_shoulder_yaw_joint", ".*_elbow_joint"), 40.0, 1.0, 25.0 * _ARM_EFFORT_SCALE),
+    _pd((".*_shoulder_pitch_joint",), 35.0, 0.8, 25.0),
+    _pd((".*_shoulder_roll_joint", ".*_shoulder_yaw_joint", ".*_elbow_joint"), 40.0, 1.0, 25.0),
 )
 _WRIST_NATURAL_FREQUENCY = 2 * math.pi * 10
 acp_g1_wrist_actuator_cfgs = tuple(
     _pd((f".*_wrist_{axis}_joint",), inertia * _WRIST_NATURAL_FREQUENCY**2,
-        4 * inertia * _WRIST_NATURAL_FREQUENCY, ACP_G1_WRIST_EFFORT[axis] * _ARM_EFFORT_SCALE)
+        4 * inertia * _WRIST_NATURAL_FREQUENCY, ACP_G1_WRIST_EFFORT[axis])
     for axis, inertia in ACP_G1_WRIST_ARMATURE.items()
 )
 
@@ -115,6 +112,14 @@ G1_CFG_SIMPLIFIED_COLLISION.spec_fn = get_acp_g1_spec_simplified
 # Same model as a flat MJCF for the analytic contact term of the world-model rollout (``GeometricContact`` reads the surface points of
 # the collision geoms from it; the forward kinematics is unchanged, only the collision primitives differ).
 ACP_G1_MJCF_PATH_SIMPLIFIED = write_acp_g1_mjcf(simplified_collision=True, articulated_wrists=ARTICULATED_WRISTS)
+
+
+def apply_arm_effort_scale(cfg) -> None:
+    """``cfg.arm_effort_scale`` times the rated effort limit of the arm / wrist actuator groups of ``cfg.scene`` (idempotent: from the rated limits)."""
+    rated = {act.target_names_expr: act.effort_limit for act in (*acp_g1_actuator_cfgs, *acp_g1_wrist_actuator_cfgs)}
+    for act in cfg.scene.entities["robot"].articulation.actuators:
+        if any(key in name for name in act.target_names_expr for key in ("shoulder", "elbow", "wrist")):
+            act.effort_limit = rated[act.target_names_expr] * cfg.arm_effort_scale
 
 
 def apply_simplified_collision(cfg) -> None:
@@ -206,7 +211,7 @@ def make_scene_cfg(scene_class: type, *, num_envs: int, env_spacing: float = 4.0
 
 
 def _set_motion_terrain(env_cfg: acp_cfg.AcpTrackEnvCfg) -> None:
-    """Point the terrain generator at the dataset of the motion buffer and give it one tile per terrain of the dataset (unless ``num_rows`` is set).
+    """Point the terrain generator at the dataset of the motion buffer and give it one tile per terrain of the dataset (unless ``num_rows`` is set and ``dataset`` is None).
 
     Every terrain of the dataset needs at least one tile, or its motions never get an origin and are resampled away. The motion matching reads the
     terrain index from the tile difficulty (int(difficulty * num_terrains)); the curriculum layout is one column of ``num_rows`` tiles with difficulty
@@ -214,6 +219,8 @@ def _set_motion_terrain(env_cfg: acp_cfg.AcpTrackEnvCfg) -> None:
     The tile size / layout class are those of the scene (``scene_cfg.make_acp_terrain``)."""
     motion_reference_cfg_ = next(sensor for sensor in env_cfg.scene.sensors if sensor.name == "motion_reference")
     motion_buffer = motion_reference_cfg_.motion_buffers["TerrainMotion"]
+    if env_cfg.dataset is not None:
+        motion_buffer.path = os.path.expanduser(env_cfg.dataset)
     motion_buffer.metadata_yaml = os.path.join(motion_buffer.path, "metadata.yaml")
     terrain_generator = env_cfg.scene.terrain.terrain_generator
     terrain_cfg = terrain_generator.sub_terrains["motion_matched"]
@@ -221,8 +228,13 @@ def _set_motion_terrain(env_cfg: acp_cfg.AcpTrackEnvCfg) -> None:
     terrain_cfg.metadata_yaml = motion_buffer.metadata_yaml
     if not (terrain_generator.curriculum and terrain_generator.num_cols == 1 and terrain_generator.class_type is CompactFiledTerrainGenerator):
         raise ValueError("The ACP terrain needs the curriculum layout of one column of tiles on the compact grid (scene_cfg.make_acp_terrain).")
-    if terrain_generator.num_rows == scene_cfg.NUM_TILES_PER_DATASET_TERRAIN:
-        with open(os.path.expanduser(motion_buffer.metadata_yaml)) as f:
+    if env_cfg.dataset is not None or terrain_generator.num_rows == scene_cfg.NUM_TILES_PER_DATASET_TERRAIN:  # (a ``dataset`` override re-counts the terrains)
+        metadata = os.path.expanduser(motion_buffer.metadata_yaml)
+        # Tyro constructs the task defaults before applying --env.dataset. A machine may
+        # have only the override dataset. Its metadata is read on the second construction.
+        if not os.path.isfile(metadata) and env_cfg.dataset == type(env_cfg).dataset:
+            return
+        with open(metadata) as f:
             terrain_generator.num_rows = len(yaml.safe_load(f)["terrains"])
 
 
@@ -231,7 +243,7 @@ class G1AcpTrackV1EnvCfg(acp_cfg.AcpTrackEnvCfg):
     """Stage 1 of the v1 task (``Instinct-ACP-Track-G1-v1``): ``acp_cfg.make_rewards`` / ``make_terminations`` / ``make_events`` as they are (paper Table 3 +
     SuperMimic body terms, SuperMimic terminations, Table S2 reset noise with penetration rejection) and the SuperMimic episode cap of 10 s (time-out,
     bootstrapped; the clips are longer than the cap, so the command term does not require a full clip). Use it with the runner options of
-    ``scripts/acp/run_stage1.sh`` (SuperMimic clip-end semantics, reset bins)."""
+    the ``Instinct-ACP-Track-G1-v1`` runner cfg defaults (SuperMimic clip-end semantics, reset bins)."""
 
     scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=4096))
     # v1 default ON (user decision 2026-11-08): the upper body / arms / pelvis / wrists / hands (r = 0.04 sphere) are analytic capsules / spheres, the legs and the authors' foot capsules stay;
@@ -249,6 +261,9 @@ class G1AcpTrackV1EnvCfg(acp_cfg.AcpTrackEnvCfg):
         if self.simplified_collision:
             apply_simplified_collision(self)
             self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        self.configure_actions()
+        apply_arm_effort_scale(self)
+        self.configure_rewards()
         self.configure_perception()
         _set_motion_terrain(self)
 

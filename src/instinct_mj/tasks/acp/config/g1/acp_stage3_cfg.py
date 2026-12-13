@@ -8,7 +8,7 @@ import instinct_mj.tasks.acp.acp_env_cfg as acp_cfg
 from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.tasks.acp.acp_stage3_env_cfg import AcpStage3EnvCfg, AcpStage3SceneCfg
 
-from .acp_tracking_cfg import _set_motion_terrain, apply_simplified_collision, make_scene_cfg
+from .acp_tracking_cfg import _set_motion_terrain, apply_arm_effort_scale, apply_simplified_collision, make_scene_cfg
 
 
 @dataclass(kw_only=True)
@@ -29,6 +29,9 @@ class G1AcpStage3V1EnvCfg(AcpStage3EnvCfg):
         if self.simplified_collision:
             apply_simplified_collision(self)
             self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        self.configure_actions()
+        apply_arm_effort_scale(self)
+        self.configure_rewards()
         self.configure_perception()
         _set_motion_terrain(self)
 
@@ -49,6 +52,8 @@ class G1AcpStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        # The dataset override recounts all reference tiles. Goal-only play needs a single one.
+        self.scene.terrain.terrain_generator.num_rows = 1
         self.disable_randomization()
         self.commands[acp_cfg.GOAL_COMMAND].goal_env_fraction = 1.0
         for actuator in self.scene.entities["robot"].articulation.actuators:

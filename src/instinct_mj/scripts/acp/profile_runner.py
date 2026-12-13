@@ -1,21 +1,15 @@
 """Wall-time breakdown of one ACPRunner iteration (collect, world-model update, policy update, planner), with CUDA syncs between the parts.
 
-    ACP_DATASET=<dir> python -m instinct_mj.scripts.acp.profile_runner [--num-envs 256] [--iters 20] [--compile] [--exact-scan 1]
+    python -m instinct_mj.scripts.acp.profile_runner --dataset <dir> [--num-envs 256] [--iters 20] [--compile] [--exact-scan 1]
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import dataclasses
 import time
 
 import torch
-
-import instinct_mj.tasks.acp.config.g1.acp_tracking_cfg as acp_g1
-
-dataset = os.path.expanduser(os.environ["ACP_DATASET"])
-buffer = acp_g1.motion_reference_cfg.motion_buffers["TerrainMotion"]
-buffer.path, buffer.metadata_yaml = dataset, os.path.join(dataset, "metadata.yaml")
 
 import instinct_mj.tasks  # noqa: E402,F401
 from instinct_mj.rl import InstinctRlVecEnvWrapper  # noqa: E402
@@ -42,8 +36,11 @@ def main() -> None:
     parser.add_argument("--exact-scan", type=int, default=1)
     parser.add_argument("--wm-batches", type=int, default=None)
     parser.add_argument("--torch-profile", action="store_true")
+    parser.add_argument("--dataset", default=None, help="motion dataset folder (default: the dataset of the task)")
     args = parser.parse_args()
     cfg = load_env_cfg(TASK)
+    if args.dataset:
+        cfg = dataclasses.replace(cfg, dataset=args.dataset)  # (re-runs the idempotent __post_init__ on the dataset)
     cfg.scene.num_envs = args.num_envs
     env = load_env_cls(TASK)(cfg=cfg, device="cuda:0")
     vec = InstinctRlVecEnvWrapper(env, policy_group="policy", critic_group="critic")

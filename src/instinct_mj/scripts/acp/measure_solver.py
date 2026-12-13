@@ -1,6 +1,6 @@
 """Cost and convergence of the physics solver settings on the same checkpoint (256 envs on the clips matching ``--clip-regex``, e.g. the climbs).
 
-    ACP_DATASET=<dir> python -m instinct_mj.scripts.acp.measure_solver <checkpoint> --iterations 10 --ls-iterations 20 [--clip-regex 'climb_76_up_00|climb_58_00'] [--steps 400]
+    python -m instinct_mj.scripts.acp.measure_solver --dataset <dir> <checkpoint> --iterations 10 --ls-iterations 20 [--clip-regex 'climb_76_up_00|climb_58_00'] [--steps 400]
 
 Per policy step (4 physics substeps): wall time of ``env.step`` (synchronized), the solver iterations of the last substep (``solver_niter``: the mean, and the share of
 steps that used the full ``iterations``), the number of non-finite states, the episodes that fell (failure terminations) and the mean horizontal pelvis error to the reference."""
@@ -8,17 +8,11 @@ steps that used the full ``iterations``), the number of non-finite states, the e
 from __future__ import annotations
 
 import argparse
-import os
+import dataclasses
 import re
 import time
 
 import torch
-
-import instinct_mj.tasks.acp.config.g1.acp_tracking_cfg as acp_g1
-
-dataset = os.path.expanduser(os.environ["ACP_DATASET"])
-buffer = acp_g1.motion_reference_cfg.motion_buffers["TerrainMotion"]
-buffer.path, buffer.metadata_yaml = dataset, os.path.join(dataset, "metadata.yaml")
 
 import instinct_mj.tasks  # noqa: E402,F401
 from instinct_mj.rl import InstinctRlVecEnvWrapper  # noqa: E402
@@ -36,10 +30,13 @@ def main() -> None:
     ap.add_argument("--num-envs", type=int, default=256)
     ap.add_argument("--steps", type=int, default=400)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--dataset", default=None, help="motion dataset folder (default: the dataset of the task)")
     args = ap.parse_args()
     device = "cuda:0"
     torch.manual_seed(args.seed)
     cfg = load_env_cfg(TASK)
+    if args.dataset:
+        cfg = dataclasses.replace(cfg, dataset=args.dataset)  # (re-runs the idempotent __post_init__ on the dataset)
     cfg.scene.num_envs = args.num_envs
     cfg.sim.mujoco.iterations, cfg.sim.mujoco.ls_iterations = args.iterations, args.ls_iterations
     env = load_env_cls(TASK)(cfg=cfg, device=device)
@@ -66,7 +63,7 @@ def main() -> None:
     times, niter_mean, niter_cap, bad_count, falls, episodes, xy = [], [], [], 0, 0, 0, []
     tm = env.termination_manager
     for step in range(args.steps):
-        a = torch.clamp(policy(obs) + 0.1 * torch.randn(args.num_envs, 23, device=device), -20, 20)
+        a = policy(obs) + 0.1 * torch.randn(args.num_envs, 23, device=device)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         obs, _, dones, _ = vec.step(a)

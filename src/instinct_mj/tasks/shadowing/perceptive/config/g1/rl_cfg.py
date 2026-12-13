@@ -97,7 +97,7 @@ class G1PerceptiveShadowingRunnerCfg(InstinctRlOnPolicyRunnerCfg, SuperMimicRunn
 
     def __post_init__(self):
         self.resume = self.load_run is not None
-        self.run_name = "supermimic" + "".join(
+        self.run_name = self.run_name or "supermimic" + "".join(
             [
                 f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "",
             ]
@@ -319,7 +319,7 @@ class G1PerceptiveVaePPORunnerCfg(InstinctRlOnPolicyRunnerCfg):
 
     def __post_init__(self):
         self.resume = self.load_run is not None
-        self.run_name = "".join(
+        self.run_name = self.run_name or "".join(
             [
                 f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "",
             ]

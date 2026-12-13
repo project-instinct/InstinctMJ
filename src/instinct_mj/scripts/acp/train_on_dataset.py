@@ -1,19 +1,13 @@
-"""``instinct-train`` for the ACP tasks on another dataset folder: ``ACP_DATASET=<dir> python -m instinct_mj.scripts.acp.train_on_dataset <task> ...``
-(the motion folder of the task config is overridden for this process only; the task default stays).
-Set ``ACP_ARTICULATED_WRISTS=1`` before launch for the 29-joint model. Use sidecars produced with
+"""``instinct-train`` for the ACP tasks (the task id picks the env / runner cfg defaults, everything else is a CLI override)::
+
+    uv run --no-sync python -m instinct_mj.scripts.acp.train_on_dataset Instinct-ACP-Track-G1-v1 --agent.run-name <desc>
+
+Another dataset folder: ``--env.dataset <dir>``. Hyperparameters: ``--agent.<field>`` (``rl/acp/config.py``), env options: ``--env.<field>``
+(``acp_env_cfg.AcpTrackEnvCfg``); ``--help`` after the task id lists them with their defaults.
+Set ``ACP_ARTICULATED_WRISTS=1`` before launch for the 29-joint model (a module constant of the layout). Use sidecars produced with
 ``label_contacts --articulated-wrists`` and a checkpoint with the matching joint layout if resuming.
 """
 
-import os
-
-import instinct_mj.tasks.acp.config.g1.acp_tracking_cfg as acp_g1
-
-if os.environ.get("ACP_DATASET"):  # otherwise the motion folder of the task config
-    dataset = os.path.expanduser(os.environ["ACP_DATASET"])
-    buffer = acp_g1.motion_reference_cfg.motion_buffers["TerrainMotion"]
-    buffer.path = dataset
-    buffer.metadata_yaml = os.path.join(dataset, "metadata.yaml")
-
-from instinct_mj.scripts.instinct_rl.train import main  # noqa: E402
+from instinct_mj.scripts.instinct_rl.train import main
 
 main()

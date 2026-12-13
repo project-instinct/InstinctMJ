@@ -61,7 +61,6 @@ class G1FlatPPORunnerCfg(InstinctRlOnPolicyRunnerCfg):
 
     def __post_init__(self):
         self.resume = self.load_run is not None
-        self.run_name = ""
 
 
 def g1_locomotion_instinct_rl_cfg() -> InstinctRlOnPolicyRunnerCfg:

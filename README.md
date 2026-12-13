@@ -21,8 +21,8 @@ through imagined rollouts. The ACP MDP and contact planner follow the paper; ope
 Each stage starts from the previous stage's checkpoint. The play variants (`...-Play-v1`) run the trained policy. The tracker
 exteroception switches cleanly between height scan and head-mounted ray-caster depth camera via `tracker_perception` in the env config
 (`"heightmap"` or `"depth"`, or CLI `--env.tracker-perception heightmap|depth`), and the runner automatically adapts the policy
-architecture (MLP vs. Conv2d depth encoder + visual-latent world model). Setting `ACP_ARTICULATED_WRISTS=1` enables 29-joint
-articulated wrists instead of the default 23-joint welded wrists.
+architecture (MLP vs. Conv2d depth encoder + visual-latent world model). `ACP_ARTICULATED_WRISTS=1` (the one remaining environment
+switch: it sets the joint layout at import time) enables 29-joint articulated wrists instead of the default 23-joint welded wrists.
 
 ## Learning loop
 
@@ -64,8 +64,10 @@ uv run instinct-train Instinct-ACP-Stage2-G1-v1 --agent.load-run <stage1 run dir
 uv run instinct-train Instinct-ACP-Stage3-G1-v1 --agent.load-run <stage2 run dir> --agent.load-checkpoint model_<it>.pt
 
 # per-clip evaluation from the clip start
-uv run python -m instinct_mj.scripts.acp.eval_tracker <run>/model_<it>.pt --mode robust --out eval.json
+uv run python -m instinct_mj.scripts.acp.eval_tracker --dataset <dir> <run>/model_<it>.pt --mode robust --out eval.json
 ```
+
+Everything is a cfg field of the task: `--env.<field>` (e.g. `--env.dataset <dir>`, `--env.joint-sigma`, `--env.action-scale`; see `AcpTrackEnvCfg`) and `--agent.<field>` (`rl/acp/config.py`); `--help` after the task id lists them with their defaults.
 
 The defaults are the recommended configuration (Stage 1: 4096 envs, Stages 2 / 3: 2048). Common overrides: `--num-envs`,
 `--agent.max-iterations`, `--agent.save-interval`, `--agent.experiment-name`. A stopped run resumes from its own checkpoint with

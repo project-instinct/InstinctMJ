@@ -3,13 +3,13 @@
 The setting is that of ``eval_tracker --mode paper`` (no domain randomization / sensor noise / action delay / action noise / reset noise, only the fall terminations end an episode early),
 ONE deterministic episode per clip from the clip START (phase 0) until the clip end or a fall; ``--num-envs`` clips run in parallel (one env per clip).
 
-The output ``<out-root>/<run>_<iteration>/`` mirrors the layout of ``ACP_DATASET``: the same group folders, the clip ``<name>.npz`` becomes ``<name>__policy.npz`` (``framerate``, ``joint_names``,
+The output ``<out-root>/<run>_<iteration>/`` mirrors the layout of the dataset (``--dataset``): the same group folders, the clip ``<name>.npz`` becomes ``<name>__policy.npz`` (``framerate``, ``joint_names``,
 ``joint_pos``, ``base_pos_w``, ``base_quat_w`` like the dataset clips; the world positions of the env have the terrain origin of the env subtracted, so the rollout sits exactly where the
 reference sits in the terrain frame of its clip), ``metadata.yaml`` with the SAME terrain files (``terrains`` is a symlink to the one of the dataset) and the reference ``.contacts.npz`` sidecars as
 symlinks. ``rollouts.yaml`` has the per-clip outcome (survived / fell, frame of the fall, success per the paper criterion) and ``curation.yaml`` marks it in the clip list of the viewer
 (keep = success, edited = reached the clip end but missed the goal, reject = fell).
 
-    ACP_DATASET=<dir> python -m instinct_mj.scripts.acp.record_rollouts [checkpoint] [--task ch5] [--out-root ~/Datasets/acp/rollouts] [--num-envs 128] [--clip-regex .*]
+    python -m instinct_mj.scripts.acp.record_rollouts --dataset <dir> [checkpoint] [--task ch5] [--out-root ~/Datasets/acp/rollouts] [--num-envs 128] [--clip-regex .*]
 
 ``checkpoint`` defaults to the newest ``logs/instinct_rl/g1_acp_track_final6/*/model_*.pt``.
 """
@@ -17,6 +17,7 @@ symlinks. ``rollouts.yaml`` has the per-clip outcome (survived / fell, frame of 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import os
 import re
@@ -27,12 +28,6 @@ from datetime import datetime, timezone
 import numpy as np
 import torch
 import yaml
-
-import instinct_mj.tasks.acp.config.g1.acp_tracking_cfg as acp_g1
-
-dataset = os.path.expanduser(os.environ["ACP_DATASET"])
-buffer = acp_g1.motion_reference_cfg.motion_buffers["TerrainMotion"]
-buffer.path, buffer.metadata_yaml = dataset, os.path.join(dataset, "metadata.yaml")
 
 import instinct_mj.tasks  # noqa: E402,F401  (registers the tasks)
 from instinct_mj.rl import InstinctRlVecEnvWrapper  # noqa: E402
@@ -47,6 +42,7 @@ def main() -> None:
     parser.add_argument("checkpoint", nargs="?", default=None, help="model_<iteration>.pt (default: the newest of logs/instinct_rl/g1_acp_track_final6)")
     parser.add_argument("--task", default="Instinct-ACP-Track-G1-v1", help="task id (the terminations of the run the checkpoint comes from)")
     parser.add_argument("--out-root", default="~/Datasets/acp/rollouts")
+    parser.add_argument("--dataset", default=None, help="motion dataset folder (default: the dataset of the task)")
     parser.add_argument("--num-envs", type=int, default=128, help="clips recorded in parallel (one env per clip)")
     parser.add_argument("--max-steps", type=int, default=1100, help="control steps per batch of clips (longer than the longest clip)")
     parser.add_argument("--xy-end", type=float, default=0.5, help="success: horizontal pelvis error at the episode end below this [m]")
@@ -58,6 +54,9 @@ def main() -> None:
     args.checkpoint = os.path.abspath(args.checkpoint)
     device = "cuda:0"
     cfg = load_env_cfg(args.task)
+    if args.dataset:
+        cfg = dataclasses.replace(cfg, dataset=args.dataset)  # (re-runs the idempotent __post_init__ on the dataset)
+    dataset = os.path.expanduser(next(x for x in cfg.scene.sensors if x.name == "motion_reference").motion_buffers["TerrainMotion"].path)
     cfg.scene.num_envs = args.num_envs
     cfg.episode_length_s = 120.0  # the episodes last until the clip end
     cfg.disable_randomization()  # no physics / sensor / odometry randomization, no pose and joint reset noise
@@ -136,7 +135,7 @@ def main() -> None:
         while steps < args.max_steps and bool(active.any()):
             S0 = reader.state()
             a = policy(obs)
-            obs, _, _, _ = vec.step(torch.clamp(a, -20, 20))
+            obs, _, _, _ = vec.step(a)
             steps += 1
             S1 = reader.state()
             bad = ~torch.stack([torch.isfinite(x).flatten(1).all(-1) for x in S1]).all(0)

@@ -47,7 +47,7 @@ def reference_preview(env):
 
 
 def make_env_cfg(dataset=None, clips=(), *, play=False, record_contacts=False, residual=False):
-    dataset = str(dataset if dataset is not None else os.environ.get("BM_DATASET", DEFAULT_DATASET))
+    dataset = str(dataset if dataset is not None else DEFAULT_DATASET)
     library = TrackingDataset(dataset, tuple(clips))
     cfg = unitree_g1_flat_tracking_env_cfg()
     cfg.scene.terrain = None

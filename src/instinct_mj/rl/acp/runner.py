@@ -163,6 +163,11 @@ def to_host(groups: dict[str, dict[str, list]]) -> dict[str, dict[str, list[floa
     return {g: {k: [next(host) if torch.is_tensor(v) else float(v) for v in xs] for k, xs in lists.items()} for g, lists in groups.items()}
 
 
+def wm_transition_count(cfg: dict) -> int:
+    """Official windows count frames. Legacy configs without the switch count transitions."""
+    return cfg["wm_window"] - int(cfg.get("wm_official_window", False))
+
+
 class ACPRunner:
     """Trainer / play-time policy holder of the task (registered as the task's ``runner_entry_point``).
 
@@ -347,6 +352,8 @@ class ACPRunner:
         self.hist, self.horizon = c["hist"], c["horizon"]
         assert self.hist == 5, "the policy observation has 5-step proprio histories"
         assert abs(self.motion.framerate * self.unwrapped.step_dt - 1.0) < 1e-6, "imagination advances the reference by one frame per step"
+        if wm_transition_count(c) < 1:
+            raise ValueError("wm_window must supervise at least one transition")
         assert c["warmup_steps"] >= max(self.horizon, c["wm_window"])
         self.wm_physics_inputs = wm_features.parse(c["wm_physics_inputs"])
         self.wm_ref_contacts = c.get("wm_ref_contacts", False)
@@ -591,7 +598,6 @@ class ACPRunner:
 
     def _build_fns(self):
         mdp, wm, kin = self.mdp, self.wm, self.kin
-        k = self.cfg["wm_window"]
         extra = wm_features.dim(self.wm_physics_inputs)  # 0 unless ``wm_physics_inputs`` is set
 
         def _ctx(S, a, a_prev, xi_n, cmd=None, contact0=None, fk=None):
@@ -700,7 +706,7 @@ class ACPRunner:
         if self.cfg["compile_policy"]:
             _reward_term = torch.compile(_reward_term, dynamic=True)
             _critic_input = torch.compile(_critic_input, dynamic=True)
-            _observe, _push, _step_wm, _fk_all = torch.compile(_observe), torch.compile(_push), torch.compile(_step_wm, mode=None if self.cfg.get("cuda_graph_policy", False) else os.environ.get("ACP_STEP_WM_COMPILE_MODE", "reduce-overhead")), torch.compile(_fk_all, dynamic=True)
+            _observe, _push, _step_wm, _fk_all = torch.compile(_observe), torch.compile(_push), torch.compile(_step_wm, mode=None if self.cfg.get("cuda_graph_policy", False) else self.cfg.get("step_wm_compile_mode", "reduce-overhead")), torch.compile(_fk_all, dynamic=True)
             _sim_stats = torch.compile(_sim_stats)  # collection: world-model input normalizer statistics of every real transition
             self.kin.forward = torch.compile(self.kin.forward, dynamic=True)  # forward kinematics: also called uncompiled by every collection step
         self.wm_rollout, self.wm_err, self.reward_term, self.critic_input = _wm_rollout, _wm_err, _reward_term, _critic_input
@@ -765,7 +771,8 @@ class ACPRunner:
             if not defer_norm:
                 self.pol_norm.update(obs_in)
             a = self.ac.act_inference(self.pol_norm(obs_in))
-            a = torch.clamp(a + self.action_noise_std * torch.randn_like(a), -20, 20)
+            a = a + self.action_noise_std * torch.randn_like(a)  # the raw actor output (+ exploration noise): never clamped, the env, the replay and the world model see this action
+            sent_action = a.clone()  # preserve the exact env.step argument across resets
 
             prof = self.cfg.get("profile_phases", False)
             if prof:
@@ -776,7 +783,7 @@ class ACPRunner:
                 torch.cuda.synchronize()
                 t_c1 = time.perf_counter()
             # ---- pre-reset data of this transition ----
-            a = am.action.clone()
+            a = sent_action
             done = dones.bool()
             terminated = self.unwrapped.reset_terminated.clone()
             time_out = self.unwrapped.reset_time_outs.bool().clone()  # the episode cap, the clip end (dataset_exhausted), the reset guard
@@ -1001,7 +1008,8 @@ class ACPRunner:
         contact-head BCE (and visual-latent / depth-reconstruction losses when ``has_depth``). With a termination head, a second batch of masked windows (uniform over the buffer,
         clip balancing ``wm_balance_frac``) is rolled out without gradient and trains the head on the predicted states."""
         c = self.cfg
-        w = self.buffer.sample_complete_windows(c["wm_batch"], c["wm_window"])
+        k = wm_transition_count(c)
+        w = self.buffer.sample_complete_windows(c["wm_batch"], k)
         if w is None:  # no env has a complete window yet (episodes shorter than the window): no update; ``learn`` keeps collecting (the head windows below need no extra check)
             self._report_no_complete_window()
             return None
@@ -1034,7 +1042,7 @@ class ACPRunner:
                 out.update({"latent": out_e["latent"], "latent_k": out_e["latent_k"], "recon": out_e["recon"]})
         if self.term_head is None:  # no head: no extra windows
             return out
-        w = self.buffer.sample_windows(c["wm_batch"], c["wm_window"], None, c["wm_balance_frac"])
+        w = self.buffer.sample_windows(c["wm_batch"], k, None, c["wm_balance_frac"])
         xi_n = self.mdp.normalize_xi(self.xi_of(w["env"], w["xi_dyn"][:, 0]))
         with torch.no_grad():
             res = self._rollout_windows(w, xi_n)
@@ -1046,7 +1054,7 @@ class ACPRunner:
         """Rate-limited diagnostic (the first skipped iteration, then every 50th) of an iteration without a complete world-model window."""
         n = self.num_skipped_iterations = getattr(self, "num_skipped_iterations", 0) + 1
         if n == 1 or n % 50 == 0:
-            print(f"[wm] it {self.it}: no complete {self.cfg['wm_window']}-transition window in the replay buffer: world-model and policy updates skipped (the iteration does not count), "
+            print(f"[wm] it {self.it}: no complete {wm_transition_count(self.cfg)}-transition window in the replay buffer: world-model and policy updates skipped (the iteration does not count), "
                   f"collecting on ({n} skipped so far; {self.buffer.episode_length_stats()})", flush=True)
 
     def _rollout_windows(self, w: dict, xi_n: torch.Tensor):
@@ -1468,6 +1476,8 @@ class ACPRunner:
         t_log = time.time()
         step_acc = 0.0
         phase_times = []
+        wm_k = wm_transition_count(c)
+        wm_error_key = f"wm/err_{wm_k}step"
         wm_keys = ("wm", "wm8", "bce", *(("latent", "latent_k", "recon") if self.has_depth else ()), *(("term_bce", "term_pos", "term_pred") if self.term_head is not None else ()))
         agg: dict[str, list] = {k: [] for k in ("wm", "wm8", "bce", "latent", "latent_k", "recon", "pi", "v", "ir", "gn", "surv", "term_bce", "term_pos", "term_pred")}
         terms_acc: dict[str, list] = {}
@@ -1506,7 +1516,7 @@ class ACPRunner:
                 # intervals follow the effective updates); the collection above went on, so the windows appear sooner or later
                 self._skipped_streak += 1
                 if self._skipped_streak >= self.MAX_SKIPPED_STREAK:
-                    raise RuntimeError(f"{self._skipped_streak} consecutive iterations (it {self.it}, {self.num_skipped_iterations} skipped in total) without a complete {c['wm_window']}-transition "
+                    raise RuntimeError(f"{self._skipped_streak} consecutive iterations (it {self.it}, {self.num_skipped_iterations} skipped in total) without a complete {wm_k}-transition "
                                        f"window in the replay buffer: no world-model / policy update is possible. Episode lengths in the replay buffer: {self.buffer.episode_length_stats()}")
                 continue
             self._skipped_streak = 0
@@ -1529,7 +1539,7 @@ class ACPRunner:
                 wall_h = (time.time() - t_start) / 3600
                 term_frac = float(sum(stats_h["term"]) / max(sum(stats_h["done"]), 1))
                 row = {
-                    "wm/loss": mean(agg_h["wm"]), "wm/err_8step": mean(agg_h["wm8"]), "wm/contact_bce": mean(agg_h["bce"]),
+                    "wm/loss": mean(agg_h["wm"]), wm_error_key: mean(agg_h["wm8"]), "wm/contact_bce": mean(agg_h["bce"]),
                     **({"latent/err_window": mean(agg_h["latent"]), "latent/err_k": mean(agg_h["latent_k"]), "latent/recon_l1": mean(agg_h["recon"])} if self.has_depth else {}),
                     "policy/loss": mean(agg_h["pi"]), "policy/grad_norm": mean(agg_h["gn"]), "critic/value_loss": mean(agg_h["v"]),
                     "imagination/reward": mean(agg_h["ir"]), "imagination/survival": mean(agg_h["surv"]),
@@ -1585,7 +1595,7 @@ class ACPRunner:
                             self.writer.add_scalar(k, v, self.it)
                     self.writer.flush()
                 latent_msg = (f"| z {row['latent/err_window']:.4f} rec {row['latent/recon_l1']:.4f} " if self.has_depth else "")
-                print(f"it {self.it} | {wall_h:.3f} h | wm {row['wm/loss']:.4f} e8 {row['wm/err_8step']:.4f} bce {row['wm/contact_bce']:.4f} "
+                print(f"it {self.it} | {wall_h:.3f} h | wm {row['wm/loss']:.4f} e{wm_k} {row[wm_error_key]:.4f} bce {row['wm/contact_bce']:.4f} "
                       f"{latent_msg}| pi {row['policy/loss']:.3f} v {row['critic/value_loss']:.4f} "
                       f"imag_r {row['imagination/reward']:.3f} surv {row['imagination/survival']:.3f} | "
                       f"ep_len {row['sim/episode_length']:.1f} term {term_frac:.2f} "

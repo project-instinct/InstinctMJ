@@ -28,6 +28,7 @@ PROPRIO_NOISE = (0.05, 0.2, 0.01, 0.5, 0.0)
 GOAL_POS_NOISE, GOAL_ROT_NOISE = 0.25, 0.05
 SCAN_NOISE = 0.02
 INV_DIM = 6 + 3 + 3 + NUM_J + NUM_J
+
 # xi layout: default joint offsets, torso com offset, kp / kd scales, mass scales of the randomized bodies, then the
 # friction (3 components) of every robot collision geom (the task randomizes them independently per geom)
 XI_DQ, XI_COM, XI_KP, XI_KD, XI_MASS = slice(0, 29), slice(29, 32), slice(32, 61), slice(61, 90), slice(90, 101)

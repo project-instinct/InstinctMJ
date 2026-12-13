@@ -120,7 +120,7 @@ class G1ParkourSuperMimicRunnerCfg(InstinctRlOnPolicyRunnerCfg, ParkourSuperMimi
 
     def __post_init__(self):
         self.resume = self.load_run is not None
-        self.run_name = "supermimic" + (f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "")
+        self.run_name = self.run_name or "supermimic" + (f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "")
 
 
 def g1_parkour_supermimic_instinct_rl_cfg() -> G1ParkourSuperMimicRunnerCfg:

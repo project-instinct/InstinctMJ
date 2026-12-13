@@ -295,11 +295,10 @@ def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = T
             for geom in spec.body(f"{side}_wrist_yaw_link").geoms:
                 if geom.group == 3 and geom.type == _CAPSULE:
                     geom.size[:2] *= 0.75
-        arm_scale = float(os.environ.get("ACP_ARM_EFFORT_SCALE", "1.0"))
         for side in ("left", "right"):
             for axis, direction in ACP_G1_WRIST_AXES.items():
                 body = spec.body(f"{side}_wrist_{axis}_link")
-                effort = ACP_G1_WRIST_EFFORT[axis] * arm_scale
+                effort = ACP_G1_WRIST_EFFORT[axis]  # (derating: ``AcpTrackEnvCfg.arm_effort_scale`` on the actuator cfg)
                 body.add_joint(
                     name=f"{side}_wrist_{axis}_joint",
                     type=mujoco.mjtJoint.mjJNT_HINGE,

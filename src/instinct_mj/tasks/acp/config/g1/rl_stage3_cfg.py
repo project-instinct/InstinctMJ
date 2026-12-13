@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 from instinct_mj.rl.acp.stage3_config import ACPStage3Cfg
 
-from .rl_cfg import AcpDepthPolicyCfg, G1AcpTrackRunnerCfg
+from .rl_cfg import AcpDepthPolicyCfg, G1AcpTrackRunnerCfg, _default_run_name
 
 
 @dataclass(kw_only=True)
@@ -26,9 +25,7 @@ class G1AcpStage3RunnerCfg(G1AcpTrackRunnerCfg, ACPStage3Cfg):
     wm_only_iters: int = 0  # the world model comes from Stage 2 (it keeps training on all data)
     lazy_exact_heightmap: bool = False  # Stage 3 keeps the eager auxiliary heightmap (the global default is True)
 
-    def __post_init__(self):
-        super().__post_init__()
-        self.run_name = "stage3" + (f"_GPU{os.environ['CUDA_VISIBLE_DEVICES']}" if "CUDA_VISIBLE_DEVICES" in os.environ else "")
+    run_name: str = field(default_factory=lambda: _default_run_name("stage3"))
 
 
 def g1_acp_stage3_instinct_rl_cfg() -> G1AcpStage3RunnerCfg:

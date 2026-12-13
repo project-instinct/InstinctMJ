@@ -13,25 +13,19 @@ also the vertical pelvis error at the end is below ``--z-end``; strict success =
 ``--strict-eps``. Per clip and family: the rates, the median (over episodes) of the largest horizontal pelvis error, the agreement of the measured contact with the reference flags and
 the position error of a contact link at the moment its measured contact starts (median / p90). Prints a table and writes a JSON.
 
-    ACP_DATASET=<dir> python -m instinct_mj.scripts.acp.eval_tracker <checkpoint> [--task sm|xy|bm|c|ch5|<id>] [--mode paper|robust] [--num-envs 128] [--episodes 8] [--clip-regex .*] [--out eval.json]
+    python -m instinct_mj.scripts.acp.eval_tracker --dataset <dir> <checkpoint> [--task sm|xy|bm|c|ch5|<id>] [--mode paper|robust] [--num-envs 128] [--episodes 8] [--clip-regex .*] [--out eval.json]
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
 from collections import defaultdict
 
 import torch
-
-import instinct_mj.tasks.acp.config.g1.acp_tracking_cfg as acp_g1
-
-if os.environ.get("ACP_DATASET"):  # otherwise the motion folder of the task config (``MOTION_FOLDER`` in acp_tracking_cfg.py)
-    dataset = os.path.expanduser(os.environ["ACP_DATASET"])
-    buffer = acp_g1.motion_reference_cfg.motion_buffers["TerrainMotion"]
-    buffer.path, buffer.metadata_yaml = dataset, os.path.join(dataset, "metadata.yaml")
 
 import instinct_mj.tasks  # noqa: E402,F401  (registers the tasks)
 from instinct_mj.rl import InstinctRlVecEnvWrapper  # noqa: E402
@@ -55,10 +49,13 @@ def main() -> None:
     parser.add_argument("--noise", type=float, default=None, help="std of the Gaussian action noise (default: 0.1 in robust mode, 0 in paper mode)")
     parser.add_argument("--clip-regex", default=".*", help="only the clips whose name matches")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--dataset", default=None, help="motion dataset folder (default: the dataset of the task)")
     args = parser.parse_args()
     paper = args.mode == "paper"
     device = "cuda:0"
     cfg = load_env_cfg(args.task)
+    if args.dataset:
+        cfg = dataclasses.replace(cfg, dataset=args.dataset)  # (re-runs the idempotent __post_init__ on the dataset)
     cfg.scene.num_envs = args.num_envs
     cfg.episode_length_s = 120.0  # the episodes last until the clip end
     if paper:
@@ -120,7 +117,7 @@ def main() -> None:
         while steps < args.max_steps and bool(active.any()):
             S0 = reader.state()
             a = policy(obs)
-            a = torch.clamp(a + noise * torch.randn_like(a), -20, 20)
+            a = a + noise * torch.randn_like(a)
             obs, _, _, _ = vec.step(a)
             steps += 1
             S1 = reader.state()

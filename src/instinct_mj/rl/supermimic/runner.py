@@ -223,7 +223,6 @@ class SuperMimicRunner:
 
         def _imag_next(S, a, o_hist, xi, xi_n, scan):
             """World-model step, terrain scan and proprio history of the next state."""
-            a = torch.clamp(a, -20, 20)
             S1, logits, _ = wm.step(S, a, xi_n, scan)
             o_hist1 = torch.cat((o_hist[:, 1:], mdp.add_noise(mdp.obs(S1, a, xi)).unsqueeze(1)), 1)
             return a, S1, logits, mdp.scan(S1, noisy=False), o_hist1
@@ -245,7 +244,6 @@ class SuperMimicRunner:
             obs = pol_norm(mdp.policy_obs(o_hist, mdp.goal(S, f, phase), z.new_zeros(z.shape[0], DEPTH_DIM)))
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=policy_autocast):  # training imagination only
                 a = ac.actor(torch.cat((obs[:, :d0], obs[:, d1:], z.detach()), -1)).float()
-            a = torch.clamp(a, -20, 20)
             S1, logits, z1 = wm.step(S, a, xi_n, scan, z)
             o_hist1 = torch.cat((o_hist[:, 1:], mdp.add_noise(mdp.obs(S1, a, xi)).unsqueeze(1)), 1)
             return a, S1, z1, logits, mdp.scan(S1, noisy=False), o_hist1
@@ -326,7 +324,7 @@ class SuperMimicRunner:
                 depth = self.obs[:, self.depth_sl].view(self.N, *DEPTH_SHAPE)
             self.pol_norm.update(self.obs)
             a = self.ac.act_inference(self.pol_norm(self.obs))
-            a = torch.clamp(a + self.cfg["action_noise"] * torch.randn_like(a), -20, 20)
+            a = a + self.cfg["action_noise"] * torch.randn_like(a)
 
             obs1, rew, dones, _ = env.step(a)
             # ---- pre-reset data of this transition ----

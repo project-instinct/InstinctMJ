@@ -15,6 +15,10 @@ from instinct_mj.rl import (
 from instinct_mj.rl.acp.config import ACPRunnerCfg
 
 
+def _default_run_name(prefix: str) -> str:
+    return prefix + (f"_GPU{os.environ['CUDA_VISIBLE_DEVICES']}" if "CUDA_VISIBLE_DEVICES" in os.environ else "")
+
+
 @dataclass(kw_only=True)
 class AcpDepthEncoderConv2dCfg(InstinctRlConv2dHeadCfg):
     """Compact Conv2d encoder for the tracker's multi-frame 20 x 30 depth stack ``(C, H, W) -> 64``."""
@@ -65,21 +69,19 @@ class G1AcpTrackRunnerCfg(InstinctRlOnPolicyRunnerCfg, ACPRunnerCfg):
     algorithm: None = None
     normalizers: dict = field(default_factory=lambda: {"policy": InstinctRlNormalizerCfg()})
     num_steps_per_env: None = None
-    max_iterations: int = 30000
-    save_interval: int = 1000
+    max_iterations: int = 20000
+    save_interval: int = 250
     log_interval: int = 10
+    profile_phases: bool = True
     experiment_name: str = "g1AcpTrackV1"
     load_run: str | None = None
     policy_observation_group: str = "policy"
     critic_observation_group: str = "critic"
 
+    run_name: str = field(default_factory=lambda: _default_run_name("supermimic"))
+
     def __post_init__(self):
         self.resume = self.load_run is not None
-        self.run_name = "supermimic" + "".join(
-            [
-                f"_GPU{os.environ.get('CUDA_VISIBLE_DEVICES')}" if "CUDA_VISIBLE_DEVICES" in os.environ else "",
-            ]
-        )
 
 
 def g1_acp_track_instinct_rl_cfg() -> G1AcpTrackRunnerCfg:
@@ -107,9 +109,7 @@ class G1AcpStage2RunnerCfg(G1AcpTrackRunnerCfg):
     restart_iteration: bool = True
     wm_only_iters: int = 0  # the world model comes from Stage 1
 
-    def __post_init__(self):
-        super().__post_init__()
-        self.run_name = "stage2" + (f"_GPU{os.environ['CUDA_VISIBLE_DEVICES']}" if "CUDA_VISIBLE_DEVICES" in os.environ else "")
+    run_name: str = field(default_factory=lambda: _default_run_name("stage2"))
 
 
 def g1_acp_stage2_instinct_rl_cfg() -> G1AcpStage2RunnerCfg:
