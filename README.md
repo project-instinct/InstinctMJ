@@ -2,7 +2,7 @@
 
 [![mjlab](https://img.shields.io/badge/framework-mjlab-4C7AF2.svg)](https://github.com/mujocolab/mjlab)
 [![MuJoCo Warp](https://img.shields.io/badge/simulator-MuJoCo%20Warp-silver.svg)](https://github.com/google-deepmind/mujoco_warp)
-[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://docs.python.org/3/)
+[![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://docs.python.org/3/)
 [![Platform](https://img.shields.io/badge/platform-linux--x86__64-orange.svg)](https://releases.ubuntu.com/)
 [![instinct_rl](https://img.shields.io/badge/training-instinct__rl-brightgreen.svg)](https://github.com/project-instinct/instinct_rl)
 
@@ -61,7 +61,7 @@ That is the normal install path. `uv sync` installs `InstinctMJ`, resolves the l
 
 Prerequisites:
 
-- Python `3.11` to `3.13` (`requires-python = ">=3.11,<3.14"`).
+- Python `3.12` (`requires-python = ">=3.12,<3.13"`, required by instinct_rl >= 1.0.3).
 - Linux x86_64 or macOS arm64.
 - `mjlab 1.6.1` (`stable/mjlab-v1.6.1`, with MuJoCo Warp 4.0.1 support) must be next to this directory as `../mjlab`, because `pyproject.toml` installs it editable from that path.
 - `mujoco-core 4.0.1`, `mujoco-warp 4.0.1`, and `warp-lang >= 1.15.0` (locked at `1.20.0`) are resolved by `uv sync`.
