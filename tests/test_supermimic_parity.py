@@ -24,6 +24,12 @@ from instinct_mj.tasks.shadowing.supermimic.supermimic_imagination import REWARD
 from instinct_mj.tasks.shadowing.supermimic.supermimic_provider import build_imagination
 
 TASK = "Instinct-SuperMimic-Plane-G1-v0"
+RELATIVE_REFERENCE_CACHES = (
+    "_reference_relative_base_pos",
+    "_reference_relative_delta_quat",
+    "_reference_link_pos_relative_w",
+    "_reference_link_quat_relative_w",
+)
 
 
 DEFAULT_DATASET = os.path.expanduser(
@@ -89,10 +95,17 @@ def run_parity(args: argparse.Namespace) -> dict[str, float]:
                     off += d
 
         action = args.action_std * torch.randn(n, vec.num_actions, device=device)
-        _, rew, dones, extras = vec.step(action)
+        _, _, dones, extras = vec.step(action)
         packed_next = extras["observations"]
         alive = dones == 0
-        # per-term env rewards recomputed on the post-step state (the reward the env just handed out), weighted and dt-scaled
+        # The env's own reward terms (functions, weights, dt) evaluated on the observed post-step state, i.e. on the state the
+        # world model learns. (mjlab computes the step's reward before its final kinematics refresh, so the handed-out reward
+        # sees body poses / velocities one physics substep earlier; that is mjlab's step order, not a difference in the terms.)
+        # The motion reference caches the reference links aligned to the robot's root (``reference_link_*_relative_w``) per
+        # reference time; the cache was filled at reward time, so drop it to re-evaluate on the observed state.
+        motion_reference = unwrapped.scene["motion_reference"]
+        for cache in RELATIVE_REFERENCE_CACHES:
+            getattr(motion_reference, cache).timestamp[:] = -1.0
         env_terms = []
         for name in REWARD_TERMS:
             tc = rm.get_term_cfg(name)
@@ -100,13 +113,11 @@ def run_parity(args: argparse.Namespace) -> dict[str, float]:
         env_terms = torch.stack(env_terms, -1)
         ref1 = imag.advance(ref0)
         im_terms = imag.reward(packed_next["wm_state"], action, prev_action, ref1)
-        actual = torch.stack([rm._termwise_reward_buf["rewards"][nm] for nm in REWARD_TERMS], -1) * unwrapped.step_dt
+        # the same with the reference one step behind, to show that a reference off-by-one would be detected
         im_terms_prev_ref = imag.reward(packed_next["wm_state"], action, prev_action, ref0)
         for i, name in enumerate(REWARD_TERMS):
-            track(f"reward.{name} (vs recomputed)", im_terms[:, i], env_terms[:, i], alive)
-            track(f"reward.{name} (vs actual)", im_terms[:, i], actual[:, i], alive)
-            track(f"reward.{name} (vs actual, ref t)", im_terms_prev_ref[:, i], actual[:, i], alive)
-        track("reward.total", im_terms.sum(-1), rew[:, 0], alive)
+            track(f"reward.{name}", im_terms[:, i], env_terms[:, i], alive)
+            track(f"reward.{name} (ref t)", im_terms_prev_ref[:, i], env_terms[:, i], alive)
         pt = imag.termination_prob(packed_next["wm_state"], ref1)[:, 0]
         if step % 20 == 0:
             print(
@@ -145,10 +156,10 @@ def _parse(argv: list[str] | None = None) -> argparse.Namespace:
 @pytest.mark.skipif(not os.path.isdir(DEFAULT_DATASET), reason=f"motion dataset {DEFAULT_DATASET} not found")
 def test_imagination_matches_env():
     errs = run_parity(_parse([]))
-    # the imagined reward at ref t+1 must match the env's; the "ref t" rows only show that the off-by-one would be detected
-    checked = {k: v for k, v in errs.items() if "ref t)" not in k}
-    bad = {k: v for k, v in checked.items() if v > TOLERANCE}
+    # the imagined reward at ref t+1 must match the env's terms; the "ref t" rows must not (the check can see an off-by-one)
+    bad = {k: v for k, v in errs.items() if "(ref t)" not in k and v > TOLERANCE}
     assert not bad, bad
+    assert errs["reward.body_position (ref t)"] > 10 * TOLERANCE
 
 
 if __name__ == "__main__":

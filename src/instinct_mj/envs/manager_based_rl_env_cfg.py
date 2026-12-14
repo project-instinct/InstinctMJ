@@ -55,12 +55,3 @@ class InstinctRlEnvCfg(ManagerBasedRlEnvCfg):
 
     final_obs_groups: tuple[str, ...] = ()
     """Observation groups computed for ``final_obs`` (empty: every group)."""
-
-    refresh_kinematics_before_rewards: bool = False
-    """Refresh the derived kinematics (body poses / velocities) before the terminations and rewards of a step.
-
-  mjlab computes them right after the physics substeps, when ``xpos`` / ``xquat`` / ``cvel`` still lag ``qpos`` / ``qvel`` by
-  one substep, and refreshes only before the observations. A model-based learner (SuperMimic) recomputes the reward from the
-  observed state, so with this on the env's reward and termination are evaluated on exactly that state (one extra
-  ``refresh_kinematics`` per step).
-  """

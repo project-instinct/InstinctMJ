@@ -49,16 +49,6 @@ class InstinctRlEnv(ManagerBasedRlEnv):
         self.monitor_manager = self.cfg.monitor_manager_class_type(self.cfg.monitors, self)
         print_info(f"[INFO] Monitor Manager: {self.monitor_manager}")
 
-        if getattr(self.cfg, "refresh_kinematics_before_rewards", False):
-            # terminations are the first thing ``step`` computes after the physics substeps, rewards follow them
-            compute_terminations = self.termination_manager.compute
-
-            def _compute_terminations_on_fresh_kinematics(*args, **kwargs):
-                self.sim.refresh_kinematics()
-                return compute_terminations(*args, **kwargs)
-
-            self.termination_manager.compute = _compute_terminations_on_fresh_kinematics
-
     def setup_manager_visualizers(self) -> None:
         super().setup_manager_visualizers()
         self.manager_visualizers["monitor_manager"] = self.monitor_manager

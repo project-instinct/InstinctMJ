@@ -172,8 +172,6 @@ def _apply_supermimic(cfg: beyondmimic_cfg.BeyondMimicEnvCfg, *, play: bool) -> 
     # The env resets a finished episode inside ``step``; the world model must also learn the steps that end episodes, so the
     # pre-reset observations are reported (``infos["final_observations"]``).
     cfg.compute_final_obs = True
-    # The imagined reward is computed on the observed (refreshed) state; evaluate the env's on the same state.
-    cfg.refresh_kinematics_before_rewards = True
 
     # Paper App. D.1: return-based reset sampling over 1 s bins replaces BeyondMimic's failure-count adaptive sampling.
     cfg.curriculum["beyond_adaptive_sampling"] = None
