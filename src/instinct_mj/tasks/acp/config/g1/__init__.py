@@ -39,10 +39,13 @@ if ARTICULATED_WRISTS:
         f"{side}_wrist_{axis}_joint" for axis in ("roll", "pitch", "yaw") for side in ("left", "right")
     )
 
-# The ACP tracker is trained with SuperMimic (no PPO).
+# The ACP tracker is trained with SuperMimic (``*-G1-v1``) or NablaEngine differentiable physics (``*-Nabla-G1-v1``).
 ACP_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.runner:ACPRunner"
 # Stage 3: reference tracking + goal reaching on the procedural terrains, dual-critic SuperMimic runner.
 ACP_STAGE3_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.stage3_runner:ACPStage3Runner"
+# NablaEngine exact differentiable physics runners (Stage 1 / Stage 2 and Stage 3).
+ACP_NABLA_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.nabla_runner:ACPNablaRunner"
+ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.nabla_runner:ACPStage3NablaRunner"
 
 
 def g1_acp_track_instinct_rl_cfg():
@@ -233,4 +236,132 @@ register_instinct_task(
     instinct_rl_cfg_factory=g1_acp_depth_stage3_instinct_rl_cfg,
     env_entry_point=ACP_ENV_ENTRY_POINT,
     runner_entry_point=ACP_STAGE3_RUNNER_ENTRY_POINT,
+)
+
+
+# ---- NablaEngine exact differentiable physics tasks (all 3 ACP stages, heightmap + depth) ----
+def g1_acp_track_nabla_instinct_rl_cfg():
+    from .rl_cfg import g1_acp_track_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+def g1_acp_stage2_nabla_instinct_rl_cfg():
+    from .rl_cfg import g1_acp_stage2_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+def g1_acp_stage3_nabla_instinct_rl_cfg():
+    from .rl_stage3_cfg import g1_acp_stage3_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+def g1_acp_depth_track_nabla_instinct_rl_cfg():
+    from .rl_cfg import g1_acp_depth_track_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+def g1_acp_depth_stage2_nabla_instinct_rl_cfg():
+    from .rl_cfg import g1_acp_depth_stage2_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+def g1_acp_depth_stage3_nabla_instinct_rl_cfg():
+    from .rl_stage3_cfg import g1_acp_depth_stage3_nabla_instinct_rl_cfg as _cfg
+
+    return _cfg()
+
+
+register_instinct_task(
+    task_id="Instinct-ACP-Track-Nabla-G1-v1",
+    env_cfg_factory=_acp_track_env_cfg,
+    play_env_cfg_factory=_acp_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_track_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Track-Nabla-G1-Play-v1",
+    env_cfg_factory=_acp_track_play_env_cfg,
+    play_env_cfg_factory=_acp_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_track_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Stage2-Nabla-G1-v1",
+    env_cfg_factory=_acp_stage2_env_cfg,
+    play_env_cfg_factory=_acp_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_stage2_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Stage3-Nabla-G1-v1",
+    env_cfg_factory=_acp_stage3_env_cfg,
+    play_env_cfg_factory=_acp_stage3_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_stage3_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Stage3-Nabla-G1-Play-v1",
+    env_cfg_factory=_acp_stage3_play_env_cfg,
+    play_env_cfg_factory=_acp_stage3_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_stage3_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Track-Nabla-G1-v1",
+    env_cfg_factory=_acp_depth_track_env_cfg,
+    play_env_cfg_factory=_acp_depth_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_depth_track_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Track-Nabla-G1-Play-v1",
+    env_cfg_factory=_acp_depth_track_play_env_cfg,
+    play_env_cfg_factory=_acp_depth_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_depth_track_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Stage2-Nabla-G1-v1",
+    env_cfg_factory=_acp_depth_stage2_env_cfg,
+    play_env_cfg_factory=_acp_depth_track_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_depth_stage2_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Stage3-Nabla-G1-v1",
+    env_cfg_factory=_acp_depth_stage3_env_cfg,
+    play_env_cfg_factory=_acp_depth_stage3_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_depth_stage3_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-Depth-Stage3-Nabla-G1-Play-v1",
+    env_cfg_factory=_acp_depth_stage3_play_env_cfg,
+    play_env_cfg_factory=_acp_depth_stage3_play_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_depth_stage3_nabla_instinct_rl_cfg,
+    env_entry_point=ACP_ENV_ENTRY_POINT,
+    runner_entry_point=ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT,
 )

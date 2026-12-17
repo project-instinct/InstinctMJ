@@ -1,0 +1,87 @@
+"""NablaMimic / NablaPO gradient stabilization and PODS target-regression operators."""
+
+from __future__ import annotations
+
+import torch
+
+
+class _ClipRowsToMedian(torch.autograd.Function):
+    """Per-sample median-relative cotangent norm clipper (NablaMimic / NablaPO)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, kappa: float, stats: list | None):
+        ctx.kappa = float(kappa)
+        ctx.stats = stats
+        return x
+
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):
+        kappa = ctx.kappa
+        if kappa <= 0.0:
+            return g, None, None
+        flat = g.reshape(g.shape[0], -1)
+        finite = torch.isfinite(flat).all(dim=-1)
+        nonfin = int((~finite).sum().item())
+        safe = torch.where(finite.unsqueeze(-1), flat, torch.zeros_like(flat))
+        norms = safe.norm(dim=-1)
+        pos = norms[norms > 0]
+        if pos.numel() == 0:
+            if ctx.stats is not None:
+                ctx.stats.append((0.0, 0.0, nonfin))
+            return safe.view_as(g), None, None
+        med = pos.median()
+        cap = (kappa * med).clamp(min=1e-12)
+        over = norms > cap
+        scale = torch.where(over, cap / norms.clamp(min=1e-12), torch.ones_like(norms))
+        out = (safe * scale.unsqueeze(-1)).view_as(g)
+        if ctx.stats is not None:
+            ctx.stats.append((float(over.float().mean().item()), float(med.item()), nonfin))
+        return out, None, None
+
+
+def clip_rows_to_median(x: torch.Tensor, kappa: float, stats: list | None = None) -> torch.Tensor:
+    if kappa <= 0.0:
+        return x
+    return _ClipRowsToMedian.apply(x, kappa, stats)
+
+
+@torch.no_grad()
+def pods_compute_targets(
+    grad_a: torch.Tensor,
+    a_pi: torch.Tensor,
+    act_scale: torch.Tensor,
+    kappa: float,
+    step_rms: float,
+    action_bound: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """Build PODS-style multistep action targets ``tgt = a_pi + eta * (-dL/da)``."""
+    g_raw = -grad_a
+    finite = torch.isfinite(g_raw).all(dim=-1)
+    g = torch.where(finite.unsqueeze(-1), g_raw, torch.zeros_like(g_raw))
+    norms = (g * act_scale).norm(dim=-1)
+    pos = norms[finite & (norms > 0)]
+    if pos.numel() == 0:
+        return a_pi.clone(), torch.zeros_like(norms), {"pods_clip_frac": 0.0, "pods_eta": 0.0, "pods_nonfin": int((~finite).sum().item())}
+    med = pos.median()
+    if kappa > 0.0:
+        cap = (kappa * med).clamp(min=1e-12)
+        over = norms > cap
+        scale = torch.where(over, cap / norms.clamp(min=1e-12), torch.ones_like(norms))
+        g = g * scale.unsqueeze(-1)
+        clip_frac = float(over.float().mean().item())
+    else:
+        clip_frac = 0.0
+
+    scaled_g = g * act_scale
+    rms_g = torch.sqrt((scaled_g ** 2).mean().clamp(min=1e-16))
+    eta = float(step_rms) / float(rms_g.item())
+    tgt = a_pi + eta * g
+    if action_bound > 0.0:
+        tgt = tgt.clamp(-action_bound, action_bound)
+    weights = finite.float()
+    return tgt, weights, {
+        "pods_clip_frac": clip_frac,
+        "pods_eta": eta,
+        "pods_med_norm": float(med.item()),
+        "pods_nonfin": int((~finite).sum().item()),
+    }

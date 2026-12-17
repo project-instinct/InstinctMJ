@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from instinct_mj.rl.acp.nabla_runner import ACPNablaCfg
 from instinct_mj.rl.acp.stage3_config import ACPStage3Cfg
 
 from .rl_cfg import AcpDepthPolicyCfg, G1AcpTrackRunnerCfg, _default_run_name
@@ -43,3 +44,33 @@ class G1AcpDepthStage3RunnerCfg(G1AcpStage3RunnerCfg):
 
 def g1_acp_depth_stage3_instinct_rl_cfg() -> G1AcpDepthStage3RunnerCfg:
     return G1AcpDepthStage3RunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpStage3NablaRunnerCfg(G1AcpStage3RunnerCfg, ACPNablaCfg):
+    """Stage 3 ACP mixed reference + goal-reaching runner trained via NablaEngine exact differentiable physics."""
+
+    experiment_name: str = "g1AcpStage3NablaV1"
+    wm_only_iters: int = 0
+    wm_batches: int = 1
+    cuda_graph_wm: bool = False
+    cuda_graph_policy: bool = False
+    pi_batch: int = 1024
+    run_name: str = field(default_factory=lambda: _default_run_name("nabla_stage3"))
+
+
+def g1_acp_stage3_nabla_instinct_rl_cfg() -> G1AcpStage3NablaRunnerCfg:
+    return G1AcpStage3NablaRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage3NablaRunnerCfg(G1AcpStage3NablaRunnerCfg):
+    """Stage 3 depth-perception ACP runner trained via NablaEngine."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthStage3NablaV1"
+
+
+def g1_acp_depth_stage3_nabla_instinct_rl_cfg() -> G1AcpDepthStage3NablaRunnerCfg:
+    return G1AcpDepthStage3NablaRunnerCfg()

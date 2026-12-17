@@ -13,6 +13,7 @@ from instinct_mj.rl import (
     InstinctRlOnPolicyRunnerCfg,
 )
 from instinct_mj.rl.acp.config import ACPRunnerCfg
+from instinct_mj.rl.acp.nabla_runner import ACPNablaCfg
 
 
 def _default_run_name(prefix: str) -> str:
@@ -140,4 +141,67 @@ class G1AcpDepthStage2RunnerCfg(G1AcpStage2RunnerCfg):
 
 def g1_acp_depth_stage2_instinct_rl_cfg() -> G1AcpDepthStage2RunnerCfg:
     return G1AcpDepthStage2RunnerCfg()
+
+
+# ---- NablaEngine differentiable-physics runner configs (Stage 1 & Stage 2, heightmap + depth) ----
+
+
+@dataclass(kw_only=True)
+class G1AcpTrackNablaRunnerCfg(G1AcpTrackRunnerCfg, ACPNablaCfg):
+    """Stage 1 ACP tracker trained via NablaEngine exact differentiable physics (no neural world model)."""
+
+    experiment_name: str = "g1AcpTrackNablaV1"
+    wm_only_iters: int = 0
+    wm_batches: int = 1
+    cuda_graph_wm: bool = False
+    cuda_graph_policy: bool = False
+    pi_batch: int = 1024
+    run_name: str = field(default_factory=lambda: _default_run_name("nabla_track"))
+
+
+def g1_acp_track_nabla_instinct_rl_cfg() -> G1AcpTrackNablaRunnerCfg:
+    return G1AcpTrackNablaRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpStage2NablaRunnerCfg(G1AcpStage2RunnerCfg, ACPNablaCfg):
+    """Stage 2 ACP tracker + hindsight planner trained via NablaEngine exact differentiable physics."""
+
+    experiment_name: str = "g1AcpStage2NablaV1"
+    wm_only_iters: int = 0
+    wm_batches: int = 1
+    cuda_graph_wm: bool = False
+    cuda_graph_policy: bool = False
+    pi_batch: int = 1024
+    run_name: str = field(default_factory=lambda: _default_run_name("nabla_stage2"))
+
+
+def g1_acp_stage2_nabla_instinct_rl_cfg() -> G1AcpStage2NablaRunnerCfg:
+    return G1AcpStage2NablaRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthTrackNablaRunnerCfg(G1AcpTrackNablaRunnerCfg):
+    """Stage 1 depth-perception ACP tracker trained via NablaEngine."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthTrackNablaV1"
+
+
+def g1_acp_depth_track_nabla_instinct_rl_cfg() -> G1AcpDepthTrackNablaRunnerCfg:
+    return G1AcpDepthTrackNablaRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthStage2NablaRunnerCfg(G1AcpStage2NablaRunnerCfg):
+    """Stage 2 depth-perception ACP tracker + planner trained via NablaEngine."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthStage2NablaV1"
+
+
+def g1_acp_depth_stage2_nabla_instinct_rl_cfg() -> G1AcpDepthStage2NablaRunnerCfg:
+    return G1AcpDepthStage2NablaRunnerCfg()
 
