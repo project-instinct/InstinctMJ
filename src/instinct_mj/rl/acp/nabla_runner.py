@@ -21,18 +21,20 @@ Design:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
-from instinct_mj.rl.nablamimic.ops import clip_rows_to_median
+from instinct_mj.rl.nablamimic.ops import clip_rows_to_median, pods_compute_targets
 from instinct_mj.rl.supermimic.mdp import unflatten_state
 
 from .mdp import ODO_HIST, targets_to_world
 from .motion import NUM_CONTACT, PELVIS
 from .nabla_physics import ACPNablaPhysics
-from .runner import ACPRunner, advance_reference_frame
+from .runner import ACPRunner, advance_reference_frame, lambda_return_targets
 from .stage3_runner import ACPStage3Runner
 
 
@@ -53,9 +55,27 @@ class ACPNablaCfg:
     nabla_contact_temp: float = 2.0
     """Normal-force temperature [N] mapping exact NablaEngine contact forces to contact logits (default 2.0)."""
     cot_clip: float = 3.0
-    """NablaMimic median-relative per-sample action-cotangent clip kappa at every BPTT step (0 = off; default 3.0)."""
+    """NablaMimic median-relative per-sample action-cotangent clip kappa for direct BPTT (0 = off; default 3.0)."""
     nabla_utd: float = 1.0
     """Policy updates per vectorized real-env step (default 1.0; NablaEngine needs no WM replay ratio)."""
+    term_penalty: float = 2.0
+    """Official nablapo quadratic pre-termination margin penalty weight on ACP failure margins (default 2.0)."""
+    use_pods: bool = True
+    """Use PODS multistep action-target regression anchored on clean actor mean a_pi (default True)."""
+    pods_steps: int = 8
+    """Number of actor minibatch regression steps per BPTT window (default 8)."""
+    pods_batch: int = 8192
+    """Minibatch size per PODS regression step (default 8192)."""
+    pods_step_rms: float = 0.03
+    """Target RMS setpoint step in rad (default 0.03)."""
+    pods_step_floor: float = 0.3
+    """Final cosine fraction of pods_step_rms (default 0.3)."""
+    pods_decay_iters: int = 6000
+    """Cosine decay horizon for pods_step_rms and pods_lr (default 6000)."""
+    pods_lr: float = 6e-4
+    """Adam learning rate for PODS actor regression (default 6e-4)."""
+    pods_clip: float = 3.0
+    """Median-relative per-row clip kappa on window action gradients dJ/da (default 3.0)."""
 
 
 class ACPNablaMixin:
@@ -100,6 +120,35 @@ class ACPNablaMixin:
         for p_ in self.wm.parameters():
             p_.requires_grad_(False)
         self._last_cot_stats: list = []
+        if self.cfg.get("use_pods", True):
+            self.opt_pods = torch.optim.Adam(self.ac.actor.parameters(), lr=float(self.cfg.get("pods_lr", 6e-4)))
+        else:
+            self.opt_pods = None
+
+    def _pods_cosine(self, floor: float) -> float:
+        decay = max(1, int(self.cfg.get("pods_decay_iters", 6000)))
+        if self.it >= decay:
+            return floor
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * self.it / decay))
+
+    def _acp_term_penalty(self, fk_all, f_flat, origin_rep) -> torch.Tensor:
+        """Official nablapo quadratic pre-termination margin penalty on ACP's 4 failure thresholds."""
+        mdp = self.mdp
+        bp, bR = fk_all[0][:, :NUM_CONTACT], fk_all[1][:, :NUM_CONTACT]
+        e_z = mdp.pelvis_height_error(bp, f_flat, origin_rep)
+        e_pg = mdp.projected_gravity_error(bR, f_flat)
+        e_xy, e_foot = mdp.tracking_errors(bp, f_flat, origin_rep)
+        h_z = float(mdp.tp["base_pos_too_far"]["distance_threshold"])
+        h_pg = float(mdp.tp["base_pg_too_far"]["projected_gravity_threshold"])
+        h_xy = float(mdp.tp["base_xy_too_far"]["distance_threshold"])
+        h_f = float(mdp.tp["foot_pos_too_far"]["distance_threshold"])
+        pen = (
+            (torch.relu(e_z - 0.5 * h_z) / max(0.5 * h_z, 1e-3)) ** 2
+            + (torch.relu(e_pg - 0.5 * h_pg) / max(0.5 * h_pg, 1e-3)) ** 2
+            + (torch.relu(e_xy - 0.5 * h_xy) / max(0.5 * h_xy, 1e-3)) ** 2
+            + (torch.relu(e_foot - 0.5 * h_f) / max(0.5 * h_f, 1e-3)) ** 2
+        )
+        return -float(self.cfg.get("term_penalty", 2.0)) * mdp.dt * pen
 
     def wm_update(self):
         """No neural world model to train! Only runs Stage 3's StumbleHead (if present) and depth recon (if has_depth)."""
@@ -169,6 +218,9 @@ class ACPNablaMixin:
         Su, Reps = [], []
         clip_end = self.motion.clip_end[self.motion.clip_id[f0]]
         Ss, As, Aps, Aps2, Fs, Ls, Gs, Ptgt, Hard = [], [], [], [], [], [], [], [], []
+        ActorIns, APis = [], []
+        use_pods = bool(c.get("use_pods", True)) and torch.is_grad_enabled()
+        delta = torch.zeros((HZ, B, self.mdp.act_ids.numel()), device=self.device, requires_grad=True) if use_pods else None
         fk = fk0 = self.fk_all(S)
         Fk, Fkc = [], []
         qpos, qvel = self.nabla.state_to_mj(S)
@@ -189,12 +241,18 @@ class ACPNablaMixin:
                 Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
-            a = self.actor_action(obs, z)
-            if c["imagine_action_noise"] > 0:
-                a = a + c["imagine_action_noise"] * torch.randn_like(a)
-
-            # NablaMimic median-relative per-sample cotangent clipping at every BPTT step
-            a = clip_rows_to_median(a, cot_clip, cot_stats)
+            x_in = self.normalize_non_depth(obs)
+            if self.has_depth:
+                x_in = torch.cat((x_in, z.detach()), -1)
+            a_pi = self.ac.actor(x_in)
+            a_exec = a_pi + c["imagine_action_noise"] * torch.randn_like(a_pi) if c["imagine_action_noise"] > 0 else a_pi
+            if delta is not None:
+                # Forward physics uses noisy a_exec (randomized smoothing), PODS anchors targets on CLEAN a_pi!
+                a = a_exec + delta[t]
+                ActorIns.append(x_in.detach())
+                APis.append(a_pi.detach())
+            else:
+                a = clip_rows_to_median(a_exec, cot_clip, cot_stats)
 
             # Exact differentiable MuJoCo physics step via NablaEngine (no redundant mat<->quat roundtrips!)
             qpos, qvel, S, fk, logits, hard, warm = self.nabla.step_mj(qpos, qvel, a, a_prev, xi, warm=warm)
@@ -227,7 +285,151 @@ class ACPNablaMixin:
             "Ss": Ss, "As": As, "Aps": Aps, "Aps2": Aps2, "Fs": Fs, "Ls": Ls, "Gs": Gs, "Ptgt": Ptgt,
             "Hard": Hard, "lp_hist": lp_hist, "ep0": ep0, "eta_rew": eta_rew, "plan_rew": plan_rew,
             "Su": Su, "Reps": Reps, "fk0": fk0, "Fk": Fk, "Fkc": Fkc,
+            "delta": delta, "ActorIns": ActorIns, "APis": APis,
         }
+
+    def _policy_step(self, s: dict, h: dict, graph_eta: tuple | None = None):
+        """NablaMimic / NablaPO policy update: exact NablaEngine BPTT + term_penalty + clean PODS + survival-weighted critic."""
+        c, mdp, dev = self.cfg, self.mdp, self.device
+        B, HZ = c["pi_batch"], self.horizon
+        use_pods = bool(c.get("use_pods", True))
+        frozen = (self.wm, self.critic, *([self.term_head] if self.term_head is not None else []))
+        for m_ in frozen:
+            for p_ in m_.parameters():
+                p_.requires_grad_(False)
+        if use_pods:
+            for p_ in self.ac.actor.parameters():
+                p_.requires_grad_(False)
+
+        im = self._imagine(s, h, None)
+        self.update_value_bound(float(im["eta_rew"]))
+        v_max = self.v_max
+
+        S0, f0, S, f, phase, origin, xi, xi_n = im["S0"], im["f0"], im["S"], im["f"], im["phase"], im["origin"], im["xi"], im["xi_n"]
+        Ss, As, Aps, Aps2, Fs, Ls, Gs = im["Ss"], im["As"], im["Aps"], im["Aps2"], im["Fs"], im["Ls"], im["Gs"]
+        flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731
+        rep = lambda x: x.unsqueeze(0).expand(HZ, *x.shape).flatten(0, 1)  # noqa: E731
+        S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
+        replay = c["imagine_ref_replay_eps"] > 0
+        Sc = im["Su"] if replay else Ss
+        S_cont = tuple(flat([St[i] for St in Sc]) for i in range(6))
+        flat_fk = lambda fks: tuple(torch.stack([F[i] for F in fks]).flatten(0, 1) for i in range(4))  # noqa: E731
+        fk_all, fk_cont = flat_fk(im["Fk"]), flat_fk(im["Fkc"])
+        planned = None
+        if im["Ptgt"] and im["plan_rew"]:
+            planned = (torch.stack([p[0] for p in im["Ptgt"][1:]]).flatten(0, 1), torch.stack([p[1] for p in im["Ptgt"][1:]]).flatten(0, 1))
+        eta_rew = torch.tensor(im["eta_rew"], device=dev) if im["plan_rew"] else None
+        qd_start = torch.cat((S0[5].unsqueeze(0), torch.stack([St[5] for St in Sc[:-1]])), 0).flatten(0, 1)
+        f_flat, origin_rep = flat(Fs), rep(origin)
+        r, d, terms = self.reward_term(
+            S_all, qd_start, f_flat, rep(phase), origin_rep, flat(As), flat(Aps), flat(Aps2), rep(xi), flat(Ls),
+            im["lp_hist"], im["ep0"], planned, eta_rew, HZ, fk_all,
+        )
+        if float(c.get("term_penalty", 2.0)) > 0.0:
+            tp = self._acp_term_penalty(fk_all, f_flat, origin_rep)
+            r = r + tp
+            terms["term_pen"] = tp / mdp.dt
+        if replay:
+            d = mdp.soft_termination(S_cont, f_flat, origin_rep, rep(phase), fk=fk_cont)
+        G1 = torch.stack(Gs[1:]).flatten(0, 1)
+        X1 = self.critic_input(S_cont, f_flat, rep(phase), origin_rep, rep(xi_n), G1[:, :3], G1[:, 3], fk_cont) if c["term_source"] != "analytic" else None
+
+        def feats_at(rows):
+            if X1 is not None:
+                return X1[rows]
+            return self.critic_input(
+                tuple(x[rows] for x in S_cont), f_flat[rows], rep(phase)[rows], origin_rep[rows], rep(xi_n)[rows],
+                G1[rows, :3], G1[rows, 3], tuple(x[rows] for x in fk_cont),
+            )
+
+        d, term_stats = self.apply_term_source(d, X1)
+        r, d = r.view(HZ, B), d.view(HZ, B)
+        alive = torch.cumprod(1 - d, 0)
+        c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
+        disc = c["gamma"] ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
+        J = (disc * c_t * r).sum(0)
+        cT = alive[-1]
+        r_sum = (c_t * r).detach().sum(0)
+        rews, dones = r.detach(), d.detach()
+        if not c["no_critic"]:
+            J = J + (c["gamma"] ** HZ) * cT * self.value_bound(self.critic(feats_at(slice(-B, None))), v_max)
+        loss = -J.mean()
+
+        if use_pods and im["delta"] is not None:
+            grad_a = torch.autograd.grad(loss, im["delta"])[0]
+            for p_ in self.ac.actor.parameters():
+                p_.requires_grad_(True)
+            x_all = torch.stack(im["ActorIns"], 0)  # (HZ, B, D)
+            a_pi_all = torch.stack(im["APis"], 0)  # (HZ, B, nu)
+            act_scale = mdp.act_scale_j[mdp.act_ids]
+            step_rms = float(c.get("pods_step_rms", 0.03)) * self._pods_cosine(float(c.get("pods_step_floor", 0.3)))
+            tgt, w_rows, pstats = pods_compute_targets(
+                grad_a, a_pi_all, act_scale, float(c.get("pods_clip", 3.0)), step_rms, action_bound=0.0
+            )
+            lr_now = float(c.get("pods_lr", 6e-4)) * self._pods_cosine(0.1)
+            for pg in self.opt_pods.param_groups:
+                pg["lr"] = lr_now
+            x_flat = x_all.reshape(-1, x_all.shape[-1])
+            y_flat = tgt.reshape(-1, tgt.shape[-1])
+            w_flat = w_rows.reshape(-1)
+            n_tot = x_flat.shape[0]
+            mb_n = min(int(c.get("pods_batch", 8192)), n_tot)
+            gn = torch.zeros((), device=dev)
+            for _ in range(int(c.get("pods_steps", 8))):
+                idx = torch.randint(0, n_tot, (mb_n,), device=dev)
+                out = self.ac.actor(x_flat[idx])
+                err = (out - y_flat[idx]) * act_scale
+                wb = w_flat[idx]
+                reg_loss = (wb * (err ** 2).mean(-1)).sum() / wb.sum().clamp(min=1.0)
+                self.opt_pods.zero_grad(set_to_none=True)
+                reg_loss.backward()
+                gn = nn.utils.clip_grad_norm_(self.ac.actor.parameters(), 1.0)
+                if torch.isfinite(gn):
+                    self.opt_pods.step()
+            term_stats.update({
+                "pods_clip_frac": torch.tensor(pstats["pods_clip_frac"], device=dev),
+                "pods_eta": torch.tensor(pstats["pods_eta"], device=dev),
+            })
+        else:
+            self.opt_pi.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = nn.utils.clip_grad_norm_(self.ac.actor.parameters(), 1.0)
+            nn.utils.clip_grad_value_(self.ac.actor.parameters(), 0.1)
+            if torch.isfinite(gn):
+                self.opt_pi.step()
+
+        for m_ in frozen:
+            for p_ in m_.parameters():
+                p_.requires_grad_(True)
+
+        v_loss = torch.zeros((), device=dev)
+        if not c["no_critic"]:
+            with torch.no_grad():
+                X0 = self.critic_input(S0, f0, phase, origin, xi_n, Gs[0][:, :3], Gs[0][:, 3], im["fk0"])
+                X = torch.cat((X0.unsqueeze(0), (feats_at(slice(None)) if X1 is None else X1.detach()).view(HZ, B, -1)), 0)
+                V = self.critic(X)
+                targets = lambda_return_targets(rews, dones, V, c["gamma"], c["lam"]).clamp(max=v_max)
+            Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+            Wf = c_t.detach().reshape(-1)  # survival-weighted critic fit (exclude post-failure frames!)
+            n = Xf.shape[0]
+            mb = n // c["critic_minibatches"]
+            perm = torch.randperm(n, device=dev)
+            for _ in range(c["critic_epochs"]):
+                for i in range(c["critic_minibatches"]):
+                    idx = perm[i * mb : (i + 1) * mb]
+                    wb = Wf[idx]
+                    v_loss = (wb * ((self.critic(Xf[idx]) - Yf[idx]) ** 2)).sum() / wb.sum().clamp(min=1.0)
+                    self.opt_v.zero_grad(set_to_none=True)
+                    v_loss.backward()
+                    nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
+                    self.opt_v.step()
+
+        term_means = {k: v.detach().view(HZ, B).mean() for k, v in terms.items()}
+        term_means.update(term_stats)
+        with torch.no_grad():
+            term_means["jl_soft"] = mdp.joint_violation(S_all[4])[0]
+            term_means["jl_hard"] = torch.stack(im["Hard"]).mean()
+        return loss.detach(), v_loss.detach(), (r_sum / HZ / mdp.dt).mean(), gn.detach(), cT.mean().detach(), term_means
 
     def _load_sidecar(self, path: str) -> None:
         """Load sidecar leniently wrt ``wm`` keys so Nabla runs can also resume from Stage 1/2 SuperMimic checkpoints."""

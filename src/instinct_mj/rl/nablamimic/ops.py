@@ -73,12 +73,16 @@ def pods_compute_targets(
         clip_frac = 0.0
 
     scaled_g = g * act_scale
-    rms_g = torch.sqrt((scaled_g ** 2).mean().clamp(min=1e-16))
+    live = finite & (norms > 0)
+    n_live = int(live.sum().item())
+    ss = ((scaled_g ** 2) * live.unsqueeze(-1)).sum()
+    cnt = float(n_live) * float(g.shape[-1])
+    rms_g = torch.sqrt((ss / max(cnt, 1.0)).clamp(min=1e-16))
     eta = float(step_rms) / float(rms_g.item())
     tgt = a_pi + eta * g
     if action_bound > 0.0:
         tgt = tgt.clamp(-action_bound, action_bound)
-    weights = finite.float()
+    weights = live.float()
     return tgt, weights, {
         "pods_clip_frac": clip_frac,
         "pods_eta": eta,
