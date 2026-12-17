@@ -100,59 +100,103 @@ def _model_filter_arena(mj_model: mujoco.MjModel, keep_arena: bool) -> mujoco.Mj
 
 
 def build_acp_terrain_tiles(env, resolution: float, cache_dir: str):
-    """Build NablaEngine heightfield tiles covering both ACP dataset tiles and (in Stage 3) the procedural arena."""
+    """Build NablaEngine Terrain covering both ACP dataset tiles and (in Stage 3) procedural arena tiles.
+
+    Extracts exact 3D static primitives directly from the live ``mj_model``:
+      * ``mjGEOM_BOX`` -> exact oriented 3D box in ``Terrain.boxes`` (vaults, stakes, phpclimb boxes, ground slabs)
+      * ``mjGEOM_CYLINDER`` / ``mjGEOM_CAPSULE`` -> exact oriented 3D rung/rail box in ``Terrain.boxes``
+        (preserves TRUE 3D hollow space beneath ladder rungs, which a 2.5D heightfield cannot represent!)
+      * ``mjGEOM_HFIELD`` -> native MuJoCo heightfield directly
+      * ``mjGEOM_MESH`` (only if any terrain uses raw STL meshes instead of ``.geoms.yaml``) -> packed heightfield tiles.
+    """
     from nablaengine.terrain import Terrain
 
     mj = env.sim.mj_model
-    mgr = env.scene["motion_reference"]
-    meta_yaml = next(iter(mgr.motion_buffers.values())).cfg.metadata_yaml
+    d = mujoco.MjData(mj)
+    mujoco.mj_kinematics(mj, d)
 
-    names = [mujoco.mj_id2name(mj, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(mj.ngeom)]
-    has_arena = any(n.startswith(ARENA_GEOM_PREFIX) for n in names)
-
-    ter_ent = getattr(env.scene, "terrain", None)
-    origins = (
-        ter_ent.terrain_origins.cpu().numpy().reshape(-1, 3)
-        if ter_ent is not None and getattr(ter_ent, "terrain_origins", None) is not None
-        else None
-    )
-
-    all_heads, all_ints, all_datas = [], [], []
-
-    # 1. Dataset reference-anchored terrain tiles
-    ref_model = _model_filter_arena(mj, keep_arena=False) if has_arena else mj
-    ref_h, ref_x0, ref_y0 = load_or_build_heightmap(ref_model, meta_yaml, resolution, cache_dir)
-    h1, i1, d1 = _pack_heightmap_tiles(ref_h, ref_x0, ref_y0, resolution, centers=origins)
-    all_heads.extend(h1)
-    all_ints.extend(i1)
-    all_datas.extend(d1)
-
-    # 2. Stage 3 procedural goal-reaching arena tiles (if present)
-    n_arena = 0
-    if has_arena:
-        arena_model = _model_filter_arena(mj, keep_arena=True)
-        arena_h, arena_x0, arena_y0 = load_or_build_heightmap(arena_model, f"{meta_yaml}#arena", resolution, cache_dir)
-        h2, i2, d2 = _pack_heightmap_tiles(arena_h, arena_x0, arena_y0, resolution, centers=None, tile_chunk_m=12.0)
-        n_arena = len(h2)
-        all_heads.extend(h2)
-        all_ints.extend(i2)
-        all_datas.extend(d2)
-
-    if not all_heads:
-        box = np.array([[0, 0, -0.5, 1, 0, 0, 0, 1, 0, 0, 0, 1, 50, 50, 0.5]], dtype=np.float64)
-        return Terrain(boxes=box), 0, 0, 0
-
+    boxes = []
+    hf_heads, hf_ints, hf_datas = [], [], []
     adr = 0
-    for meta, data in zip(all_ints, all_datas):
-        meta[2] = adr
-        adr += len(data)
+    has_mesh_terrain = False
+    for g in range(mj.ngeom):
+        if mj.body_weldid[mj.geom_bodyid[g]] != 0:
+            continue
+        if mj.geom_contype[g] == 0 and mj.geom_conaffinity[g] == 0:
+            continue
+        t = int(mj.geom_type[g])
+        pos, rot = d.geom_xpos[g].copy(), d.geom_xmat[g].copy()
+        if t == mujoco.mjtGeom.mjGEOM_BOX:
+            boxes.append(np.concatenate([pos, rot, mj.geom_size[g]]))
+        elif t == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            r, hl = float(mj.geom_size[g][0]), float(mj.geom_size[g][1])
+            boxes.append(np.concatenate([pos, rot, [r, r, hl]]))
+        elif t == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            r, hl = float(mj.geom_size[g][0]), float(mj.geom_size[g][1])
+            boxes.append(np.concatenate([pos, rot, [r, r, hl + r]]))
+        elif t == mujoco.mjtGeom.mjGEOM_PLANE:
+            # Infinite plane -> huge flat slab whose top lies at pos[2]
+            boxes.append(np.concatenate([[pos[0], pos[1], pos[2] - 0.5], np.eye(3).flatten(), [500.0, 500.0, 0.5]]))
+        elif t == mujoco.mjtGeom.mjGEOM_HFIELD:
+            h = int(mj.geom_dataid[g])
+            nrow, ncol = int(mj.hfield_nrow[h]), int(mj.hfield_ncol[h])
+            a = int(mj.hfield_adr[h])
+            hf_heads.append(np.concatenate([pos, rot, mj.hfield_size[h]]))
+            hf_ints.append([nrow, ncol, adr, 0])
+            hf_datas.append(mj.hfield_data[a : a + nrow * ncol].astype(np.float64))
+            adr += nrow * ncol
+        elif t == mujoco.mjtGeom.mjGEOM_MESH:
+            has_mesh_terrain = True
+
+    n_ref_hf, n_arena_hf = 0, 0
+    if has_mesh_terrain:
+        mgr = env.scene["motion_reference"]
+        meta_yaml = next(iter(mgr.motion_buffers.values())).cfg.metadata_yaml
+        names = [mujoco.mj_id2name(mj, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(mj.ngeom)]
+        has_arena = any(n.startswith(ARENA_GEOM_PREFIX) for n in names)
+        ter_ent = getattr(env.scene, "terrain", None)
+        origins = (
+            ter_ent.terrain_origins.cpu().numpy().reshape(-1, 3)
+            if ter_ent is not None and getattr(ter_ent, "terrain_origins", None) is not None
+            else None
+        )
+        # Keep only MESH terrain geoms when rasterizing heightfields so primitive boxes/ladders are not duplicated
+        mesh_mj = copy.deepcopy(mj)
+        for g in range(mesh_mj.ngeom):
+            if mesh_mj.body_weldid[mesh_mj.geom_bodyid[g]] == 0 and int(mesh_mj.geom_type[g]) != mujoco.mjtGeom.mjGEOM_MESH:
+                mesh_mj.geom_bodyid[g] = 0
+        ref_model = _model_filter_arena(mesh_mj, keep_arena=False) if has_arena else mesh_mj
+        ref_h, ref_x0, ref_y0 = load_or_build_heightmap(ref_model, f"{meta_yaml}#meshonly", resolution, cache_dir)
+        h1, i1, d1 = _pack_heightmap_tiles(ref_h, ref_x0, ref_y0, resolution, centers=origins)
+        n_ref_hf = len(h1)
+        for meta, data in zip(i1, d1):
+            meta[2] = adr
+            adr += len(data)
+        hf_heads.extend(h1)
+        hf_ints.extend(i1)
+        hf_datas.extend(d1)
+        if has_arena:
+            arena_model = _model_filter_arena(mesh_mj, keep_arena=True)
+            arena_h, arena_x0, arena_y0 = load_or_build_heightmap(arena_model, f"{meta_yaml}#arena_meshonly", resolution, cache_dir)
+            h2, i2, d2 = _pack_heightmap_tiles(arena_h, arena_x0, arena_y0, resolution, centers=None, tile_chunk_m=12.0)
+            n_arena_hf = len(h2)
+            for meta, data in zip(i2, d2):
+                meta[2] = adr
+                adr += len(data)
+            hf_heads.extend(h2)
+            hf_ints.extend(i2)
+            hf_datas.extend(d2)
+
+    if not boxes and not hf_heads:
+        boxes = [np.array([0, 0, -0.5, 1, 0, 0, 0, 1, 0, 0, 0, 1, 50, 50, 0.5], dtype=np.float64)]
 
     ter = Terrain(
-        hf_head=np.asarray(all_heads, np.float64),
-        hf_int=np.asarray(all_ints, np.int64),
-        hf_data=np.concatenate(all_datas),
+        boxes=np.asarray(boxes, np.float64).reshape(-1, 15) if boxes else np.zeros((0, 15), np.float64),
+        hf_head=np.asarray(hf_heads, np.float64).reshape(-1, 16) if hf_heads else np.zeros((0, 16), np.float64),
+        hf_int=np.asarray(hf_ints, np.int64).reshape(-1, 4) if hf_ints else np.zeros((0, 4), np.int64),
+        hf_data=np.concatenate(hf_datas) if hf_datas else np.zeros(0, np.float64),
     )
-    return ter, len(h1), n_arena, adr
+    return ter, len(boxes), n_ref_hf + n_arena_hf, adr
 
 
 def _resolve_acp_artifact(artifact: str) -> tuple[str, dict | None]:
@@ -238,13 +282,13 @@ class ACPNablaPhysics:
             f"ACP NablaEngine nu={self.info['nu']} != env joints {len(robot_joints)}"
         )
 
-        # Upload both dataset terrain tiles AND (in Stage 3) procedural arena tiles
-        ter, n_ref, n_arena, n_floats = build_acp_terrain_tiles(env, terrain_resolution, heightmap_cache_dir)
+        # Upload exact 3D primitive boxes (including true 3D ladder rungs) + any mesh heightfield tiles
+        ter, n_boxes, n_hfs, n_floats = build_acp_terrain_tiles(env, terrain_resolution, heightmap_cache_dir)
         torch_ffi.set_terrain(ter, device=device)
         print(
             f"[INFO] ACP NablaEngine ready: engine={self.info['engine']} nq={self.info['nq']} nv={self.info['nv']} "
             f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} | "
-            f"terrain: {n_ref} ref tiles + {n_arena} arena tiles ({n_floats * 4 / 1e6:.2f} MB @ {terrain_resolution * 100:.1f} cm)",
+            f"terrain: {n_boxes} 3D boxes + {n_hfs} hfield tiles ({n_floats * 4 / 1e6:.2f} MB)",
             flush=True,
         )
 
@@ -311,8 +355,8 @@ class ACPNablaPhysics:
             warm = torch.zeros_like(qvel)
 
         alpha = (xi[..., XI_LAG] / float(self.substeps)).clamp(0.0, 1.0)
-        a_eff = (1.0 - alpha) * a + alpha * a_prev
-        ctrl = (self.mdp.default_q + xi[..., XI_BIAS] + self.mdp.act_scale * a_eff).contiguous()
+        a_eff = (1.0 - alpha) * self.mdp.pad(a) + alpha * self.mdp.pad(a_prev)
+        ctrl = (self.mdp.default_q + self.mdp.act_scale_j * a_eff - xi[..., XI_BIAS] * self.mdp.act_mask).contiguous()
         fric = xi[..., XI_FRIC].squeeze(-1).contiguous()
         com = xi[..., XI_COM].contiguous()
 
