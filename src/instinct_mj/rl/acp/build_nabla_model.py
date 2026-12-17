@@ -318,7 +318,7 @@ def build_artifact(
     print(rep.summary())
     assert rep.ok(), "NablaEngine capability check failed!"
 
-    tcfg = TerrainConfig(geoms="body", floor=False, mode="analytic", cap_points=cap_points, maxcon=max_contacts)
+    tcfg = TerrainConfig(geoms="body", floor=False, mode="native", cap_points=cap_points, maxcon=max_contacts)
     art = torch_ffi.build(
         arch,
         model=m,
