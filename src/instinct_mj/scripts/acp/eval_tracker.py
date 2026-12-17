@@ -69,7 +69,10 @@ def main() -> None:
     _saved = os.path.join(os.path.dirname(os.path.abspath(args.checkpoint)), "params", "agent.yaml")
     if os.path.isfile(_saved):  # the runner options of the run the checkpoint comes from (world-model inputs, critic size, termination source)
         import yaml
-        agent.update({k: v for k, v in yaml.safe_load(open(_saved)).items() if not isinstance(v, dict) and k in agent})
+        _saved_cfg = yaml.safe_load(open(_saved)) or {}
+        agent.update({k: v for k, v in _saved_cfg.items() if not isinstance(v, dict) and k in agent})
+        if isinstance(_saved_cfg.get("policy"), dict) and isinstance(agent.get("policy"), dict):
+            agent["policy"].update(_saved_cfg["policy"])
     agent.update(compile=False, compile_policy=False, buffer_steps=64, warmup_steps=32)
     runner = load_runner_cls(args.task)(vec, agent, None, device)
     runner.load(args.checkpoint)
