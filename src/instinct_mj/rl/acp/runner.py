@@ -875,7 +875,7 @@ class ACPRunner:
                 torch.cuda.synchronize()
                 t_c3 = time.perf_counter()
                 self._collect_prof = [a_ + b_ for a_, b_ in zip(getattr(self, "_collect_prof", [0.0] * 4)[:4], (t_c0 - t_cs, t_c1 - t_c0, t_c2 - t_c1, t_c3 - t_c2))]
-            if len(done_ids) > 0:
+            if done_ids is not None:
                 stats["ep_len"].append((ep_step[done] + 1).float().mean())
                 stats["term"].append(terminated[done].float().sum())
                 stats["done"].append(done.float().sum())
