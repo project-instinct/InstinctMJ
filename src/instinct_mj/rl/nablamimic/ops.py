@@ -53,13 +53,17 @@ def pods_compute_targets(
     kappa: float,
     step_rms: float,
     action_bound: float = 0.0,
+    row_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Build PODS-style multistep action targets ``tgt = a_pi + eta * (-dL/da)``."""
     g_raw = -grad_a
     finite = torch.isfinite(g_raw).all(dim=-1)
     g = torch.where(finite.unsqueeze(-1), g_raw, torch.zeros_like(g_raw))
     norms = (g * act_scale).norm(dim=-1)
-    pos = norms[finite & (norms > 0)]
+    w_base = finite.float() if row_weight is None else (finite.float() * row_weight.clamp(min=0.0))
+    pos = norms[(w_base > 0.05) & (norms > 0)]
+    if pos.numel() == 0:
+        pos = norms[finite & (norms > 0)]
     if pos.numel() == 0:
         return a_pi.clone(), torch.zeros_like(norms), {"pods_clip_frac": 0.0, "pods_eta": 0.0, "pods_nonfin": int((~finite).sum().item())}
     med = pos.median()
@@ -74,15 +78,14 @@ def pods_compute_targets(
 
     scaled_g = g * act_scale
     live = finite & (norms > 0)
-    n_live = int(live.sum().item())
-    ss = ((scaled_g ** 2) * live.unsqueeze(-1)).sum()
-    cnt = float(n_live) * float(g.shape[-1])
-    rms_g = torch.sqrt((ss / max(cnt, 1.0)).clamp(min=1e-16))
+    weights = live.float() * (1.0 if row_weight is None else row_weight.clamp(min=0.0))
+    w_sum = weights.sum().clamp(min=1e-8)
+    ss = ((scaled_g ** 2).mean(-1) * weights).sum()
+    rms_g = torch.sqrt((ss / w_sum).clamp(min=1e-16))
     eta = float(step_rms) / float(rms_g.item())
     tgt = a_pi + eta * g
     if action_bound > 0.0:
         tgt = tgt.clamp(-action_bound, action_bound)
-    weights = live.float()
     return tgt, weights, {
         "pods_clip_frac": clip_frac,
         "pods_eta": eta,

@@ -156,6 +156,7 @@ class G1AcpTrackNablaRunnerCfg(G1AcpTrackRunnerCfg, ACPNablaCfg):
     cuda_graph_wm: bool = False
     cuda_graph_policy: bool = False
     pi_batch: int = 1024
+    critic_hidden: str = "512,256"
     imagine_action_noise: float = 0.05
     bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
     run_name: str = field(default_factory=lambda: _default_run_name("nabla_track"))

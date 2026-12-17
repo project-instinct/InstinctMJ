@@ -58,8 +58,8 @@ class ACPNablaCfg:
     """NablaMimic median-relative per-sample action-cotangent clip kappa for direct BPTT (0 = off; default 3.0)."""
     nabla_utd: float = 1.0
     """Policy updates per vectorized real-env step (default 1.0; NablaEngine needs no WM replay ratio)."""
-    term_penalty: float = 2.0
-    """Official nablapo quadratic pre-termination margin penalty weight on ACP failure margins (default 2.0)."""
+    term_penalty: float = 0.5
+    """Official nablapo quadratic pre-termination margin penalty weight on ACP failure margins (default 0.5)."""
     use_pods: bool = True
     """Use PODS multistep action-target regression anchored on clean actor mean a_pi (default True)."""
     pods_steps: int = 8
@@ -70,8 +70,8 @@ class ACPNablaCfg:
     """Target RMS setpoint step in rad (default 0.03)."""
     pods_step_floor: float = 0.3
     """Final cosine fraction of pods_step_rms (default 0.3)."""
-    pods_decay_iters: int = 6000
-    """Cosine decay horizon for pods_step_rms and pods_lr (default 6000)."""
+    pods_decay_iters: int = 10000
+    """Cosine decay horizon for pods_step_rms and pods_lr (default 10000)."""
     pods_lr: float = 6e-4
     """Adam learning rate for PODS actor regression (default 6e-4)."""
     pods_clip: float = 3.0
@@ -143,12 +143,12 @@ class ACPNablaMixin:
         h_xy = float(mdp.tp["base_xy_too_far"]["distance_threshold"])
         h_f = float(mdp.tp["foot_pos_too_far"]["distance_threshold"])
         pen = (
-            (torch.relu(e_z - 0.5 * h_z) / max(0.5 * h_z, 1e-3)) ** 2
-            + (torch.relu(e_pg - 0.5 * h_pg) / max(0.5 * h_pg, 1e-3)) ** 2
-            + (torch.relu(e_xy - 0.5 * h_xy) / max(0.5 * h_xy, 1e-3)) ** 2
-            + (torch.relu(e_foot - 0.5 * h_f) / max(0.5 * h_f, 1e-3)) ** 2
+            ((torch.relu(e_z - 0.6 * h_z) / max(0.4 * h_z, 1e-3)) ** 2).clamp(max=4.0)
+            + ((torch.relu(e_pg - 0.6 * h_pg) / max(0.4 * h_pg, 1e-3)) ** 2).clamp(max=4.0)
+            + ((torch.relu(e_xy - 0.6 * h_xy) / max(0.4 * h_xy, 1e-3)) ** 2).clamp(max=4.0)
+            + ((torch.relu(e_foot - 0.6 * h_f) / max(0.4 * h_f, 1e-3)) ** 2).clamp(max=4.0)
         )
-        return -float(self.cfg.get("term_penalty", 2.0)) * mdp.dt * pen
+        return -float(self.cfg.get("term_penalty", 0.5)) * mdp.dt * pen
 
     def wm_update(self):
         """No neural world model to train! Only runs Stage 3's StumbleHead (if present) and depth recon (if has_depth)."""
@@ -325,7 +325,7 @@ class ACPNablaMixin:
             S_all, qd_start, f_flat, rep(phase), origin_rep, flat(As), flat(Aps), flat(Aps2), rep(xi), flat(Ls),
             im["lp_hist"], im["ep0"], planned, eta_rew, HZ, fk_all,
         )
-        if float(c.get("term_penalty", 2.0)) > 0.0:
+        if float(c.get("term_penalty", 0.5)) > 0.0:
             tp = self._acp_term_penalty(fk_all, f_flat, origin_rep)
             r = r + tp
             terms["term_pen"] = tp / mdp.dt
@@ -364,7 +364,8 @@ class ACPNablaMixin:
             act_scale = mdp.act_scale_j[mdp.act_ids]
             step_rms = float(c.get("pods_step_rms", 0.03)) * self._pods_cosine(float(c.get("pods_step_floor", 0.3)))
             tgt, w_rows, pstats = pods_compute_targets(
-                grad_a, a_pi_all, act_scale, float(c.get("pods_clip", 3.0)), step_rms, action_bound=0.0
+                grad_a, a_pi_all, act_scale, float(c.get("pods_clip", 3.0)), step_rms,
+                action_bound=0.0, row_weight=c_t.detach(),
             )
             lr_now = float(c.get("pods_lr", 6e-4)) * self._pods_cosine(0.1)
             for pg in self.opt_pods.param_groups:

@@ -292,7 +292,8 @@ class ACPNablaPhysics:
             flush=True,
         )
 
-        # Map each NablaEngine floor pair index -> ACP CONTACT_LINKS index (0..8, or -1 if non-contact body)
+        # Map each NablaEngine pair index (0..NPAIR-1 floor pairs AND NPAIR..NPAIR+T-1 virtual terrain pairs)
+        # -> ACP CONTACT_LINKS index (0..8, or -1 if non-contact body).
         link_to_slot = {name: i for i, name in enumerate(CONTACT_LINKS)}
         if meta is not None and "pair_source_bodies" in meta:
             source_bodies = meta["pair_source_bodies"]
@@ -300,8 +301,11 @@ class ACPNablaPhysics:
             # Fallback: inspect live env collision geoms in body order
             mj = env.sim.mj_model
             source_bodies = [mj.body(mj.geom_bodyid[g]).name.split("/")[-1] for g in mdp.collision_geom_ids.cpu().tolist()]
-        pair_slots = [link_to_slot.get(b.split("/")[-1], -1) for b in source_bodies]
-        self._pair_to_slot = torch.tensor(pair_slots, dtype=torch.long, device=device)
+        base_slots = [link_to_slot.get(b.split("/")[-1], -1) for b in source_bodies]
+        # NablaEngine assigns virtual pair index (NPAIR + t) to terrain_geoms[t] = [geom_id, floor_pair_id, ...]
+        tgeoms = self.info.get("terrain_geoms") or []
+        ter_slots = [base_slots[int(tg[1])] if 0 <= int(tg[1]) < len(base_slots) else -1 for tg in tgeoms]
+        self._pair_to_slot = torch.tensor(base_slots + ter_slots, dtype=torch.long, device=device)
 
     @staticmethod
     def state_to_mj(S) -> tuple[torch.Tensor, torch.Tensor]:
@@ -338,7 +342,9 @@ class ACPNablaPhysics:
             dst_slot = torch.where(hit, slot, NUM_CONTACT)
             out.scatter_add_(1, dst_slot, torch.where(hit, fn, torch.zeros_like(fn)))
         fn_link = out[:, :NUM_CONTACT]
-        return ((fn_link - self.contact_threshold) / max(self.contact_temp, 1e-3)).clamp(-10.0, 10.0)
+        # Sharp binary-equivalent logits matching real mjwarp |F| > contact_threshold (1.0 N):
+        # avoids sigmoid(-threshold/temp) = 0.38 fake contact probability on airborne links!
+        return torch.where(fn_link > self.contact_threshold, 10.0, -10.0)
 
     def step_mj(
         self,
