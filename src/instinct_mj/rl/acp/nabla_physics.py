@@ -296,24 +296,20 @@ class ACPNablaPhysics:
         fn_link = out[:, :NUM_CONTACT]
         return ((fn_link - self.contact_threshold) / max(self.contact_temp, 1e-3)).clamp(-10.0, 10.0)
 
-    def step(
+    def step_mj(
         self,
-        S,
+        qpos: torch.Tensor,
+        qvel: torch.Tensor,
         a: torch.Tensor,
         a_prev: torch.Tensor,
         xi: torch.Tensor,
         warm: torch.Tensor | None = None,
     ):
-        """Differentiable 1-control-step ACP transition via NablaEngine.
-
-        Returns ``(S1, fk1, logits, hard, warm1)`` matching ``ACPRunner.step_wm`` + solver warmstart.
-        """
-        qpos, qvel = self.state_to_mj(S)
+        """Fast differentiable 1-control-step ACP transition keeping (qpos, qvel) directly without mat<->quat roundtrips."""
         B = qpos.shape[0]
         if warm is None:
             warm = torch.zeros_like(qvel)
 
-        # Differentiable action-delay substep blend: lag in [0..substeps] physics steps
         alpha = (xi[..., XI_LAG] / float(self.substeps)).clamp(0.0, 1.0)
         a_eff = (1.0 - alpha) * a + alpha * a_prev
         ctrl = (self.mdp.default_q + xi[..., XI_BIAS] + self.mdp.act_scale * a_eff).contiguous()
@@ -335,4 +331,17 @@ class ACPNablaPhysics:
         fk1 = self.kin.forward_all(*S1)
         logits = self._contact_logits_from_forces(B)
         hard = self.mdp.joint_violation(S1[4])[1]
+        return qpos1, qvel1, S1, fk1, logits, hard, warm1
+
+    def step(
+        self,
+        S,
+        a: torch.Tensor,
+        a_prev: torch.Tensor,
+        xi: torch.Tensor,
+        warm: torch.Tensor | None = None,
+    ):
+        """Differentiable 1-control-step ACP transition via NablaEngine."""
+        qpos, qvel = self.state_to_mj(S)
+        _, _, S1, fk1, logits, hard, warm1 = self.step_mj(qpos, qvel, a, a_prev, xi, warm=warm)
         return S1, fk1, logits, hard, warm1

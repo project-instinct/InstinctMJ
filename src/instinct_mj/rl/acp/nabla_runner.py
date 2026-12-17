@@ -171,6 +171,7 @@ class ACPNablaMixin:
         Ss, As, Aps, Aps2, Fs, Ls, Gs, Ptgt, Hard = [], [], [], [], [], [], [], [], []
         fk = fk0 = self.fk_all(S)
         Fk, Fkc = [], []
+        qpos, qvel = self.nabla.state_to_mj(S)
         warm = None
 
         for t in range(HZ):
@@ -195,8 +196,8 @@ class ACPNablaMixin:
             # NablaMimic median-relative per-sample cotangent clipping at every BPTT step
             a = clip_rows_to_median(a, cot_clip, cot_stats)
 
-            # Exact differentiable MuJoCo physics step via NablaEngine!
-            S, fk, logits, hard, warm = self.nabla.step(S, a, a_prev, xi, warm=warm)
+            # Exact differentiable MuJoCo physics step via NablaEngine (no redundant mat<->quat roundtrips!)
+            qpos, qvel, S, fk, logits, hard, warm = self.nabla.step_mj(qpos, qvel, a, a_prev, xi, warm=warm)
 
             a_prev2, a_prev = a_prev, a
             f = advance_reference_frame(f, clip_end)
@@ -206,6 +207,7 @@ class ACPNablaMixin:
                 ref = mdp.reference_state(f, origin)
                 S = tuple(torch.where(replaced.view(-1, *[1] * (x.dim() - 1)), r_.detach(), x) for x, r_ in zip(S, ref))
                 fk = self.fk_all(S)
+                qpos, qvel = self.nabla.state_to_mj(S)
                 warm = None
                 Reps.append(replaced)
             Su.append(S), Fkc.append(fk)
@@ -293,6 +295,7 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             return mdp.scan(ep_, eR), mdp.goal_command(ep_, eR, gpos, gyaw), hist_
 
         fk = self.fk_all(S)
+        qpos, qvel = self.nabla.state_to_mj(S)
         for t in range(HZ + 1):
             if t > 0:
                 o_hist = self.push(o_hist, S, fk, a_prev, xi)
@@ -308,7 +311,7 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             obs = self.assemble(o_hist, scan, *no_ref, goal_noisy, (use_all, ptgt))
             a = self.actor_action(obs, z)
             a = clip_rows_to_median(a, cot_clip, cot_stats)
-            S, fk, logits, hard, warm = self.nabla.step(S, a, a_prev, xi, warm=warm)
+            qpos, qvel, S, fk, logits, hard, warm = self.nabla.step_mj(qpos, qvel, a, a_prev, xi, warm=warm)
             a_prev2, a_prev = a_prev, a
             Ss.append(S), As.append(a), Ls.append(logits), Hard.append(hard.detach())
 
