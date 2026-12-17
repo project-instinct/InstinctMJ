@@ -210,7 +210,7 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
             attrs = dict(
                 name=jname,
                 type="hinge",
-                pos="0 0 0",
+                pos=_fmt(m0.jnt_pos[jid]),
                 axis=_fmt(m0.jnt_axis[jid]),
                 armature=f"{ji['armature']:.10g}",
                 damping=f"{ji['damping']:.10g}",
@@ -253,7 +253,8 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
                 foot_geom_names.add(gname)
 
     contact_el = ET.SubElement(root, "contact")
-    foot_pair_ids: list[int] = []
+    # Pass all collision pairs as runtime-friction-controlled pairs so feet, knees, hands, pelvis all receive per-env DR friction.
+    foot_pair_ids: list[int] = list(range(len(col_geoms)))
     pair_source_bodies: list[str] = []
     for pid, (gname, orig_bname, fric) in enumerate(col_geoms):
         mu = float(fric[0])
@@ -269,8 +270,6 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
             solimp="0.9 0.95 0.001 0.5 2",
         )
         pair_source_bodies.append(orig_bname)
-        if gname in foot_geom_names:
-            foot_pair_ids.append(pid)
 
     act_el = ET.SubElement(root, "actuator")
     for jname in jnt_order:
