@@ -208,7 +208,7 @@ class ACPStage3MDP(ACPMDP):
                 t[k] = t[k] * ref
         for k, v in self.goal_terms(S, contact, contact_prev, goal_pos, goal_yaw, tile, hard, stumbling, fk).items():
             t[k] = v * gol
-        return sum(t.values()) * self.dt, t
+        return sum((v.detach() if k in self.stopgrad else v) for k, v in t.items()) * self.dt, t
 
     # ---------------- termination ----------------
     def goal_termination(self, S, tile, tz: float = 0.02, tt: float = 0.04, hard: bool = False, tilt_threshold: float = 0.8, clearance: float = 0.3, fk=None):

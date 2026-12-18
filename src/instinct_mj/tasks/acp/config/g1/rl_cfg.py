@@ -179,12 +179,29 @@ def g1_acp_track_nabla_instinct_rl_cfg() -> G1AcpTrackNablaRunnerCfg:
 class G1AcpStage2NablaRunnerCfg(G1AcpStage2RunnerCfg, ACPNablaCfg):
     """Stage 2 ACP tracker + hindsight planner trained via NablaEngine exact differentiable physics."""
 
+    policy: InstinctRlActorCriticCfg = field(
+        default_factory=lambda: InstinctRlActorCriticCfg(
+            class_name="ActorCritic",
+            init_noise_std=1.0,
+            actor_hidden_dims=(1024, 1024, 512),
+            critic_hidden_dims=(512, 256, 128),
+            activation="elu",
+        )
+    )
     experiment_name: str = "g1AcpStage2NablaV1"
     wm_only_iters: int = 0
     wm_batches: int = 1
     cuda_graph_wm: bool = False
     cuda_graph_policy: bool = False
     pi_batch: int = 1024
+    critic_hidden: str = "1024,512"
+    imagine_action_noise: float = 0.08
+    bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
+    pods_step_rms: float = 0.015
+    pods_step_floor: float = 0.25
+    pods_lr: float = 2.5e-4
+    pods_steps: int = 8
+    pods_decay_iters: int = 10000
     run_name: str = field(default_factory=lambda: _default_run_name("nabla_stage2"))
 
 
