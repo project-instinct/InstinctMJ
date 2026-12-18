@@ -35,6 +35,11 @@ def link_surface_points(mjcf_path: str, links: list[str], points_per_link: int) 
                 aabb_c, aabb_h = model.geom_aabb[g, :3], model.geom_aabb[g, 3:]
                 assert np.allclose(v.min(0), aabb_c - aabb_h, atol=2e-3) and np.allclose(v.max(0), aabb_c + aabb_h, atol=2e-3), f"{name}: mesh vertices not in the geom frame"
                 pts.append(model.geom_pos[g] + v @ R.T), rad.append(np.zeros(len(v)))
+            elif model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
+                # Include pad face centres as well as corners on the fixed ARX jaws.
+                local = np.vstack((2 * np.indices((2, 2, 2)).reshape(3, -1).T - 1, np.eye(3), -np.eye(3)))
+                pts.append(model.geom_pos[g] + (local * model.geom_size[g]) @ R.T)
+                rad.append(np.zeros(len(local)))
             elif model.geom_type[g] == mujoco.mjtGeom.mjGEOM_CAPSULE:
                 ends = np.array([[0, 0, -model.geom_size[g, 1]], [0, 0, model.geom_size[g, 1]]])
                 pts.append(model.geom_pos[g] + ends @ R.T), rad.append(np.full(2, model.geom_size[g, 0]))

@@ -1,6 +1,7 @@
 """G1 Stage-3 environment of ACP: reference tracking mixed with goal reaching on the procedural terrains."""
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from mjlab.viewer.viewer_config import ViewerConfig
 
@@ -8,7 +9,7 @@ import instinct_mj.tasks.acp.acp_env_cfg as acp_cfg
 from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.tasks.acp.acp_stage3_env_cfg import AcpStage3EnvCfg, AcpStage3SceneCfg
 
-from .acp_tracking_cfg import _set_motion_terrain, apply_arm_effort_scale, apply_simplified_collision, make_scene_cfg
+from .acp_tracking_cfg import _set_motion_terrain, apply_arm_effort_scale, apply_fixed_grippers, apply_simplified_collision, make_scene_cfg
 
 
 @dataclass(kw_only=True)
@@ -21,6 +22,8 @@ class G1AcpStage3V1EnvCfg(AcpStage3EnvCfg):
     scene: AcpStage3SceneCfg = field(default_factory=lambda: make_scene_cfg(AcpStage3SceneCfg, num_envs=2048))
     run_name: str = "g1AcpStage3V1"
 
+    gripper_model: Literal["panda", "arx_x5"] = "panda"
+    gripper_width: float | None = None  # Fixed gap in metres. With no gap specified, only arx_x5 installs jaws (34 mm).
     simplified_collision: bool = True
     """As in Stage 1 (v1 default: analytic collision primitives for the upper body, sidecar labels not relabelled)."""
 
@@ -29,6 +32,8 @@ class G1AcpStage3V1EnvCfg(AcpStage3EnvCfg):
         if self.simplified_collision:
             apply_simplified_collision(self)
             self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        if self.gripper_width is not None or self.gripper_model == "arx_x5":
+            apply_fixed_grippers(self)
         self.configure_actions()
         apply_arm_effort_scale(self)
         self.configure_rewards()

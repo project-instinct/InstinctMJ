@@ -3,6 +3,7 @@ import os
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Literal
 
 import yaml
 from mjlab.actuator import ActuatorCfg
@@ -133,6 +134,19 @@ def apply_simplified_collision(cfg) -> None:
             sensor.robot_model_path = ACP_G1_MJCF_PATH_SIMPLIFIED
 
 
+def apply_fixed_grippers(cfg) -> None:
+    """Use the same fixed jaw geometry in simulation and imagined contact queries."""
+    kwargs = dict(
+        simplified_collision=cfg.simplified_collision,
+        articulated_wrists=ARTICULATED_WRISTS,
+        gripper_model=cfg.gripper_model,
+        gripper_width=cfg.gripper_width if cfg.gripper_width is not None else 0.034,
+    )
+    cfg.scene.entities["robot"].spec_fn = partial(get_acp_g1_spec, **kwargs)
+    reference = next(sensor for sensor in cfg.scene.sensors if sensor.name == "motion_reference")
+    reference.robot_model_path = write_acp_g1_mjcf(**kwargs)
+
+
 class AcpTerrainMotion(TerrainMotion):
     """``TerrainMotion`` whose files are all in the retargeted format (joint_pos, base_pos_w, base_quat_w, framerate, joint_names): the
     ACP datasets name their motions freely (``..._c00.npz``, ``..._t2.npz``), while the base class picks the reader from the file name."""
@@ -235,7 +249,11 @@ def _set_motion_terrain(env_cfg: acp_cfg.AcpTrackEnvCfg) -> None:
         if not os.path.isfile(metadata) and env_cfg.dataset == type(env_cfg).dataset:
             return
         with open(metadata) as f:
-            terrain_generator.num_rows = len(yaml.safe_load(f)["terrains"])
+            dataset = yaml.safe_load(f)
+            terrain_generator.num_rows = len(dataset["terrains"])
+            # At its native rate a frame-aligned dataset includes the last sample, which interpolation drops.
+            if dataset.get("aligned_motion_fps") == motion_buffer.motion_target_framerate:
+                motion_buffer.motion_interpolate_func = None
 
 
 @dataclass(kw_only=True)
@@ -249,6 +267,8 @@ class G1AcpTrackV1EnvCfg(acp_cfg.AcpTrackEnvCfg):
     # v1 default ON (user decision 2026-11-08): the upper body / arms / pelvis / wrists / hands (r = 0.04 sphere) are analytic capsules / spheres, the legs and the authors' foot capsules stay;
     # dynamics and mass properties are unchanged (COLLISION_SIMPLIFY.md). The contact sidecars of the datasets are labelled on the authors' meshes and are NOT relabelled, so the command
     # term is told to accept the mismatch (``allow_label_collision_mismatch``, set below); ``simplified_collision=False`` restores the meshes (and the strict sidecar check).
+    gripper_model: Literal["panda", "arx_x5"] = "panda"
+    gripper_width: float | None = None  # Fixed gap in metres. With no gap specified, only arx_x5 installs jaws (34 mm).
     simplified_collision: bool = True
 
     # SuperMimic episode cap (time-out); the clips are longer than it, so the command term does not require a full clip
@@ -261,6 +281,8 @@ class G1AcpTrackV1EnvCfg(acp_cfg.AcpTrackEnvCfg):
         if self.simplified_collision:
             apply_simplified_collision(self)
             self.commands[acp_cfg.CONTACTS_COMMAND].allow_label_collision_mismatch = not ARTICULATED_WRISTS
+        if self.gripper_width is not None or self.gripper_model == "arx_x5":
+            apply_fixed_grippers(self)
         self.configure_actions()
         apply_arm_effort_scale(self)
         self.configure_rewards()

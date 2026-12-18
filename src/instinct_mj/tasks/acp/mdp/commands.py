@@ -185,7 +185,11 @@ class AcpReferenceContacts(AcpCommandBase):
     def _build_tables(self) -> None:
         cfg = self.motion_buffer.cfg
         with open(os.path.expanduser(cfg.metadata_yaml)) as f:
-            motion_files = [os.path.join(cfg.path, m["motion_file"]) for m in yaml.safe_load(f)["motion_files"]]
+            metadata = yaml.safe_load(f)
+            motion_files = [os.path.join(cfg.path, m["motion_file"]) for m in metadata["motion_files"]]
+        # Optional detailed labels for gripper and sole supervision. Keep the planner layout unchanged.
+        self.region_names = tuple(metadata.get("contact_regions", ()))
+        regions = []
         if len(motion_files) != self.motion_buffer.num_trajectories:
             raise ValueError("The motion files of the metadata do not match the motion buffer trajectories.")
         sidecars = []
@@ -228,6 +232,21 @@ class AcpReferenceContacts(AcpCommandBase):
             fps[i] = float(data["framerate"])
             num_frames[i] = flag.shape[0]
             loaded.append((flag, pos))
+            if self.region_names:
+                if tuple(data["region_names"]) != self.region_names:
+                    raise ValueError(f"{path}: contact regions differ from metadata.yaml")
+                active = torch.as_tensor(data["region_flag"], dtype=torch.bool)
+                points = torch.as_tensor(data["region_pos_w"], dtype=torch.float)
+                normals = torch.as_tensor(data["region_normal_w"], dtype=torch.float)
+                if (active.shape != (len(flag), len(self.region_names)) or points.shape != (*active.shape, 3)
+                        or normals.shape != points.shape):
+                    raise ValueError(f"{path}: invalid per-region contact arrays")
+                regions.append((active, points, normals))
+        if regions:
+            self.region_flag, self.region_pos, self.region_normal = (
+                torch.nn.utils.rnn.pad_sequence(values, batch_first=True).to(self.device)
+                for values in zip(*regions)
+            )
         max_frames = int(num_frames.max())
         flag_tab = torch.zeros(num_motions, max_frames, NUM_CONTACT_BODIES, dtype=torch.bool)
         valid_tab = torch.zeros(num_motions, max_frames, NUM_CONTACT_BODIES, dtype=torch.bool)
@@ -275,6 +294,15 @@ class AcpReferenceContacts(AcpCommandBase):
     def ref_contact_flag(self) -> torch.Tensor:
         """Instantaneous reference contact flags, (N, 9) bool."""
         return self.table_flag[self.motion_ids, self.frame_index]
+
+    def reference_regions(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Current flags, world points and world normals in region_names order. Inactive entries are zero."""
+        if not self.region_names:
+            raise ValueError("The dataset has no contact_regions entry in metadata.yaml")
+        index = (self.motion_ids, self.frame_index)
+        flags = self.region_flag[index]
+        points = self.region_pos[index] + reference_origin(self.motion_reference).unsqueeze(1)
+        return flags, points * flags.unsqueeze(-1), self.region_normal[index]
 
     @property
     def ref_contact_age(self) -> torch.Tensor:

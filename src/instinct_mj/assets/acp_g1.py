@@ -23,6 +23,7 @@ import os
 
 import mujoco
 
+
 __file_dir__ = os.path.dirname(os.path.realpath(__file__))
 
 ACP_G1_XML: str = os.path.join(__file_dir__, "resources/acp_g1/g1_29dof.xml")
@@ -266,7 +267,8 @@ def _simplify_collision(spec: mujoco.MjSpec, bodies: tuple[str, ...] = SIMPLIFIE
             geom.rgba[:] = rgba
 
 
-def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = True, *, articulated_wrists: bool = False) -> mujoco.MjSpec:
+def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = True, *, articulated_wrists: bool = False,
+                    grippers: bool = False, gripper_width: float | None = None, gripper_model: str = "panda") -> mujoco.MjSpec:
     """The playground G1 without mocap target, sensors and motors; the pelvis (root) at a standing pose with identity orientation (the
     file spawns it prone).
 
@@ -309,6 +311,16 @@ def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = T
                     actfrclimited=mujoco.mjtLimited.mjLIMITED_TRUE,
                     armature=ACP_G1_WRIST_ARMATURE[axis],
                 )
+    if gripper_model == "arx_x5":
+        from .acp_gripper import add_arx_grippers
+
+        add_arx_grippers(spec, gripper_width)
+    elif gripper_model != "panda":
+        raise ValueError(f"Unknown gripper_model {gripper_model!r}")
+    elif grippers or gripper_width is not None:
+        from .acp_gripper import add_grippers
+
+        add_grippers(spec, gripper_width)
     # Self-collision on by default (the ACP authors: only the self-collision *termination* is off; no term of the task counts robot-robot
     # contacts, the contact sensors and the reset penetration check match the terrain only): every robot collision geom is contype 1 /
     # conaffinity 1, MuJoCo still filters parent-child pairs. ``self_collision=False``: contype 2 / conaffinity 1 never matches between two
@@ -319,11 +331,13 @@ def get_acp_g1_spec(simplified_collision: bool = False, self_collision: bool = T
     return spec
 
 
-def write_acp_g1_mjcf(simplified_collision: bool = False, *, articulated_wrists: bool = False) -> str:
+def write_acp_g1_mjcf(simplified_collision: bool = False, *, articulated_wrists: bool = False,
+                    grippers: bool = False, gripper_width: float | None = None, gripper_model: str = "panda") -> str:
     """The stripped model as a flat MJCF file (``~/.cache/instinct_mj``, content-addressed) for the kinematics of the motion reference
     (``robot_model_path``: no default classes, absolute mesh directory). Collision geoms do not affect the forward kinematics, so the
     default (meshes) file is also valid for the simplified model."""
-    spec = get_acp_g1_spec(simplified_collision=simplified_collision, articulated_wrists=articulated_wrists)
+    spec = get_acp_g1_spec(simplified_collision=simplified_collision, articulated_wrists=articulated_wrists,
+                           grippers=grippers, gripper_width=gripper_width, gripper_model=gripper_model)
     spec.meshdir = ACP_G1_MESHES_DIR
     xml = spec.to_xml()
     cache = os.path.expanduser("~/.cache/instinct_mj")

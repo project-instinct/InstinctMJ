@@ -38,7 +38,12 @@ def _fmt(arr) -> str:
     return " ".join(f"{float(x):.10g}" for x in arr)
 
 
-def export_acp_spec(out_dir: Path, articulated_wrists: bool = False) -> tuple[Path, Path]:
+def export_acp_spec(
+    out_dir: Path,
+    articulated_wrists: bool = False,
+    gripper_model: str = "panda",
+    gripper_width: float | None = None,
+) -> tuple[Path, Path]:
     """Export ACP's simplified-collision G1 MJCF + exact PD/joint/contact metadata into ``out_dir``."""
     import re
 
@@ -47,7 +52,17 @@ def export_acp_spec(out_dir: Path, articulated_wrists: bool = False) -> tuple[Pa
     from instinct_mj.tasks.acp.config.g1.acp_tracking_cfg import acp_g1_actuator_cfgs, acp_g1_wrist_actuator_cfgs
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    src_xml = Path(write_acp_g1_mjcf(simplified_collision=True, articulated_wrists=articulated_wrists))
+    use_grippers = gripper_width is not None or gripper_model == "arx_x5"
+    gw = gripper_width if gripper_width is not None else (0.034 if gripper_model == "arx_x5" else None)
+    src_xml = Path(
+        write_acp_g1_mjcf(
+            simplified_collision=True,
+            articulated_wrists=articulated_wrists,
+            grippers=use_grippers,
+            gripper_model=gripper_model,
+            gripper_width=gw,
+        )
+    )
     m0 = mujoco.MjModel.from_xml_path(str(src_xml))
 
     act_cfgs = list(acp_g1_actuator_cfgs) + (list(acp_g1_wrist_actuator_cfgs) if articulated_wrists else [])
@@ -79,12 +94,17 @@ def export_acp_spec(out_dir: Path, articulated_wrists: bool = False) -> tuple[Pa
         )
 
     tag = "29dof" if articulated_wrists else "23dof"
+    if use_grippers:
+        tag = f"{tag}_{gripper_model}"
     params_path = out_dir / f"acp_g1_{tag}_params.json"
     params_path.write_text(
         json.dumps(
             {
                 "src_xml": str(src_xml),
                 "articulated_wrists": bool(articulated_wrists),
+                "gripper_model": gripper_model if use_grippers else "none",
+                "gripper_width": gw,
+                "tag": tag,
                 "contact_links": list(CONTACT_LINKS),
                 "joints": joints,
             },
@@ -178,7 +198,7 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
 
     moving = [b for b in range(1, m0.nbody) if m0.body_jntnum[b] > 0]
     b_to_el = {0: wb}
-    col_geoms: list[tuple[str, str, np.ndarray]] = []
+    col_geoms: list[tuple[str, str, np.ndarray, np.ndarray, np.ndarray]] = []
     foot_geom_names: set[str] = set()
     jnt_order: list[str] = []
 
@@ -248,7 +268,7 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
                 contype="0",
                 conaffinity="0",
             )
-            col_geoms.append((gname, orig_bname, m0.geom_friction[g]))
+            col_geoms.append((gname, orig_bname, m0.geom_friction[g], m0.geom_solref[g], m0.geom_solimp[g]))
             if "ankle_roll" in orig_bname:
                 foot_geom_names.add(gname)
 
@@ -256,7 +276,7 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
     # Pass all collision pairs as runtime-friction-controlled pairs so feet, knees, hands, pelvis all receive per-env DR friction.
     foot_pair_ids: list[int] = list(range(len(col_geoms)))
     pair_source_bodies: list[str] = []
-    for pid, (gname, orig_bname, fric) in enumerate(col_geoms):
+    for pid, (gname, orig_bname, fric, solref, solimp) in enumerate(col_geoms):
         mu = float(fric[0])
         ET.SubElement(
             contact_el,
@@ -265,9 +285,9 @@ def generate_nabla_mjcf(params_json: Path, out_xml: Path) -> tuple[Path, list[in
             geom1="floor",
             geom2=gname,
             condim="3",
-            friction=f"{mu:.10g} {mu:.10g} 0.005 0.0001 0.0001",
-            solref="0.02 1.0",
-            solimp="0.9 0.95 0.001 0.5 2",
+            friction=f"{mu:.10g} {mu:.10g} {float(fric[1]):.10g} {float(fric[2]):.10g} {float(fric[2]):.10g}",
+            solref=_fmt(solref),
+            solimp=_fmt(solimp),
         )
         pair_source_bodies.append(orig_bname)
 
@@ -309,7 +329,7 @@ def build_artifact(
     from nablaengine.terrain import TerrainConfig
 
     params = json.loads(params_json.read_text())
-    tag = "29dof" if params.get("articulated_wrists", False) else "23dof"
+    tag = params.get("tag") or ("29dof" if params.get("articulated_wrists", False) else "23dof")
     out_xml = out_dir / f"acp_g1_{tag}_nabla.xml"
     _, foot_pair_ids, pair_source_bodies = generate_nabla_mjcf(params_json, out_xml)
 
@@ -335,7 +355,14 @@ def build_artifact(
         else None
     )
 
-    tcfg = TerrainConfig(geoms="body", floor=False, mode="native", cap_points=cap_points, maxcon=max_contacts)
+    has_box_robot_geom = any(int(m.geom_type[g]) == int(mujoco.mjtGeom.mjGEOM_BOX) for g in range(m.ngeom) if m.geom_bodyid[g] > 0)
+    tcfg = TerrainConfig(
+        geoms="body",
+        floor=False,
+        mode="analytic" if has_box_robot_geom else "native",
+        cap_points=cap_points,
+        maxcon=max_contacts,
+    )
     art = torch_ffi.build(
         arch,
         model=m,
@@ -386,6 +413,8 @@ def main() -> None:
     p.add_argument("--build", action="store_true", help="Build NablaEngine MJCF + CUDA artifact.")
     p.add_argument("--out-dir", type=Path, default=Path.home() / ".cache/instinct_mj/acp_nabla")
     p.add_argument("--articulated-wrists", action="store_true", default=os.environ.get("ACP_ARTICULATED_WRISTS") == "1")
+    p.add_argument("--gripper-model", choices=("panda", "arx_x5"), default="panda")
+    p.add_argument("--gripper-width", type=float, default=None)
     p.add_argument("--arch", default=os.environ.get("NABLA_ARCH", "sm_86"))
     p.add_argument("--max-contacts", type=int, default=64)
     p.add_argument("--max-rows", type=int, default=320)
@@ -393,9 +422,16 @@ def main() -> None:
     p.add_argument("--no-contact-grad", action="store_true", help="Disable differentiable contact forces VJP.")
     args = p.parse_args()
     tag = "29dof" if args.articulated_wrists else "23dof"
+    if args.gripper_width is not None or args.gripper_model == "arx_x5":
+        tag = f"{tag}_{args.gripper_model}"
     params_json = args.out_dir / f"acp_g1_{tag}_params.json"
     if args.export_spec:
-        export_acp_spec(args.out_dir, articulated_wrists=args.articulated_wrists)
+        export_acp_spec(
+            args.out_dir,
+            articulated_wrists=args.articulated_wrists,
+            gripper_model=args.gripper_model,
+            gripper_width=args.gripper_width,
+        )
     if args.build:
         build_artifact(
             params_json,
