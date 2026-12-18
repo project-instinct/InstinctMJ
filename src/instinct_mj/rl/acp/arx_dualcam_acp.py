@@ -459,9 +459,17 @@ class DualCamAttentionContactPlanner(nn.Module):
         query = gamma.unsqueeze(0) * s.unsqueeze(1) + beta.unsqueeze(0)
         att, alpha = self.attn(query, scene_feat, scene_feat, need_weights=True, average_attn_weights=True)
 
-        base_pos = torch.bmm(alpha, pts_348)
+        # Official ACP top-k local attention decoding (rl/acp/planner.py): avoids far-away background tail leakage!
+        top_a, top_i = alpha.topk(4, dim=-1)  # (B, 13, 4)
+        w_top = torch.softmax(torch.log(top_a.clamp(min=1e-12)), dim=-1)
+        pts_top = torch.gather(
+            pts_348.unsqueeze(1).expand(-1, NUM_REGIONS, -1, -1),
+            2,
+            top_i.unsqueeze(-1).expand(-1, -1, -1, 3),
+        )
+        base_pos = (w_top.unsqueeze(-1) * pts_top).sum(dim=2)
         head_out = self.region_head(torch.cat([att, pooled.unsqueeze(1).expand(-1, NUM_REGIONS, -1)], dim=-1))
-        pos_b = base_pos + 0.20 * torch.tanh(head_out[..., :3])
+        pos_b = base_pos + 0.15 * torch.tanh(head_out[..., :3])
         active_logit = head_out[..., 3]
         valid_logit = head_out[..., 4]
         dt = torch.sigmoid(head_out[..., 5])
@@ -483,8 +491,10 @@ class DualCamAttentionContactPlanner(nn.Module):
 
     def pack_outputs(self, out: dict[str, torch.Tensor], obj_goal: torch.Tensor):
         B = out["pos_b"].shape[0]
-        valid = (torch.sigmoid(out["valid_logit"]) > 0.5).unsqueeze(-1)
-        pos = torch.where(valid, out["pos_b"], torch.zeros_like(out["pos_b"]))
+        # Continuous soft validity gate (0 below 0.25, 1 above 0.75) — eliminates hard step-function 0/1 flips!
+        valid_prob = torch.sigmoid(out["valid_logit"])
+        soft_gate = ((valid_prob - 0.25) * 2.0).clamp(0.0, 1.0).unsqueeze(-1)
+        pos = soft_gate * out["pos_b"]
         active = torch.sigmoid(out["active_logit"])
         plan_cond = torch.cat([pos.reshape(B, -1), active, out["dt"], out["grip_cmd"]], dim=-1)
         pred_obj_obs = torch.cat([out["pred_obj_state"], obj_goal], dim=-1)
@@ -631,12 +641,19 @@ def assemble_dualcam_obs(
     down_stack = torch.stack([d_dn, down_hist[:, DEPTH_HIST_TAPS[1]], down_hist[:, DEPTH_HIST_TAPS[2]]], dim=1)
 
     cond_in, obj_in = ref_cond, obj_obs_gt
+    plan_pos_w = None
+    plan_valid = None
     if planner is not None and (eta_obs > 0.0 or use_planner_mask is not None):
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=qpos.is_cuda):
             p_out = planner(p_flat.detach(), task_goal.detach(), fwd_stack, p_fw, down_stack, p_dn)
             plan_cond, pred_obj_obs = planner.pack_outputs(p_out, obj_goal.detach())
         plan_cond = plan_cond.float()
         pred_obj_obs = pred_obj_obs.float()
+        # Official ACP world-anchored planned contact targets for `track_planned_contact` reward
+        Ry = yaw_mat(R.detach())
+        plan_pos_b9 = p_out["pos_b"][:, :9].float()
+        plan_pos_w = p.detach().unsqueeze(1) + mv(Ry.unsqueeze(1), plan_pos_b9)
+        plan_valid = (torch.sigmoid(p_out["valid_logit"][:, :9].float()) > 0.5).float()
         if use_planner_mask is None:
             if eta_obs >= 1.0:
                 cond_in, obj_in = plan_cond, pred_obj_obs
@@ -696,6 +713,8 @@ def assemble_dualcam_obs(
         "tgt_active": tgt_active,
         "tgt_dt": tgt_dt,
         "tgt_grip": tgt_grip,
+        "plan_pos_w": plan_pos_w,
+        "plan_valid": plan_valid,
     }
     return vec_obs, down_stack, critic_obs, pack
 
@@ -716,6 +735,7 @@ class DualCamConfig:
     s2_pretrain_collect_steps: int = 40
     s2_pretrain_steps: int = 1500
     s2_iters: int = 4000
+    s2_eta_start: float = 0.0
     s2_eta_warmup_iters: int = 1500
     action_scale: float = 0.25
     action_noise: float = 0.04
@@ -956,6 +976,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     w_env = torch.zeros_like(v_env)
     lk_env = ds.locked[frame_env].clone()
     a_prev_env = torch.zeros((N, ACT_DIM), dtype=torch.float32, device=device)
+    a_prev2_env = torch.zeros((N, ACT_DIM), dtype=torch.float32, device=device)
     hist_env = helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1).expand(N, PROPRIO_HIST, -1).clone()
     dn0, _, fw0, _ = cam.render_both(q_env, noise_scale=cfg.obs_noise_scale)
     dhist_env = dn0.unsqueeze(1).expand(N, DEPTH_HIST_LEN, -1, -1).clone()
@@ -970,6 +991,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     buf_dhist = torch.zeros((buf_cap, N, DEPTH_HIST_LEN, DOWN_H, DOWN_W), dtype=torch.float16, device=device)
     buf_fhist = None  # Allocated only in Stage 2 to save VRAM during Stage 1!
     buf_ap = torch.zeros((buf_cap, N, ACT_DIM), dtype=torch.float32, device=device)
+    buf_ap2 = torch.zeros((buf_cap, N, ACT_DIM), dtype=torch.float32, device=device)
     buf_f = torch.zeros((buf_cap, N), dtype=torch.long, device=device)
     buf_pw = torch.zeros((buf_cap, N, com_words), dtype=torch.float32, device=device)
     buf_fr = torch.zeros((buf_cap, N), dtype=torch.float32, device=device)
@@ -989,6 +1011,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         w_env[ids] = 0.0
         lk_env[ids] = ds.locked[f_new]
         a_prev_env[ids] = 0.0
+        a_prev2_env[ids] = 0.0
         pw_n, fr_n, bs_n = sample_dr(m)
         pw_env[ids] = pw_n
         fric_env[ids] = fr_n
@@ -1007,7 +1030,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         return cfg.v_max * torch.tanh(v / cfg.v_max)
 
     def _run_phase(phase_stage: int, total_iters: int) -> Path:
-        nonlocal buf_ptr, buf_len, buf_fhist, q_env, v_env, w_env, lk_env, frame_env, a_prev_env, hist_env, dhist_env, fhist_env, ep_len_env
+        nonlocal buf_ptr, buf_len, buf_fhist, q_env, v_env, w_env, lk_env, frame_env, a_prev_env, a_prev2_env, hist_env, dhist_env, fhist_env, ep_len_env
 
         # Actor optimizer includes BOTH Camera 1 encoder (down_enc) AND actor MLP!
         actor_params = list(ac.down_enc.parameters()) + list(ac.actor.parameters())
@@ -1059,6 +1082,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     _, _, failed, _ = helper.compute_reward_and_done(
                         q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end)
                     )
+                    a_prev2_env = a_prev_env
                     a_prev_env = a_exec
                     hist_env = torch.cat([hist_env[:, 1:], helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1)], dim=1)
                     done = failed | timeout
@@ -1103,7 +1127,10 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it_now / total_iters))
 
         for it in range(1, total_iters + 1):
-            eta_obs = 0.0 if phase_stage == 1 else min(1.0, float(it) / max(1.0, float(cfg.s2_eta_warmup_iters)))
+            if phase_stage == 1:
+                eta_obs = 0.0
+            else:
+                eta_obs = min(1.0, cfg.s2_eta_start + (1.0 - cfg.s2_eta_start) * float(it) / max(1.0, float(cfg.s2_eta_warmup_iters)))
             active_planner = planner if phase_stage == 2 else None
 
             # 1. Collection
@@ -1116,6 +1143,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 if phase_stage == 2 and buf_fhist is not None:
                     buf_fhist[buf_ptr].copy_(fhist_env.half())
                 buf_ap[buf_ptr].copy_(a_prev_env)
+                buf_ap2[buf_ptr].copy_(a_prev2_env)
                 buf_f[buf_ptr].copy_(frame_env)
                 buf_pw[buf_ptr].copy_(pw_env)
                 buf_fr[buf_ptr].copy_(fric_env)
@@ -1164,6 +1192,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end),
                     term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
                 )
+                a_prev2_env = a_prev_env
                 a_prev_env = a_exec
                 hist_env = torch.cat([hist_env[:, 1:], helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1)], dim=1)
                 done = failed | timeout
@@ -1207,6 +1236,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             dhist_b = buf_dhist[s_t, s_e].float().clone()
             fhist_b = buf_fhist[s_t, s_e].float().clone() if (phase_stage == 2 and buf_fhist is not None) else None
             a_prev_b = buf_ap[s_t, s_e].clone()
+            a_prev2_b = buf_ap2[s_t, s_e].clone()
+            bv_prev_b = None
             f_b = buf_f[s_t, s_e].clone()
             pw_b = buf_pw[s_t, s_e].clone()
             fric_b = buf_fr[s_t, s_e].clone()
@@ -1219,7 +1250,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 p_.requires_grad_(False)
             delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
             vec_list, dstack_list, scan_gt_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
-            met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "e_pelvis_mm": 0.0,
+            met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
                        "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
             cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0}
 
@@ -1259,9 +1290,15 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 rew_t, dsoft_t, _, met_t = helper.compute_reward_and_done(
                     q_b, v_b, lk_b, a_t, a_prev_b, f_next,
                     term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
+                    a_prev2=a_prev2_b, bv_prev=bv_prev_b,
+                    planned_targets_w=pack_t["plan_pos_w"], planned_mask=pack_t["plan_valid"],
+                    eta_rew=eta_obs if phase_stage == 2 else 0.0,
+                    action_scale=cfg.action_scale,
                 )
+                bv_prev_b = met_t["bv_live"]
                 rew_list.append(rew_t)
                 dsoft_list.append(dsoft_t)
+                a_prev2_b = a_prev_b
                 a_prev_b = a_t
                 hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
                 f_b = f_next
@@ -1270,6 +1307,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     met_acc["r_robot"] += float(met_t["r_robot"].mean().item())
                     met_acc["r_obj"] += float(met_t["r_obj"].mean().item())
                     met_acc["r_grip"] += float(met_t["r_grip"].mean().item())
+                    met_acc["da_rms"] += float(met_t["da_rms"].mean().item())
                     met_acc["e_pelvis_mm"] += float(met_t["e_pelvis_mm"].mean().item())
                     if met_t["m_blk"].sum() > 0:
                         met_acc["e_blk_cm"] += float((met_t["e_blk_cm"] * met_t["m_blk"]).sum().item())
@@ -1380,7 +1418,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 pstr = f" | eta={eta_obs:.2f} pl_pos={pmet['pos_cm']:.1f}cm pl_obj={pmet['obj_l1']:.3f}" if pmet else ""
                 print(
                     f"[DUAL-S{phase_stage}] it={it:5d}/{total_iters} ({its:.2f} it/s) | "
-                    f"J={J.mean().item():6.2f} surv={cT.mean().item():.3f} | "
+                    f"J={J.mean().item():6.2f} surv={cT.mean().item():.3f} da={met_acc['da_rms']/HZ:.3f} | "
                     f"pelv={met_acc['e_pelvis_mm']/HZ:4.1f}mm blk={blk_cm:4.1f}cm brg={brg_cm:4.1f}cm door={door_deg:4.1f}deg hdl={hdl_deg:4.1f}deg | "
                     f"ep={ep_l:5.1f} fail={ep_f:.2f} vl={v_loss_val:.3f}{pstr}",
                     flush=True,
@@ -1471,6 +1509,7 @@ def main() -> None:
     p.add_argument("--s2-pretrain-collect-steps", type=int, default=40)
     p.add_argument("--s2-pretrain-steps", type=int, default=1500)
     p.add_argument("--s2-iters", type=int, default=4000)
+    p.add_argument("--s2-eta-start", type=float, default=0.0)
     p.add_argument("--s2-eta-warmup-iters", type=int, default=1500)
     p.add_argument("--eval-interval", type=int, default=500)
     p.add_argument("--save-interval", type=int, default=500)
@@ -1491,6 +1530,7 @@ def main() -> None:
         s2_pretrain_collect_steps=args.s2_pretrain_collect_steps,
         s2_pretrain_steps=args.s2_pretrain_steps,
         s2_iters=args.s2_iters,
+        s2_eta_start=args.s2_eta_start,
         s2_eta_warmup_iters=args.s2_eta_warmup_iters,
         eval_interval=args.eval_interval,
         save_interval=args.save_interval,

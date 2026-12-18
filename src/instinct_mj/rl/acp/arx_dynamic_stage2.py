@@ -452,6 +452,9 @@ class GenericArxEnvHelper:
 
         self.phys_table = torch.tensor(OBJ_PHYS_TABLE, dtype=torch.float32, device=self.device)  # (3, 8)
         self.box14_local = torch.tensor(_BOX_14_LOCAL, dtype=torch.float32, device=self.device)  # (14, 3)
+        self.nom_kp = torch.tensor(meta["nominal_kp"][:29], dtype=torch.float32, device=self.device)
+        self.nom_kv = torch.tensor(meta["nominal_kv"][:29], dtype=torch.float32, device=self.device)
+        self.dof_vel_limit = 20.0
         self.dt = 0.02
 
     def action_to_ctrl(
@@ -839,6 +842,12 @@ class GenericArxEnvHelper:
         frame_idx: torch.Tensor,
         term_penalty_w: float = 0.5,
         soft_term_softness: float = 0.05,
+        a_prev2: torch.Tensor | None = None,
+        bv_prev: torch.Tensor | None = None,
+        planned_targets_w: torch.Tensor | None = None,
+        planned_mask: torch.Tensor | None = None,
+        eta_rew: float = 0.0,
+        action_scale: float = 0.25,
     ):
         ds = self.ds
         q_ref = ds.qpos[frame_idx]
@@ -922,11 +931,41 @@ class GenericArxEnvHelper:
         )
         r_obj = r_blk + r_brg + r_door
 
-        da_robot = ((a[:, :29] - a_prev[:, :29]) ** 2).mean(-1)
-        da_grip = ((a[:, 29:31] - a_prev[:, 29:31]) ** 2).mean(-1)
-        r_act_rate = -0.05 * da_robot - 0.02 * da_grip
+        # Official ACP + NablaMimic Table 3 smoothness & contact-acceleration regularization:
+        #   action_rate (-0.10 * sum), action_rate_2nd (-0.05 * sum), joint_torque (-1e-5 * sum),
+        #   dof_vel_limits (-1.0), contact_acc (-0.01 * sum |dv_b/dt|), plus Stage 2 track_planned_contact (+1.5 * eta_rew).
+        da_robot_sum = ((a[:, :29] - a_prev[:, :29]) ** 2).sum(-1)
+        da_grip_sum = ((a[:, 29:31] - a_prev[:, 29:31]) ** 2).sum(-1)
+        r_act_rate = -0.10 * da_robot_sum - 0.05 * da_grip_sum
+
+        if a_prev2 is not None:
+            dda_robot_sum = ((a[:, :29] - 2.0 * a_prev[:, :29] + a_prev2[:, :29]) ** 2).sum(-1)
+            r_act_rate2 = -0.05 * dda_robot_sum
+        else:
+            r_act_rate2 = torch.zeros_like(r_act_rate)
+
+        q_tgt = self.ds.default_q.unsqueeze(0) + action_scale * a[:, :29]
+        tau = self.nom_kp.unsqueeze(0) * (q_tgt - q_j) - self.nom_kv.unsqueeze(0) * qd_j
+        r_torque = -1e-5 * (tau ** 2).sum(-1)
+        r_vel_lim = -1.0 * torch.relu(qd_j.abs() - 0.9 * self.dof_vel_limit).clamp(max=1.0).sum(-1)
+
+        if bv_prev is not None:
+            acc_b = (bv - bv_prev) / self.dt
+            c_acc = torch.sqrt((acc_b ** 2).sum(-1) + 1e-4).sum(-1).clamp(max=500.0)
+            r_contact_acc = -0.01 * c_acc
+        else:
+            r_contact_acc = torch.zeros_like(r_act_rate)
+
+        if planned_targets_w is not None and planned_mask is not None and eta_rew > 0.0:
+            m9 = planned_mask * rf_now[:, :9].float()
+            has_m9 = (m9.sum(-1) > 0.5).float()
+            e_plan = (((bp - planned_targets_w) ** 2).sum(-1) * m9).sum(-1)
+            r_planned = 1.5 * eta_rew * has_m9 * torch.exp(-e_plan / ((0.25**2) * m9.sum(-1).clamp(min=1.0)))
+        else:
+            r_planned = torch.zeros_like(r_act_rate)
+
         lim_viol = (torch.relu(self.ds.jnt_lo - q_j) + torch.relu(q_j - self.ds.jnt_hi)).sum(-1)
-        r_limits = -1.5 * lim_viol
+        r_limits = -10.0 * lim_viol.clamp(max=30.0)
 
         e_z = (p[:, 2] - p_ref[:, 2]).abs()
         e_xy = torch.linalg.norm(p[:, :2] - p_ref[:, :2], dim=-1)
@@ -954,8 +993,8 @@ class GenericArxEnvHelper:
         r_term_pen = -term_penalty_w * pen
 
         rew = self.dt * (
-            r_base_pos + r_base_ori + r_q + r_qd + r_body_pos + r_body_ori + r_grasp + r_grip + r_obj
-            + r_act_rate + r_limits + r_term_pen
+            r_base_pos + r_base_ori + r_q + r_qd + r_body_pos + r_body_ori + r_grasp + r_grip + r_obj + r_planned
+            + r_act_rate + r_act_rate2 + r_torque + r_vel_lim + r_contact_acc + r_limits + r_term_pen
         )
 
         max_ratio = torch.stack(
@@ -970,6 +1009,8 @@ class GenericArxEnvHelper:
             "r_robot": (r_base_pos + r_base_ori + r_q + r_body_pos + r_grasp).detach(),
             "r_obj": r_obj.detach(),
             "r_grip": r_grip.detach(),
+            "da_rms": torch.sqrt((da_robot_sum / 29.0) + 1e-10).detach(),
+            "bv_live": bv,
             "e_pelvis_mm": (torch.sqrt(e_base_pos + 1e-10) * 1000.0).detach(),
             "e_blk_cm": (torch.sqrt(e_blk_pos + 1e-10) * 100.0).detach(),
             "e_brg_cm": (torch.sqrt(e_brg_pos + 1e-10) * 100.0).detach(),
