@@ -49,7 +49,8 @@ def render_clips(
     helper = ArxDynamicEnvHelper(ds, meta, device=device)
 
     ac = ActorCritic().to(device)
-    ac.load_state_dict(ck["ac"])
+    state_key = "ac_ema" if ("ac_ema" in ck and "best_tag" not in ck) else "ac"
+    ac.load_state_dict(ck[state_key])
     ac.eval()
 
     m = make_eval_mj_model(dt=float(meta["timestep"]))

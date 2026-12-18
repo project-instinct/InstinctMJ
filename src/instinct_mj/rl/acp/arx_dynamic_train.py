@@ -53,12 +53,12 @@ ACT_DIM = ACT_ROBOT_DIM + ACT_GRIP_DIM  # 31
 PROPRIO_HIST = 5
 PROPRIO_STEP_DIM = 3 + 3 + 29 + 2 + 29 + 2 + ACT_DIM  # 99
 SCAN_DIM = 63
-CONTACT_TGT_DIM = 13 * 3  # 39 (9 ACP bodies + 4 gripper inner/outer regions)
+CONTACT_TGT_DIM = 13 * 3 + 13 + 13  # 65 (13 next-onset pos + 13 active_now flags + 13 dt_to_next)
 GOAL_DIM = 3
 OBJ_OBS_DIM = 3 + 3 + 6 + 6 + 5 + 9  # 32
-ACTOR_OBS_DIM = PROPRIO_HIST * PROPRIO_STEP_DIM + SCAN_DIM + CONTACT_TGT_DIM + GOAL_DIM + OBJ_OBS_DIM  # 632
+ACTOR_OBS_DIM = PROPRIO_HIST * PROPRIO_STEP_DIM + SCAN_DIM + CONTACT_TGT_DIM + GOAL_DIM + OBJ_OBS_DIM  # 658
 PRIV_EXTRA_DIM = 3 + 29 + 2 + 6 + 6  # 46 (pelvis_lin_vel_b, ref_q_err, ref_grip_err, ref_pelvis_err, ref_obj_err)
-CRITIC_OBS_DIM = ACTOR_OBS_DIM + PRIV_EXTRA_DIM  # 678
+CRITIC_OBS_DIM = ACTOR_OBS_DIM + PRIV_EXTRA_DIM  # 704
 
 PELVIS_LINK_IDX = 2  # in CONTACT_LINKS: [l_knee, r_knee, pelvis, l_foot, r_foot, l_elbow, r_elbow, l_hand, r_hand]
 LEFT_FOOT_IDX = 3
@@ -160,10 +160,12 @@ class TrainConfig:
     pods_batch: int = 4096
     pods_lr: float = 6e-4
     pods_step_rms: float = 0.03
-    pods_step_floor: float = 0.25
-    pods_decay_iters: int = 8000
+    pods_step_floor: float = 0.08
+    pods_decay_iters: int = 10000
     pods_clip: float = 3.0
     pods_max_rad: float = 0.15
+    actor_ema: float = 0.005
+    norm_freeze_iter: int = 1500
     # Critic
     critic_lr: float = 1e-3
     critic_steps: int = 4
@@ -370,12 +372,14 @@ class ArxDynamicEnvHelper:
         # 2. Local 9x7 static heightmap
         scan = self.hmap.sample(p, yaw)
 
-        # 3. Next 13-region contact targets in pelvis yaw frame
+        # 3. TRUE ACP next-onset 13-region contact targets + active_now flags + dt_to_next
         ntgt_w = ds.next_target_w[frame_idx]  # (B, 13, 3)
         nval = ds.next_target_valid[frame_idx]  # (B, 13)
         ntgt_b = mv(RyT.unsqueeze(1), ntgt_w - p.unsqueeze(1))
         ntgt_b = torch.where(nval.unsqueeze(-1), ntgt_b, torch.zeros_like(ntgt_b))
-        ct_flat = ntgt_b.reshape(B, -1)
+        rflag_now = ds.region_flag[frame_idx].float()  # (B, 13)
+        ndt_now = ds.next_target_dt[frame_idx]  # (B, 13)
+        ct_flat = torch.cat([ntgt_b.reshape(B, -1), rflag_now, ndt_now], dim=-1)  # (B, 65)
 
         # 4. Goal command (lookahead pelvis XY + delta yaw)
         g_pos_w = ds.goal_pos_w[frame_idx]
@@ -411,7 +415,17 @@ class ArxDynamicEnvHelper:
         ref_obj_pos_b = mv(RyT, p_obj_ref - p)  # (B, 3)
         ref_obj_dyaw = _wrap_pi(_heading(R_obj_ref) - yaw)
         fq_ref = q_ref_l[:, self.finger_q_idx]
-        ref_grip = torch.stack([fq_ref[:, 0] + fq_ref[:, 1], fq_ref[:, 2] + fq_ref[:, 3]], dim=-1)  # (B, 2)
+        # Pre-clamp target command when inner gripper pad is in contact at lookahead (generates full clamping force!)
+        rf_look = ds.region_flag[f_look]
+        l_in_l = rf_look[:, 9].float()
+        r_in_l = rf_look[:, 11].float()
+        ref_grip = torch.stack(
+            [
+                (fq_ref[:, 0] + fq_ref[:, 1] - 0.020 * l_in_l).clamp(0.0, 0.088),
+                (fq_ref[:, 2] + fq_ref[:, 3] - 0.020 * r_in_l).clamp(0.0, 0.088),
+            ],
+            dim=-1,
+        )  # (B, 2)
         obj_tgt = torch.cat(
             [
                 ref_obj_pos_b,
@@ -426,7 +440,8 @@ class ArxDynamicEnvHelper:
 
         if noise_scale > 0.0:
             scan = scan + (2.0 * torch.rand_like(scan) - 1.0) * (0.04 * noise_scale)
-            ct_flat = ct_flat + (2.0 * torch.rand_like(ct_flat) - 1.0) * (0.03 * noise_scale)
+            ntgt_b = ntgt_b + (2.0 * torch.rand_like(ntgt_b) - 1.0) * (0.03 * noise_scale)
+            ct_flat = torch.cat([ntgt_b.reshape(B, -1), rflag_now, ndt_now], dim=-1)
             g_cmd = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.05 * noise_scale)
             obj_pos_b = obj_pos_b + (2.0 * torch.rand_like(obj_pos_b) - 1.0) * (0.015 * noise_scale)
 
@@ -515,13 +530,27 @@ class ArxDynamicEnvHelper:
         e_grasp = ((l_grasp - l_grasp_ref) ** 2).sum(-1) + ((r_grasp - r_grasp_ref) ** 2).sum(-1)
         r_grasp = 2.0 * torch.exp(-e_grasp / (0.10**2))
 
-        # 2. Motorized ARX X5 gripper aperture tracking
+        # 2. Motorized ARX X5 gripper aperture & clamping-force tracking
+        #    When inner pad is grasping (left_inner=9, right_inner=11): never penalize closing tighter than
+        #    measured gap q_ref (e.g. 52mm plank needs u_grip~32mm to generate 10N normal force!); reward
+        #    commanding u_grip near (q_ref - 20mm) so real clamping friction holds the plank/handle firmly!
         fq = qpos[:, self.finger_q_idx]
         fq_ref = q_ref[:, self.finger_q_idx]
         ap_l, ap_r = fq[:, 0] + fq[:, 1], fq[:, 2] + fq[:, 3]
         ap_l_ref, ap_r_ref = fq_ref[:, 0] + fq_ref[:, 1], fq_ref[:, 2] + fq_ref[:, 3]
-        e_grip = (ap_l - ap_l_ref) ** 2 + (ap_r - ap_r_ref) ** 2
-        r_grip = 1.5 * torch.exp(-e_grip / (0.015**2))
+        u_grip = 0.044 * (1.0 + torch.tanh(a[:, 29:31]))  # (B, 2) commanded aperture
+        rf_now = ds.region_flag[frame_idx]
+        l_in = rf_now[:, 9].float()
+        r_in = rf_now[:, 11].float()
+        # Free-space aperture error (symmetric) vs grasping aperture error (one-sided + clamp command target)
+        err_l_free = (ap_l - ap_l_ref) ** 2
+        err_r_free = (ap_r - ap_r_ref) ** 2
+        u_l_clamp_tgt = (ap_l_ref - 0.020).clamp(0.0, 0.088)
+        u_r_clamp_tgt = (ap_r_ref - 0.020).clamp(0.0, 0.088)
+        err_l_grasp = torch.relu(ap_l - ap_l_ref) ** 2 + (u_grip[:, 0] - u_l_clamp_tgt) ** 2
+        err_r_grasp = torch.relu(ap_r - ap_r_ref) ** 2 + (u_grip[:, 1] - u_r_clamp_tgt) ** 2
+        e_grip = (1.0 - l_in) * err_l_free + l_in * err_l_grasp + (1.0 - r_in) * err_r_free + r_in * err_r_grasp
+        r_grip = 1.8 * torch.exp(-e_grip / (0.015**2))
 
         # 3. DYNAMIC MOVABLE OBJECT & DOOR TRACKING (exact differentiable NablaEngine contact gradients!)
         _, _, _, d_q, h_q, p_blk, R_blk, p_brg, R_brg = self.extract_object_kinematics(qpos, qvel, kind)
@@ -567,7 +596,7 @@ class ArxDynamicEnvHelper:
         # Gentle object divergence bound (only fail if block/bridge catastrophically dropped/flung)
         e_obj_pos = m_blk * torch.sqrt(e_blk_pos + 1e-8) + m_brg * torch.sqrt(e_brg_pos + 1e-8)
 
-        h_z, h_xy, h_pg, h_foot, h_obj = 0.35, 0.50, 0.55, 0.38, 0.45
+        h_z, h_xy, h_pg, h_foot, h_obj = 0.35, 0.50, 0.55, 0.42, 0.55
 
         def _huber_quad(x: torch.Tensor) -> torch.Tensor:
             return torch.where(x <= 2.0, x * x, 4.0 * x - 4.0)
@@ -647,8 +676,15 @@ class AdaptiveBinSampler:
 
     @torch.no_grad()
     def sample(self, n: int, start_zero_prob: float = 0.15) -> tuple[torch.Tensor, torch.Tensor]:
-        # Mix 50% uniform + 50% failure-weighted across all bins
-        w = 0.5 / self.num_bins + 0.5 * (self.fail_ema + 0.05) / (self.fail_ema + 0.05).sum()
+        # Clip-balanced uniform base (0.25) + strong failure-weighted focus (0.75) so rare hard
+        # clips like edge_grip lift/place and push_right_2268 receive ample updates!
+        clip_counts = torch.bincount(
+            torch.tensor(self.bin_clip, dtype=torch.long, device=self.device), minlength=self.ds.num_clips
+        ).float().clamp(min=1.0)
+        bin_base = 1.0 / (self.ds.num_clips * clip_counts[torch.tensor(self.bin_clip, dtype=torch.long, device=self.device)])
+        f_w = (self.fail_ema + 0.04) ** 1.5
+        f_w = f_w / f_w.sum()
+        w = 0.25 * bin_base + 0.75 * f_w
         b_idx = torch.multinomial(w, n, replacement=True)
         lo = self.b_start[b_idx]
         hi = self.b_end[b_idx]
@@ -792,6 +828,10 @@ def train(cfg: TrainConfig) -> None:
     sampler = AdaptiveBinSampler(ds, bin_frames=50, device=device)
 
     ac = ActorCritic().to(device)
+    ac_ema = ActorCritic().to(device)
+    ac_ema.load_state_dict(ac.state_dict())
+    for p in ac_ema.parameters():
+        p.requires_grad_(False)
     critic_tgt = ActorCritic().to(device)
     critic_tgt.load_state_dict(ac.state_dict())
     for p in critic_tgt.parameters():
@@ -801,9 +841,11 @@ def train(cfg: TrainConfig) -> None:
     opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr)
 
     start_it = 0
+    best_eval_pct = -1.0
     if cfg.load_checkpoint:
         ck = torch.load(cfg.load_checkpoint, map_location=device, weights_only=False)
         ac.load_state_dict(ck["ac"])
+        ac_ema.load_state_dict(ck.get("ac_ema", ck["ac"]))
         critic_tgt.load_state_dict(ck["ac"])
         if "opt_pods" in ck:
             opt_pods.load_state_dict(ck["opt_pods"])
@@ -929,8 +971,9 @@ def train(cfg: TrainConfig) -> None:
                 obs_c, cobs_c = helper.build_obs(
                     q_env, v_env, lk_env, hist_env, frame_env, noise_scale=cfg.obs_noise_scale
                 )
-                ac.actor_norm.update(obs_c)
-                ac.critic_norm.update(cobs_c)
+                if it <= cfg.norm_freeze_iter:
+                    ac.actor_norm.update(obs_c)
+                    ac.critic_norm.update(cobs_c)
                 a_pi = ac.act(obs_c)
                 a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
                 u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
@@ -1074,7 +1117,7 @@ def train(cfg: TrainConfig) -> None:
 
         # NablaMimic PODS target computation (median-clipped + RMS normalized + trust-region bounded)
         step_rms = cfg.pods_step_rms * _pods_cosine(it, cfg.pods_step_floor)
-        pods_lr_now = cfg.pods_lr * _pods_cosine(it, 0.2)
+        pods_lr_now = cfg.pods_lr * _pods_cosine(it, 0.08)
         for pg in opt_pods.param_groups:
             pg["lr"] = pods_lr_now
 
@@ -1150,11 +1193,16 @@ def train(cfg: TrainConfig) -> None:
                 opt_critic.step()
                 v_loss_val = float(loss_v.item())
 
-        # EMA sync critic_tgt
+        # EMA sync critic_tgt & ac_ema
         with torch.no_grad():
             for pt, ps in zip(critic_tgt.parameters(), ac.parameters()):
                 pt.data.mul_(1.0 - cfg.critic_ema).add_(ps.data, alpha=cfg.critic_ema)
             for bt, bs in zip(critic_tgt.buffers(), ac.buffers()):
+                bt.copy_(bs)
+            ema_tau = 1.0 if it <= 50 else cfg.actor_ema
+            for pt, ps in zip(ac_ema.parameters(), ac.parameters()):
+                pt.data.mul_(1.0 - ema_tau).add_(ps.data, alpha=ema_tau)
+            for bt, bs in zip(ac_ema.buffers(), ac.buffers()):
                 bt.copy_(bs)
 
         # ------------------------------------------------------------------
@@ -1185,6 +1233,7 @@ def train(cfg: TrainConfig) -> None:
                     "it": it,
                     "cfg": asdict(cfg),
                     "ac": ac.state_dict(),
+                    "ac_ema": ac_ema.state_dict(),
                     "opt_pods": opt_pods.state_dict(),
                     "opt_critic": opt_critic.state_dict(),
                     "meta_path": str(meta_path),
@@ -1194,9 +1243,18 @@ def train(cfg: TrainConfig) -> None:
             print(f"[SAVE] {ck_path}", flush=True)
 
         if it % cfg.eval_interval == 0 or it == cfg.max_iters:
-            res = evaluate_real_mujoco(ac, helper, ds, meta, action_scale=cfg.action_scale)
-            mean_pct = float(np.mean([r["pct"] for r in res.values()]))
-            print(f"=== REAL MUJOCO EVAL @ it={it} (mean completion: {mean_pct:.1f}%) ===", flush=True)
+            res_raw = evaluate_real_mujoco(ac, helper, ds, meta, action_scale=cfg.action_scale)
+            res_ema = evaluate_real_mujoco(ac_ema, helper, ds, meta, action_scale=cfg.action_scale)
+            pct_raw = float(np.mean([r["pct"] for r in res_raw.values()]))
+            pct_ema = float(np.mean([r["pct"] for r in res_ema.values()]))
+            use_ema = pct_ema >= pct_raw
+            res = res_ema if use_ema else res_raw
+            mean_pct = max(pct_raw, pct_ema)
+            tag = "EMA" if use_ema else "RAW"
+            print(
+                f"=== REAL MUJOCO EVAL @ it={it} ({tag}: {mean_pct:.1f}% | raw={pct_raw:.1f}% ema={pct_ema:.1f}%) ===",
+                flush=True,
+            )
             for cname, r in res.items():
                 extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" else ""
                 print(
@@ -1204,6 +1262,23 @@ def train(cfg: TrainConfig) -> None:
                     f"pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}",
                     flush=True,
                 )
+            if mean_pct > best_eval_pct:
+                best_eval_pct = mean_pct
+                best_path = log_dir / "best_model.pt"
+                torch.save(
+                    {
+                        "it": it,
+                        "best_pct": best_eval_pct,
+                        "best_tag": tag,
+                        "cfg": asdict(cfg),
+                        "ac": ac_ema.state_dict() if use_ema else ac.state_dict(),
+                        "ac_raw": ac.state_dict(),
+                        "ac_ema": ac_ema.state_dict(),
+                        "meta_path": str(meta_path),
+                    },
+                    best_path,
+                )
+                print(f"[BEST] {best_path} ({tag} {best_eval_pct:.1f}%)", flush=True)
 
 
 def main() -> None:

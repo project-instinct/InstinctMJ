@@ -667,11 +667,12 @@ class ArxDynamicDataset:
     # 9 ACP tracked links FK in world coordinates (matching ACPKinematics link order!)
     ref_body_pos: torch.Tensor      # (T, 9, 3) float32
     ref_body_rot: torch.Tensor      # (T, 9, 3, 3) float32
-    # 13-region contact labels & next-contact targets in world coordinates (shifted by tile origin)
+    # 13-region contact labels & TRUE ACP next-onset contact targets in world coordinates
     region_flag: torch.Tensor       # (T, 13) bool
     region_pos_w: torch.Tensor      # (T, 13, 3) float32
-    next_target_w: torch.Tensor     # (T, 13, 3) float32
+    next_target_w: torch.Tensor     # (T, 13, 3) float32 (next distinct contact onset if in stance!)
     next_target_valid: torch.Tensor # (T, 13) bool
+    next_target_dt: torch.Tensor    # (T, 13) float32 in [0, 1] (frames to target / 75)
     # Goal lookahead (0.5 s ahead pelvis pos & yaw in world coordinates)
     goal_pos_w: torch.Tensor        # (T, 3) float32
     goal_yaw: torch.Tensor          # (T,) float32
@@ -715,7 +716,7 @@ def load_arx_dynamic_dataset(
 
     qpos_all, qvel_all, locked_all = [], [], []
     bpos_all, brot_all = [], []
-    rflag_all, rpos_all, ntgt_all, nval_all = [], [], [], []
+    rflag_all, rpos_all, ntgt_all, nval_all, ndt_all = [], [], [], [], []
     gpos_all, gyaw_all = [], []
     f_cid_all, f_orig_all, f_kind_all = [], [], []
 
@@ -782,17 +783,41 @@ def load_arx_dynamic_dataset(
         rpos = np.asarray(cont["region_pos_w"], dtype=np.float32) + origin[None, None, :].astype(np.float32)
         rpos[~rflag] = 0.0
 
-        # Next contact target for each of 13 regions (within next 50 frames = 1.0 s, else current or invalid)
+        # TRUE ACP next-onset contact targets for all 13 regions:
+        #   - If NOT in contact at frame t: target = upcoming contact onset within 75 frames (1.5 s).
+        #   - If IN contact at frame t: look past the current contact segment to the NEXT distinct onset
+        #     within 75 frames (disambiguates left- vs right-foot-first gait like 729 vs 2268!),
+        #     falling back to current contact pos if no further onset exists.
         ntgt = np.zeros((T, 13, 3), dtype=np.float32)
         nval = np.zeros((T, 13), dtype=bool)
+        ndt = np.ones((T, 13), dtype=np.float32)
+        horizon_look = 75
         for r in range(13):
-            nxt_t = -1
-            for t in range(T - 1, -1, -1):
-                if rflag[t, r]:
-                    nxt_t = t
-                if nxt_t >= 0 and (nxt_t - t) <= 75:
-                    ntgt[t, r] = rpos[nxt_t, r]
-                    nval[t, r] = True
+            col = rflag[:, r]
+            # Find segment start indices (False -> True transitions, plus t=0 if True)
+            onsets = np.where(col & np.r_[True, ~col[:-1]])[0]
+            # For each frame t, find the first onset strictly > t (if in contact) or >= t (if not in contact)
+            for t in range(T):
+                if col[t]:
+                    # Find first onset strictly after current segment ends
+                    nxt_cands = onsets[onsets > t]
+                    # Skip if nxt_cands[0] is somehow inside same segment (impossible since onsets are False->True)
+                    if len(nxt_cands) > 0 and (nxt_cands[0] - t) <= horizon_look:
+                        nt = int(nxt_cands[0])
+                        ntgt[t, r] = rpos[nt, r]
+                        nval[t, r] = True
+                        ndt[t, r] = float(nt - t) / float(horizon_look)
+                    else:
+                        ntgt[t, r] = rpos[t, r]
+                        nval[t, r] = True
+                        ndt[t, r] = 0.0
+                else:
+                    nxt_cands = onsets[onsets >= t]
+                    if len(nxt_cands) > 0 and (nxt_cands[0] - t) <= horizon_look:
+                        nt = int(nxt_cands[0])
+                        ntgt[t, r] = rpos[nt, r]
+                        nval[t, r] = True
+                        ndt[t, r] = float(nt - t) / float(horizon_look)
 
         # Lookahead goal (pelvis pos & yaw 0.5 s ahead)
         idx_g = np.minimum(np.arange(T) + lookahead_frames, T - 1)
@@ -815,6 +840,7 @@ def load_arx_dynamic_dataset(
         rpos_all.append(rpos)
         ntgt_all.append(ntgt)
         nval_all.append(nval)
+        ndt_all.append(ndt)
         gpos_all.append(gpos)
         gyaw_all.append(gyaw)
         f_cid_all.append(np.full(T, cid, dtype=np.int64))
@@ -845,6 +871,7 @@ def load_arx_dynamic_dataset(
         region_pos_w=torch.tensor(np.concatenate(rpos_all), dtype=torch.float32, device=dev),
         next_target_w=torch.tensor(np.concatenate(ntgt_all), dtype=torch.float32, device=dev),
         next_target_valid=torch.tensor(np.concatenate(nval_all), dtype=torch.bool, device=dev),
+        next_target_dt=torch.tensor(np.concatenate(ndt_all), dtype=torch.float32, device=dev),
         goal_pos_w=torch.tensor(np.concatenate(gpos_all), dtype=torch.float32, device=dev),
         goal_yaw=torch.tensor(np.concatenate(gyaw_all), dtype=torch.float32, device=dev),
         default_q=torch.tensor(def_q, dtype=torch.float32, device=dev),
