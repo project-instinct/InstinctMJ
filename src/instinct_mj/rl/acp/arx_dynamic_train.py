@@ -111,19 +111,25 @@ class ActorCritic(nn.Module):
         self.critic_norm = RunningNorm(critic_dim)
         self.actor = nn.Sequential(
             nn.Linear(actor_dim, 512),
+            nn.LayerNorm(512),
             nn.ELU(),
             nn.Linear(512, 512),
+            nn.LayerNorm(512),
             nn.ELU(),
             nn.Linear(512, 256),
+            nn.LayerNorm(256),
             nn.ELU(),
             nn.Linear(256, act_dim),
         )
         self.critic = nn.Sequential(
             nn.Linear(critic_dim, 512),
+            nn.LayerNorm(512),
             nn.ELU(),
             nn.Linear(512, 512),
+            nn.LayerNorm(512),
             nn.ELU(),
             nn.Linear(512, 256),
+            nn.LayerNorm(256),
             nn.ELU(),
             nn.Linear(256, 1),
         )
@@ -165,11 +171,13 @@ class TrainConfig:
     pods_clip: float = 3.0
     pods_max_rad: float = 0.15
     actor_ema: float = 0.005
-    norm_freeze_iter: int = 1500
+    norm_freeze_iter: int = 3500
     # Critic
-    critic_lr: float = 1e-3
+    critic_lr: float = 5e-4
     critic_steps: int = 4
-    critic_ema: float = 0.05
+    critic_ema: float = 0.02
+    v_min: float = -20.0
+    v_max: float = 40.0
     term_penalty: float = 0.5
     # DR & noise
     with_dr: bool = True
@@ -973,7 +981,7 @@ def train(cfg: TrainConfig) -> None:
                 )
                 if it <= cfg.norm_freeze_iter:
                     ac.actor_norm.update(obs_c)
-                    ac.critic_norm.update(cobs_c)
+                ac.critic_norm.update(cobs_c)
                 a_pi = ac.act(obs_c)
                 a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
                 u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
@@ -1092,9 +1100,9 @@ def train(cfg: TrainConfig) -> None:
                     met_acc["e_handle_deg"] += float((met_t["e_handle_deg"] * met_t["m_door"]).sum().item())
                     cnt_acc["door"] += float(met_t["m_door"].sum().item())
 
-        # Terminal bootstrap value (differentiable through final state q_b, v_b!)
+        # Terminal bootstrap value (differentiable through final state q_b, v_b; clamped to physical return bounds!)
         _, cobs_H = helper.build_obs(q_b, v_b, lk_b, hist_b, f_b, noise_scale=0.0)
-        v_H = critic_tgt.value(cobs_H)
+        v_H = critic_tgt.value(cobs_H).clamp(cfg.v_min, cfg.v_max)
 
         # Compute discounted return J = sum_t gamma^t * surv_t * rew_t + gamma^H * surv_H * v_H
         J = torch.zeros((B,), dtype=torch.float32, device=device)
@@ -1164,15 +1172,15 @@ def train(cfg: TrainConfig) -> None:
         with torch.no_grad():
             cobs_all = torch.stack(cobs_list, dim=0)  # (H, B, critic_dim)
             rews_det = torch.stack([r.detach() for r in rew_list], dim=0)  # (H, B)
-            # Compute TD(lambda) targets backwards
-            v_all = critic_tgt.value(cobs_all.reshape(-1, CRITIC_OBS_DIM)).view(cfg.horizon, B)
+            # Compute TD(lambda) targets backwards (clamped to physical return bounds to prevent value blowup!)
+            v_all = critic_tgt.value(cobs_all.reshape(-1, CRITIC_OBS_DIM)).view(cfg.horizon, B).clamp(cfg.v_min, cfg.v_max)
             v_next = torch.cat([v_all[1:], v_H.detach().unsqueeze(0)], dim=0)
             not_done = torch.cat([surv_t_all[1:], surv.unsqueeze(0)], dim=0)
             ret = torch.zeros_like(rews_det)
             last_ret = v_H.detach()
             for t in reversed(range(cfg.horizon)):
                 nd = not_done[t]
-                td = rews_det[t] + cfg.gamma * nd * ((1.0 - cfg.lam) * v_next[t] + cfg.lam * last_ret)
+                td = (rews_det[t] + cfg.gamma * nd * ((1.0 - cfg.lam) * v_next[t] + cfg.lam * last_ret)).clamp(cfg.v_min, cfg.v_max)
                 ret[t] = td
                 last_ret = td
 
