@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
 from enum import Enum
+from functools import partial
 from typing import Any
 
 
@@ -31,8 +32,13 @@ def class_to_dict(obj: Any) -> Any:
         return [class_to_dict(value) for value in obj]
     if isinstance(obj, list):
         return [class_to_dict(value) for value in obj]
+    if isinstance(obj, partial):
+        fn = class_to_dict(obj.func)
+        return {"func": fn, "args": class_to_dict(obj.args), "keywords": class_to_dict(obj.keywords)}
     if callable(obj):
-        return f"{obj.__module__}:{obj.__qualname__}"
+        if hasattr(obj, "__qualname__"):
+            return f"{obj.__module__}:{obj.__qualname__}"
+        return repr(obj)
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return obj
     return repr(obj)
