@@ -168,21 +168,22 @@ class ACPStage3MDP(ACPMDP):
         v_xy = pel_v[:, :2]
         speed = torch.sqrt(v_xy.square().sum(-1) + 1e-10)
         toward = (v_xy * d).sum(-1) / dist
-        cap, getup = T.v_max[tile], T.getup[tile]
+        cap, getup, foot = T.v_max[tile], T.getup[tile], T.foot[tile]
         p = self.gp["move2goal"]
         g_xy = self._gate(p["radius"] - dist, tau["dist"], hard)
         g_v = self._gate(toward - p["min_speed"], tau["speed"], hard) * self._gate(cap - speed, tau["speed"], hard)
         sign = torch.sign(dz) if hard else torch.tanh(dz / tau["height"])
         g_rise = self._gate(pel_v[:, 2] * sign - p["z_speed"], tau["speed"], hard)
         g_near = self._gate(p["z_tolerance"] - dz.abs(), tau["height"], hard)
-        g_z = torch.where(getup, 1.0 - (1.0 - g_rise) * (1.0 - g_near), torch.ones_like(g_rise))
+        needs_z = getup | ~foot
+        g_z = torch.where(needs_z, 1.0 - (1.0 - g_rise) * (1.0 - g_near), torch.ones_like(g_rise))
         t = {"move2goal": (1.0 - g_xy) * g_v + g_xy * g_z}
         p = self.gp["standatgoal"]
         g_h = self._gate(p["z_tolerance"] - dz.abs(), tau["height"], hard)
         g_psi = self._gate(p["heading_tolerance"] - dpsi.abs(), tau["angle"], hard)
         g_xy_s = self._gate(p["radius"] - dist, tau["dist"], hard)
         d_foot = 1.0 - contact[:, self.feet].mean(-1)
-        d_tilt = 1.0 - pel_R[:, 2, 2].square()  # vertical component of the projected gravity of the pelvis is -R_zz
+        d_tilt = 0.5 * (1.0 - pel_R[:, 2, 2])  # 0 upright (R_zz=+1), 0.5 horizontal, 1.0 inverted (matches goal.py)
         d_q = (S[4][:, self.act_ids] - self.default_q[self.act_ids]).abs().mean(-1)
         t["standatgoal"] = g_xy_s * g_h * g_psi * torch.exp(-(d_foot + d_tilt + d_q) / 3.0)
         t["flat_orientation"] = tor_R[:, 2, :2].square().sum(-1) * T.foot[tile].float()  # gravity in the torso frame: -R_t[2, :]

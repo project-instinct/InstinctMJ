@@ -247,7 +247,7 @@ def reset_goal_envs(env: ManagerBasedRlEnv, env_ids: torch.Tensor, command_name:
     spawn, face, lying, face_up = term.sample_reset(ids)
     n, dev = len(ids), env.device
     zeros = torch.zeros(n, device=dev)
-    pitch = torch.where(lying, torch.where(face_up, -zeros - math.pi / 2, zeros + math.pi / 2), zeros)  # chest up: -90 deg about y
+    pitch = torch.where(lying, torch.where(face_up, -zeros - (math.pi / 2 - 0.05), zeros + (math.pi / 2 - 0.05)), zeros)  # chest up: -87.1 deg about y (avoids atan2 gimbal lock)
     quat = quat_from_euler_xyz(zeros, pitch, face)
     height = torch.where(lying, torch.full_like(zeros, cfg.lying_height), torch.full_like(zeros, BASE_STAND_HEIGHT)) + torch.empty(n, device=dev).uniform_(*cfg.reset_height_range)
     pos = torch.cat((spawn[:, :2], (spawn[:, 2] + height).unsqueeze(-1)), -1)
@@ -309,7 +309,8 @@ def move2goal(
     cap = term.tables.v_max[term.tile_id]
     g_xy = dist < radius
     g_v = ((v_xy * direction).sum(-1) > min_speed) & (v_xy.norm(dim=-1) <= cap)
-    g_z = torch.where(term.flag("getup"), (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy))
+    needs_z = term.flag("getup") | (term.is_goal & ~term.flag("foot"))
+    g_z = torch.where(needs_z, (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy))
     return (torch.where(g_xy, g_z, g_v) & term.is_goal).float()
 
 
@@ -332,7 +333,7 @@ def standatgoal(
     contact = acp_rewards.measured_contact_flags(env, contacts_command_name, force_threshold)[:, list(FEET)]
     d_foot = 1.0 - contact.float().mean(-1)
     g_z = quat_apply_inverse(term.base_quat_w, robot.data.gravity_vec_w)[:, 2]
-    d_tilt = 1.0 - g_z.square()
+    d_tilt = 0.5 * (1.0 + g_z)  # 0 when upright (g_z=-1), 0.5 horizontal, 1.0 inverted (fixes R_zz^2 inversion ambiguity)
     d_q = (robot.data.joint_pos[:, asset_cfg.joint_ids] - robot.data.default_joint_pos[:, asset_cfg.joint_ids]).abs().mean(-1)
     return gate.float() * torch.exp(-(d_foot + d_tilt + d_q) / 3.0)
 

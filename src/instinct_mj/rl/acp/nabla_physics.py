@@ -28,7 +28,7 @@ from instinct_mj.rl.supermimic.terrain import MISS_HEIGHT, load_or_build_heightm
 from instinct_mj.tasks.acp.goal_terrains import ARENA_GEOM_PREFIX
 
 from .layout import ARTICULATED_WRISTS
-from .mdp import ACPMDP, XI_BIAS, XI_COM, XI_FRIC, XI_LAG
+from .mdp import ACPMDP, XI_ARM, XI_BIAS, XI_COM, XI_FRIC, XI_KD, XI_KP, XI_LAG, XI_MASS
 from .motion import NUM_CONTACT
 from .planner import CONTACT_LINKS
 
@@ -216,6 +216,8 @@ def _resolve_acp_artifact(artifact: str) -> tuple[str, dict | None]:
     candidates = [
         Path(os.environ.get("ACP_NABLA_META", "")),
         Path(os.environ.get("ACP_NABLA_ARTIFACT", "")),
+        Path.home() / f".cache/instinct_mj/acp_nabla/acp_g1_{tag}_dr_nabla_meta.json",
+        Path(f"/home/campus/xyk/Project-Instinct/acp_g1_{tag}_dr_nabla_meta.json"),
         Path.home() / f".cache/instinct_mj/acp_nabla/acp_g1_{tag}_nabla_meta.json",
         Path(f"/home/campus/xyk/Project-Instinct/acp_g1_{tag}_nabla_meta.json"),
     ]
@@ -272,9 +274,14 @@ class ACPNablaPhysics:
 
         art_path, meta = _resolve_acp_artifact(artifact)
         self.info = torch_ffi.init(device=device, artifact=art_path)
+        self._meta = meta or {}
+        self._com_words = int(self.info.get("com_words", 3))
+        self._com_layout = self.info.get("com_layout") or {"com_offset": [0, 3]}
+        self._has_contact_grad = bool(self.info.get("contact_grad", False))
 
-        # Verify joint ordering matches live ACP robot
-        robot_joints = list(env.scene["robot"].joint_names)
+        # Verify joint ordering, dimensions, and timestep match live ACP robot
+        robot = env.scene["robot"]
+        robot_joints = list(robot.joint_names)
         if meta is not None and "joint_names" in meta:
             meta_joints = [n.split("/")[-1] for n in meta["joint_names"]]
             env_joints = [n.split("/")[-1] for n in robot_joints]
@@ -283,13 +290,26 @@ class ACPNablaPhysics:
         assert int(self.info["nu"]) == len(robot_joints), (
             f"ACP NablaEngine nu={self.info['nu']} != env joints {len(robot_joints)}"
         )
+        assert int(self.info["nq"]) == 7 + len(robot_joints) and int(self.info["nv"]) == 6 + len(robot_joints), (
+            f"ACP NablaEngine nq/nv=({self.info['nq']},{self.info['nv']}) mismatch for {len(robot_joints)} joints"
+        )
+        if meta is not None and "timestep" in meta:
+            dt_art = float(meta["timestep"]) * self.substeps
+            assert abs(dt_art - float(env.step_dt)) < 1e-5, (
+                f"ACP NablaEngine control dt={dt_art} != env.step_dt={env.step_dt}"
+            )
+
+        # Prepare official PhysicsParams per-world DR packing buffers (matching acp_env_cfg.py 1-to-1)
+        self._setup_dr_params(env, meta)
 
         # Upload exact 3D primitive boxes (including true 3D ladder rungs) + any mesh heightfield tiles
         ter, n_boxes, n_hfs, n_floats = build_acp_terrain_tiles(env, terrain_resolution, heightmap_cache_dir)
         torch_ffi.set_terrain(ter, device=device)
+        dr_keys = [k for k in self._com_layout if k != "com_offset"]
         print(
             f"[INFO] ACP NablaEngine ready: engine={self.info['engine']} nq={self.info['nq']} nv={self.info['nv']} "
-            f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} | "
+            f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} com_words={self._com_words} "
+            f"dr={dr_keys} contact_grad={self._has_contact_grad} | "
             f"terrain: {n_boxes} 3D boxes + {n_hfs} hfield tiles ({n_floats * 4 / 1e6:.2f} MB)",
             flush=True,
         )
@@ -308,6 +328,71 @@ class ACPNablaPhysics:
         tgeoms = self.info.get("terrain_geoms") or []
         ter_slots = [base_slots[int(tg[1])] if 0 <= int(tg[1]) < len(base_slots) else -1 for tg in tgeoms]
         self._pair_to_slot = torch.tensor(base_slots + ter_slots, dtype=torch.long, device=device)
+
+    def _setup_dr_params(self, env, meta: dict | None) -> None:
+        """Map ACP ``xi`` DR channels directly onto NablaEngine's compiled ``PhysicsParams`` layout."""
+        dev = self.device
+        robot = env.scene["robot"]
+        mj = env.sim.mj_model
+        _, mass_names = robot.find_bodies(["torso_link", ".*_hip_.*_link", ".*_knee_link", ".*_ankle_.*_link"])
+        mass_name_to_idx = {n.split("/")[-1]: i for i, n in enumerate(mass_names)}
+        self._xi_torso_mass_idx = mass_name_to_idx["torso_link"]
+
+        leg_bodies = (meta or {}).get("leg_bodies") or [n.split("/")[-1] for n in mass_names if n.split("/")[-1] != "torso_link"]
+        self._xi_leg_mass_idx = torch.tensor([mass_name_to_idx[b] for b in leg_bodies], dtype=torch.long, device=dev)
+
+        if meta is not None and "nominal_armature" in meta:
+            self._nom_armature = torch.tensor(meta["nominal_armature"], dtype=torch.float32, device=dev)
+            self._nom_torso_mass = torch.tensor(float(meta["nominal_torso_mass"]), dtype=torch.float32, device=dev)
+            self._nom_leg_masses = torch.tensor(meta["nominal_leg_masses"], dtype=torch.float32, device=dev)
+            self._nom_leg_inertias = torch.tensor(meta["nominal_leg_inertias"], dtype=torch.float32, device=dev)
+            self._nom_kp = torch.tensor(meta["nominal_kp"], dtype=torch.float32, device=dev)
+            self._nom_kv = torch.tensor(meta["nominal_kv"], dtype=torch.float32, device=dev)
+        else:
+            dofs = robot.indexing.joint_v_adr.cpu().numpy()
+            arm = np.zeros(int(self.info["nv"]), dtype=np.float32)
+            arm[6:] = mj.dof_armature[dofs]
+            self._nom_armature = torch.tensor(arm, dtype=torch.float32, device=dev)
+            torso_bid = int(robot.indexing.body_ids[robot.body_names.index("torso_link")])
+            self._nom_torso_mass = torch.tensor(float(mj.body_mass[torso_bid]), dtype=torch.float32, device=dev)
+            leg_bids = [int(robot.indexing.body_ids[robot.body_names.index(b)]) for b in leg_bodies]
+            self._nom_leg_masses = torch.tensor([float(mj.body_mass[b]) for b in leg_bids], dtype=torch.float32, device=dev)
+            self._nom_leg_inertias = torch.tensor([mj.body_inertia[b].tolist() for b in leg_bids], dtype=torch.float32, device=dev)
+            self._nom_kp = self.mdp.kp_nom.to(dev)
+            self._nom_kv = self.mdp.kd_nom.to(dev)
+
+    def _pack_com_and_dr(self, xi: torch.Tensor) -> torch.Tensor:
+        """Pack per-world torso CoM offset + official NablaEngine ``PhysicsParams`` DR block ``(B, com_words)``."""
+        B = xi.shape[0]
+        if self._com_words == 3:
+            return xi[..., XI_COM].contiguous()
+        out = torch.zeros((B, self._com_words), dtype=torch.float32, device=xi.device)
+        lay = self._com_layout
+        o, w = lay["com_offset"]
+        out[:, o : o + w] = xi[..., XI_COM]
+        if "params.dof_armature" in lay:
+            o, w = lay["params.dof_armature"]
+            arm = self._nom_armature.unsqueeze(0).expand(B, -1).clone()
+            arm[:, 6:] = arm[:, 6:] * xi[..., XI_ARM]
+            out[:, o : o + w] = arm
+        if "params.torso_mass" in lay:
+            o, w = lay["params.torso_mass"]
+            out[:, o : o + w] = self._nom_torso_mass * xi[..., XI_MASS.start + self._xi_torso_mass_idx : XI_MASS.start + self._xi_torso_mass_idx + 1]
+        if "params.body_inertial" in lay:
+            o, w = lay["params.body_inertial"]
+            n_leg = len(self._xi_leg_mass_idx)
+            s_leg = xi[..., XI_MASS][:, self._xi_leg_mass_idx]  # (B, n_leg)
+            block = torch.zeros((B, n_leg, 7), dtype=torch.float32, device=xi.device)
+            block[..., 0] = self._nom_leg_masses.unsqueeze(0) * s_leg
+            block[..., 1:4] = self._nom_leg_inertias.unsqueeze(0) * s_leg.unsqueeze(-1)
+            out[:, o : o + w] = block.reshape(B, n_leg * 7)
+        if "params.actuator_kp" in lay:
+            o, w = lay["params.actuator_kp"]
+            out[:, o : o + w] = self._nom_kp.unsqueeze(0) * xi[..., XI_KP]
+        if "params.actuator_kv" in lay:
+            o, w = lay["params.actuator_kv"]
+            out[:, o : o + w] = self._nom_kv.unsqueeze(0) * xi[..., XI_KD]
+        return out.contiguous()
 
     @staticmethod
     def state_to_mj(S) -> tuple[torch.Tensor, torch.Tensor]:
@@ -328,25 +413,34 @@ class ACPNablaPhysics:
         qd = qvel[:, 6:]
         return p, R, v, w_world, q, qd
 
-    @torch.no_grad()
-    def _contact_logits_from_forces(self, B: int) -> torch.Tensor:
-        """Exact per-CONTACT_LINK normal force -> sharp contact logits (B, 9), branchless / zero host syncs."""
+    def _world_fz_per_link(self, ct: dict | None, B: int) -> torch.Tensor:
+        """Per-CONTACT_LINK |F_z| in world coordinates (matching real mjwarp ``measured_contact_flags``)."""
         out = torch.zeros((B, NUM_CONTACT + 1), dtype=torch.float32, device=self.device)
-        ct = self.torch_ffi.last_contacts(self.device)
-        if ct is not None and "force_normal" in ct:
-            pair = ct["pair"]
-            fn = ct["force_normal"]
-            n_pairs = len(self._pair_to_slot)
-            valid = (pair >= 0) & (pair < n_pairs) & (fn > 0.0)
-            safe_pair = pair.clamp(0, n_pairs - 1).long()
-            slot = self._pair_to_slot[safe_pair]
-            hit = valid & (slot >= 0)
-            dst_slot = torch.where(hit, slot, NUM_CONTACT)
-            out.scatter_add_(1, dst_slot, torch.where(hit, fn, torch.zeros_like(fn)))
-        fn_link = out[:, :NUM_CONTACT]
-        # Sharp binary-equivalent logits matching real mjwarp |F| > contact_threshold (1.0 N):
-        # avoids sigmoid(-threshold/temp) = 0.38 fake contact probability on airborne links!
-        return torch.where(fn_link > self.contact_threshold, 10.0, -10.0)
+        if ct is None:
+            return out[:, :NUM_CONTACT]
+        pair = ct["pair"]
+        if "force" in ct:
+            fz = ct["force"][..., 2]
+        elif "force_normal" in ct:
+            fz = ct["force_normal"]
+        else:
+            return out[:, :NUM_CONTACT]
+        n_pairs = len(self._pair_to_slot)
+        valid = (pair >= 0) & (pair < n_pairs)
+        safe_pair = pair.clamp(0, n_pairs - 1).long()
+        slot = self._pair_to_slot[safe_pair]
+        hit = valid & (slot >= 0)
+        dst_slot = torch.where(hit, slot, NUM_CONTACT)
+        out = out.scatter_add(1, dst_slot, torch.where(hit, fz, torch.zeros_like(fz)))
+        return out[:, :NUM_CONTACT].abs()
+
+    def _fz_to_logits(self, fz_max: torch.Tensor) -> torch.Tensor:
+        """Exact binary-equivalent forward logits (±10 matching |F_z| > threshold) with differentiable STE backward."""
+        hard_logits = torch.where(fz_max > self.contact_threshold, 10.0, -10.0)
+        if fz_max.requires_grad:
+            soft_logits = ((fz_max - self.contact_threshold) / max(self.contact_temp, 1e-3)).clamp(-10.0, 10.0)
+            return soft_logits + (hard_logits - soft_logits).detach()
+        return hard_logits
 
     def step_mj(
         self,
@@ -357,33 +451,59 @@ class ACPNablaPhysics:
         xi: torch.Tensor,
         warm: torch.Tensor | None = None,
     ):
-        """Fast differentiable 1-control-step ACP transition keeping (qpos, qvel) directly without mat<->quat roundtrips."""
+        """Exact differentiable 1-control-step ACP transition with official PhysicsParams DR, exact integer substep
+        action delay, and multi-substep world-Z contact force readout (with differentiable STE VJP when available)."""
         B = qpos.shape[0]
         if warm is None:
             warm = torch.zeros_like(qvel)
 
-        alpha = (xi[..., XI_LAG] / float(self.substeps)).clamp(0.0, 1.0)
-        a_eff = (1.0 - alpha) * self.mdp.pad(a) + alpha * self.mdp.pad(a_prev)
-        ctrl = (self.mdp.default_q + self.mdp.act_scale_j * a_eff - xi[..., XI_BIAS] * self.mdp.act_mask).contiguous()
+        bias = xi[..., XI_BIAS] * self.mdp.act_mask
+        ctrl_now = (self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a) - bias).contiguous()
+        ctrl_prev = (self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a_prev) - bias).contiguous()
+        lag = xi[..., XI_LAG]  # (B, 1) integer physics substeps in [0, substeps]
         fric = xi[..., XI_FRIC].squeeze(-1).contiguous()
-        com = xi[..., XI_COM].contiguous()
+        com_full = self._pack_com_and_dr(xi)
 
-        qpos1, qvel1, warm1 = self.torch_ffi.step(
-            qpos,
-            qvel,
-            warm,
-            ctrl,
-            fric,
-            com,
-            iterations=self.iterations,
-            substeps=self.substeps,
-            normal=self.normal,
-        )
-        S1 = self.mj_to_state(qpos1, qvel1)
+        use_con_grad = self._has_contact_grad and torch.is_grad_enabled()
+        fz_max = torch.zeros((B, NUM_CONTACT), dtype=torch.float32, device=self.device)
+        qpos_s, qvel_s, warm_s = qpos, qvel, warm
+        for s in range(self.substeps):
+            ctrl_s = torch.where(lag > float(s), ctrl_prev, ctrl_now).contiguous()
+            if use_con_grad:
+                qpos_s, qvel_s, warm_s, con_s = self.torch_ffi.step(
+                    qpos_s,
+                    qvel_s,
+                    warm_s,
+                    ctrl_s,
+                    fric,
+                    com_full,
+                    iterations=self.iterations,
+                    substeps=1,
+                    normal=self.normal,
+                    contacts=True,
+                )
+                ct_s = self.torch_ffi.contact_table(con_s, substeps=1)
+            else:
+                qpos_s, qvel_s, warm_s = self.torch_ffi.step(
+                    qpos_s,
+                    qvel_s,
+                    warm_s,
+                    ctrl_s,
+                    fric,
+                    com_full,
+                    iterations=self.iterations,
+                    substeps=1,
+                    normal=self.normal,
+                )
+                ct_s = self.torch_ffi.last_contacts(self.device)
+            fz_s = self._world_fz_per_link(ct_s, B)
+            fz_max = torch.maximum(fz_max, fz_s)
+
+        S1 = self.mj_to_state(qpos_s, qvel_s)
         fk1 = self.kin.forward_all(*S1)
-        logits = self._contact_logits_from_forces(B)
+        logits = self._fz_to_logits(fz_max)
         hard = self.mdp.joint_violation(S1[4])[1]
-        return qpos1, qvel1, S1, fk1, logits, hard, warm1
+        return qpos_s, qvel_s, S1, fk1, logits, hard, warm_s
 
     def step(
         self,

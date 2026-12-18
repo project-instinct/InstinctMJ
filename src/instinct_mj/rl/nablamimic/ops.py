@@ -54,18 +54,23 @@ def pods_compute_targets(
     step_rms: float,
     action_bound: float = 0.0,
     row_weight: torch.Tensor | None = None,
+    max_delta_rad: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor, dict]:
     """Build PODS-style multistep action targets ``tgt = a_pi + eta * (-dL/da)``."""
     g_raw = -grad_a
     finite = torch.isfinite(g_raw).all(dim=-1)
     g = torch.where(finite.unsqueeze(-1), g_raw, torch.zeros_like(g_raw))
     norms = (g * act_scale).norm(dim=-1)
-    w_base = finite.float() if row_weight is None else (finite.float() * row_weight.clamp(min=0.0))
+    if row_weight is not None:
+        rw_safe = torch.where(torch.isfinite(row_weight), row_weight.clamp(min=0.0), torch.zeros_like(row_weight))
+    else:
+        rw_safe = None
+    w_base = finite.float() if rw_safe is None else (finite.float() * rw_safe)
     pos = norms[(w_base > 0.05) & (norms > 0)]
     if pos.numel() == 0:
         pos = norms[finite & (norms > 0)]
     if pos.numel() == 0:
-        return a_pi.clone(), torch.zeros_like(norms), {"pods_clip_frac": 0.0, "pods_eta": 0.0, "pods_nonfin": int((~finite).sum().item())}
+        return a_pi.clone(), torch.zeros_like(norms), {"pods_clip_frac": 0.0, "pods_eta": 0.0, "pods_med_norm": 0.0, "pods_nonfin": int((~finite).sum().item())}
     med = pos.median()
     if kappa > 0.0:
         cap = (kappa * med).clamp(min=1e-12)
@@ -78,12 +83,16 @@ def pods_compute_targets(
 
     scaled_g = g * act_scale
     live = finite & (norms > 0)
-    weights = live.float() * (1.0 if row_weight is None else row_weight.clamp(min=0.0))
+    weights = live.float() * (1.0 if rw_safe is None else rw_safe)
     w_sum = weights.sum().clamp(min=1e-8)
     ss = ((scaled_g ** 2).mean(-1) * weights).sum()
     rms_g = torch.sqrt((ss / w_sum).clamp(min=1e-16))
     eta = float(step_rms) / float(rms_g.item())
-    tgt = a_pi + eta * g
+    delta_a = eta * g
+    if max_delta_rad > 0.0:
+        max_da = max_delta_rad / act_scale.clamp(min=1e-4)
+        delta_a = delta_a.clamp(-max_da, max_da)
+    tgt = a_pi + delta_a
     if action_bound > 0.0:
         tgt = tgt.clamp(-action_bound, action_bound)
     return tgt, weights, {

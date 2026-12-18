@@ -76,6 +76,8 @@ class ACPNablaCfg:
     """Adam learning rate for PODS actor regression (default 6e-4)."""
     pods_clip: float = 3.0
     """Median-relative per-row clip kappa on window action gradients dJ/da (default 3.0)."""
+    pods_max_rad: float = 0.15
+    """Per-joint physical setpoint trust bound [rad] on PODS action targets (0 = off; default 0.15)."""
 
 
 class ACPNablaMixin:
@@ -89,6 +91,11 @@ class ACPNablaMixin:
         self.cfg["cuda_graph_policy"] = False
         self.cfg["wm_only_iters"] = 0
         self.cfg["wm_batches"] = 1
+        # Initialize opt_pods BEFORE super().setup_training() so _load_sidecar() can restore its state cleanly
+        if self.cfg.get("use_pods", True):
+            self.opt_pods = torch.optim.Adam(self.ac.actor.parameters(), lr=float(self.cfg.get("pods_lr", 6e-4)))
+        else:
+            self.opt_pods = None
         super().setup_training()
 
         # Override UTD: NablaEngine has no neural WM to overfit, so 1 real env step/update is ample.
@@ -120,10 +127,6 @@ class ACPNablaMixin:
         for p_ in self.wm.parameters():
             p_.requires_grad_(False)
         self._last_cot_stats: list = []
-        if self.cfg.get("use_pods", True):
-            self.opt_pods = torch.optim.Adam(self.ac.actor.parameters(), lr=float(self.cfg.get("pods_lr", 6e-4)))
-        else:
-            self.opt_pods = None
 
     def _pods_cosine(self, floor: float) -> float:
         decay = max(1, int(self.cfg.get("pods_decay_iters", 6000)))
@@ -132,7 +135,7 @@ class ACPNablaMixin:
         return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * self.it / decay))
 
     def _acp_term_penalty(self, fk_all, f_flat, origin_rep) -> torch.Tensor:
-        """Official nablapo quadratic pre-termination margin penalty on ACP's 4 failure thresholds."""
+        """Official nablapo quadratic-to-linear pre-termination margin penalty on ACP's 4 failure thresholds."""
         mdp = self.mdp
         bp, bR = fk_all[0][:, :NUM_CONTACT], fk_all[1][:, :NUM_CONTACT]
         e_z = mdp.pelvis_height_error(bp, f_flat, origin_rep)
@@ -142,11 +145,16 @@ class ACPNablaMixin:
         h_pg = float(mdp.tp["base_pg_too_far"]["projected_gravity_threshold"])
         h_xy = float(mdp.tp["base_xy_too_far"]["distance_threshold"])
         h_f = float(mdp.tp["foot_pos_too_far"]["distance_threshold"])
+
+        def _huber_quad(x: torch.Tensor) -> torch.Tensor:
+            # Quadratic for x <= 2 (value <= 4), linear continuation for x > 2 so severe errors keep corrective gradient
+            return torch.where(x <= 2.0, x * x, 4.0 * x - 4.0)
+
         pen = (
-            ((torch.relu(e_z - 0.6 * h_z) / max(0.4 * h_z, 1e-3)) ** 2).clamp(max=4.0)
-            + ((torch.relu(e_pg - 0.6 * h_pg) / max(0.4 * h_pg, 1e-3)) ** 2).clamp(max=4.0)
-            + ((torch.relu(e_xy - 0.6 * h_xy) / max(0.4 * h_xy, 1e-3)) ** 2).clamp(max=4.0)
-            + ((torch.relu(e_foot - 0.6 * h_f) / max(0.4 * h_f, 1e-3)) ** 2).clamp(max=4.0)
+            _huber_quad(torch.relu(e_z - 0.6 * h_z) / max(0.4 * h_z, 1e-3))
+            + _huber_quad(torch.relu(e_pg - 0.6 * h_pg) / max(0.4 * h_pg, 1e-3))
+            + _huber_quad(torch.relu(e_xy - 0.6 * h_xy) / max(0.4 * h_xy, 1e-3))
+            + _huber_quad(torch.relu(e_foot - 0.6 * h_f) / max(0.4 * h_f, 1e-3))
         )
         return -float(self.cfg.get("term_penalty", 0.5)) * mdp.dt * pen
 
@@ -366,6 +374,7 @@ class ACPNablaMixin:
             tgt, w_rows, pstats = pods_compute_targets(
                 grad_a, a_pi_all, act_scale, float(c.get("pods_clip", 3.0)), step_rms,
                 action_bound=0.0, row_weight=c_t.detach(),
+                max_delta_rad=float(c.get("pods_max_rad", 0.15)),
             )
             lr_now = float(c.get("pods_lr", 6e-4)) * self._pods_cosine(0.1)
             for pg in self.opt_pods.param_groups:
@@ -400,6 +409,8 @@ class ACPNablaMixin:
                 self.opt_pi.step()
 
         for m_ in frozen:
+            if m_ is self.wm:
+                continue
             for p_ in m_.parameters():
                 p_.requires_grad_(True)
 
@@ -432,25 +443,45 @@ class ACPNablaMixin:
             term_means["jl_hard"] = torch.stack(im["Hard"]).mean()
         return loss.detach(), v_loss.detach(), (r_sum / HZ / mdp.dt).mean(), gn.detach(), cT.mean().detach(), term_means
 
+    def save(self, path: str, infos=None) -> None:
+        """Save checkpoint + Nabla sidecar (includes ``opt_pods``, omits unused 37 MB placeholder ``wm``)."""
+        super().save(path, infos=infos)
+        sidecar = self._sidecar(path)
+        ck = torch.load(sidecar, map_location="cpu", weights_only=False)
+        ck.pop("wm", None)
+        ck.pop("opt_wm", None)
+        if self.opt_pods is not None:
+            ck["opt_pods"] = self.opt_pods.state_dict()
+        torch.save(ck, sidecar)
+
     def _load_sidecar(self, path: str) -> None:
-        """Load sidecar leniently wrt ``wm`` keys so Nabla runs can also resume from Stage 1/2 SuperMimic checkpoints."""
+        """Load sidecar leniently wrt ``wm`` keys and restore ``opt_pods`` when resuming a Nabla checkpoint."""
         ck = torch.load(self._sidecar(path), map_location=self.device, weights_only=False)
-        if "critic" in ck:
+        xi_ok = (
+            "xi_mean" not in ck
+            or (
+                torch.allclose(ck["xi_mean"].to(self.device), self.mdp.xi_mean)
+                and torch.allclose(ck["xi_scale"].to(self.device), self.mdp.xi_scale)
+            )
+        )
+        if "critic" in ck and xi_ok:
             self.critic.load_state_dict(ck["critic"])
             self.opt_v.load_state_dict(ck["opt_v"])
+        if self.opt_pods is not None and "opt_pods" in ck:
+            try:
+                self.opt_pods.load_state_dict(ck["opt_pods"])
+            except Exception as exc:
+                print(f"[INFO] Skipped loading opt_pods state ({exc})", flush=True)
         self.wall_offset, self.sim_steps = ck.get("wall_time", 0.0), ck.get("sim_steps", 0)
         if self.latent_dec is not None and "latent_dec" in ck:
             self.latent_dec.load_state_dict(ck["latent_dec"])
         if self.planner_trainer is not None and "planner_trainer" in ck:
             self.planner_trainer.load_state_dict(ck["planner_trainer"])
-        if self.reset_bins is not None and "motion_names" in ck:
-            # Delegate exact bin restoration to base class logic by temporarily keeping wm optional
+        if self.reset_bins is not None and "motion_names" in ck and xi_ok:
             if "wm" not in ck:
                 ck["wm"] = self.wm.state_dict()
                 ck["opt_wm"] = self.opt_wm.state_dict()
-            # Re-run full bin restoration via base only if xi matches
-            if "xi_mean" in ck and torch.allclose(ck["xi_mean"].to(self.device), self.mdp.xi_mean) and torch.allclose(ck["xi_scale"].to(self.device), self.mdp.xi_scale):
-                super()._load_sidecar(path)
+            super()._load_sidecar(path)
 
 
 class ACPNablaRunner(ACPNablaMixin, ACPRunner):
@@ -552,23 +583,27 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
         }
 
     def _fit_critic_weighted(self, critic, opt, X: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        """Survival-weighted critic fit (excludes post-failure frames)."""
+        """Survival-weighted critic fit over complete minibatches (excludes post-failure frames)."""
         c, dev = self.cfg, self.device
         Xf, Yf, Wf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1), weights.reshape(-1)
         n = Xf.shape[0]
-        mb = max(1, n // c["critic_minibatches"])
-        v_loss = torch.zeros((), device=dev)
+        n_mb = max(1, int(c["critic_minibatches"]))
+        mb = max(1, (n + n_mb - 1) // n_mb)
+        loss_sum = torch.zeros((), device=dev)
+        steps = 0
         perm = torch.randperm(n, device=dev)
         for _ in range(c["critic_epochs"]):
-            for i in range(c["critic_minibatches"]):
-                idx = perm[i * mb : (i + 1) * mb]
+            for start in range(0, n, mb):
+                idx = perm[start : start + mb]
                 wb = Wf[idx]
                 v_loss = (wb * ((critic(Xf[idx]) - Yf[idx]) ** 2)).sum() / wb.sum().clamp(min=1.0)
                 opt.zero_grad(set_to_none=True)
                 v_loss.backward()
                 nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
                 opt.step()
-        return v_loss.detach()
+                loss_sum = loss_sum + v_loss.detach()
+                steps += 1
+        return loss_sum / max(steps, 1)
 
     def _policy_step(self, x: dict, warm: bool, graph: bool = False) -> dict:
         """Stage 3 NablaEngine mixed reference + goal-reaching update with clean PODS + dual survival-weighted critics."""
@@ -599,7 +634,7 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
         alive_g = torch.cumprod(1 - ret_g["dones"], 0)
         c_t_g = torch.cat((torch.ones(1, B_g, device=dev), alive_g[:-1]), 0)
 
-        # Add bounded pre-termination margin penalty on ref rollouts (matches Stage 1/2)
+        # Add pre-termination margin penalty consistently to BOTH ref actor return J AND ref critic rewards rews!
         if float(c.get("term_penalty", 0.5)) > 0.0:
             flat_fk_m = tuple(torch.stack([F_[i] for F_ in im_m["Fk"]]).flatten(0, 1) for i in range(4))
             f_flat_m = torch.stack(im_m["Fs"]).flatten(0, 1)
@@ -607,6 +642,7 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             tp_m = self._acp_term_penalty(flat_fk_m, f_flat_m, origin_rep_m).view(HZ, B_m)
             disc = c["gamma"] ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
             ret_m["J"] = ret_m["J"] + (disc * c_t_m.detach() * tp_m).sum(0)
+            ret_m["rews"] = ret_m["rews"] + tp_m.detach()
             ret_m["terms"]["term_pen"] = (tp_m / mdp.dt).detach().mean()
 
         std_m, std_g = self._scale(ret_m["J"], x["rs:prev"][0], x["rs:has"][0]), self._scale(ret_g["J"], x["rs:prev"][1], x["rs:has"][1])
@@ -614,26 +650,51 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
         J_g = ret_g["J"] / std_g
         loss = -(J_m.sum() / B_m) if warm else -(J_m.sum() + J_g.sum()) / (B_m + B_g)
 
+        pods_log: dict[str, torch.Tensor] = {}
         if use_pods and im_m["delta"] is not None:
-            if warm or im_g["delta"] is None:
-                grad_a = torch.autograd.grad(loss, im_m["delta"])[0]
-                x_all = torch.stack(im_m["ActorIns"], 0)
-                a_pi_all = torch.stack(im_m["APis"], 0)
-                w_surv = c_t_m.detach()
-            else:
-                grad_m, grad_g = torch.autograd.grad(loss, (im_m["delta"], im_g["delta"]))
-                grad_a = torch.cat((grad_m, grad_g), dim=1)
-                x_all = torch.cat((torch.stack(im_m["ActorIns"], 0), torch.stack(im_g["ActorIns"], 0)), dim=1)
-                a_pi_all = torch.cat((torch.stack(im_m["APis"], 0), torch.stack(im_g["APis"], 0)), dim=1)
-                w_surv = torch.cat((c_t_m.detach(), c_t_g.detach()), dim=1)
-            for p_ in self.ac.actor.parameters():
-                p_.requires_grad_(True)
             act_scale = mdp.act_scale_j[mdp.act_ids]
             step_rms = float(c.get("pods_step_rms", 0.015)) * self._pods_cosine(float(c.get("pods_step_floor", 0.25)))
-            tgt, w_rows, pstats = pods_compute_targets(
-                grad_a, a_pi_all, act_scale, float(c.get("pods_clip", 3.0)), step_rms,
-                action_bound=0.0, row_weight=w_surv,
-            )
+            pods_clip = float(c.get("pods_clip", 3.0))
+            max_rad = float(c.get("pods_max_rad", 0.15))
+            x_m = torch.stack(im_m["ActorIns"], 0)
+            a_pi_m = torch.stack(im_m["APis"], 0)
+            if warm or im_g["delta"] is None:
+                grad_m = torch.autograd.grad(loss, im_m["delta"])[0]
+                tgt, w_rows, pstats_m = pods_compute_targets(
+                    grad_m, a_pi_m, act_scale, pods_clip, step_rms,
+                    action_bound=0.0, row_weight=c_t_m.detach(), max_delta_rad=max_rad,
+                )
+                x_all = x_m
+                pods_log["ref/pods_clip_frac"] = torch.tensor(pstats_m["pods_clip_frac"], device=dev)
+                pods_log["ref/pods_eta"] = torch.tensor(pstats_m["pods_eta"], device=dev)
+            else:
+                # Separate-regime PODS: normalize ref and goal independently to the same physical step_rms so
+                # sparse goal-reaching gradients are never drowned out by dense reference-tracking gradients!
+                grad_m, grad_g = torch.autograd.grad(loss, (im_m["delta"], im_g["delta"]))
+                x_g = torch.stack(im_g["ActorIns"], 0)
+                a_pi_g = torch.stack(im_g["APis"], 0)
+                tgt_m, w_m, pstats_m = pods_compute_targets(
+                    grad_m, a_pi_m, act_scale, pods_clip, step_rms,
+                    action_bound=0.0, row_weight=c_t_m.detach(), max_delta_rad=max_rad,
+                )
+                tgt_g, w_g, pstats_g = pods_compute_targets(
+                    grad_g, a_pi_g, act_scale, pods_clip, step_rms,
+                    action_bound=0.0, row_weight=c_t_g.detach(), max_delta_rad=max_rad,
+                )
+                wm_norm = w_m / w_m.sum().clamp(min=1.0) * (1.0 - float(c["pi_goal_fraction"])) * (HZ * (B_m + B_g))
+                wg_norm = w_g / w_g.sum().clamp(min=1.0) * float(c["pi_goal_fraction"]) * (HZ * (B_m + B_g))
+                x_all = torch.cat((x_m, x_g), dim=1)
+                tgt = torch.cat((tgt_m, tgt_g), dim=1)
+                w_rows = torch.cat((wm_norm, wg_norm), dim=1)
+                pods_log["ref/pods_clip_frac"] = torch.tensor(pstats_m["pods_clip_frac"], device=dev)
+                pods_log["ref/pods_eta"] = torch.tensor(pstats_m["pods_eta"], device=dev)
+                pods_log["goal/pods_clip_frac"] = torch.tensor(pstats_g["pods_clip_frac"], device=dev)
+                pods_log["goal/pods_eta"] = torch.tensor(pstats_g["pods_eta"], device=dev)
+                pods_log["goal/pods_grad_ratio"] = torch.tensor(
+                    pstats_g["pods_med_norm"] / max(pstats_m["pods_med_norm"], 1e-12), device=dev
+                )
+            for p_ in self.ac.actor.parameters():
+                p_.requires_grad_(True)
             lr_now = float(c.get("pods_lr", 2.5e-4)) * self._pods_cosine(0.1)
             for pg in self.opt_pods.param_groups:
                 pg["lr"] = lr_now
@@ -654,8 +715,8 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
                 gn = nn.utils.clip_grad_norm_(self.ac.actor.parameters(), 1.0)
                 if torch.isfinite(gn):
                     self.opt_pods.step()
-            ret_m["terms"]["pods_clip_frac"] = torch.tensor(pstats["pods_clip_frac"], device=dev)
-            ret_m["terms"]["pods_eta"] = torch.tensor(pstats["pods_eta"], device=dev)
+            ret_m["terms"]["pods_clip_frac"] = pods_log["ref/pods_clip_frac"]
+            ret_m["terms"]["pods_eta"] = pods_log["ref/pods_eta"]
         else:
             self.opt_pi.zero_grad(set_to_none=True)
             loss.backward()
@@ -665,6 +726,8 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
                 self.opt_pi.step()
 
         for m_ in frozen:
+            if m_ is self.wm:
+                continue
             for p_ in m_.parameters():
                 p_.requires_grad_(True)
 
@@ -689,7 +752,8 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
         log = {
             "goal/imagination_reward": ret_g["reward"], "goal/imagination_survival": ret_g["survival"],
             "goal/vfs_loss": vg_loss, "goal/return_std": std_g, "ref/return_std": std_m,
-            "goal/return_mean": J_g.detach().mean(), "ref/return_mean": J_m.detach().mean(), **ret_g["terms"],
+            "goal/return_mean": J_g.detach().mean(), "ref/return_mean": J_m.detach().mean(),
+            **pods_log, **ret_g["terms"],
         }
         return {
             "pi": loss.detach(), "v": v_loss, "ir": r_comb, "gn": gn.detach(), "surv": ret_m["survival"],

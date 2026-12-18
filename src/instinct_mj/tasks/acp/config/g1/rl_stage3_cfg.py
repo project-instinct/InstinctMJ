@@ -67,10 +67,17 @@ class G1AcpStage3NablaRunnerCfg(G1AcpStage3RunnerCfg, ACPNablaCfg):
     cuda_graph_policy: bool = False
     pi_batch: int = 1024
     critic_hidden: str = "1024,512"
+    nabla_utd: float = 0.25  # 4 real control steps per update (4x real episodes & Vfs warmup = 40s ~= 2.7 full goal episodes)
+    action_noise: float = 0.04  # lightweight real exploration so Stage 3 discovers new climbing/getup contacts for planner replay
     imagine_action_noise: float = 0.08
     bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
+    goal_soft_tau_dist: float = 0.12
+    goal_soft_tau_speed: float = 0.08
+    goal_soft_tau_height: float = 0.08
+    goal_soft_tau_angle: float = 0.10
     pods_step_rms: float = 0.015
     pods_step_floor: float = 0.25
+    pods_max_rad: float = 0.15
     pods_lr: float = 2.5e-4
     pods_steps: int = 8
     pods_decay_iters: int = 10000

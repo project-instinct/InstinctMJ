@@ -189,7 +189,11 @@ class EpisodeRecorder:
         self.min_xy_ok = torch.where(first, torch.full_like(goal_xy, float("inf")), self.min_xy_ok)
         self.min_xy_ok = torch.where(ok, torch.minimum(self.min_xy_ok, goal_xy), self.min_xy_ok)
         self.near_idx = torch.where(first, torch.full_like(c, -1), self.near_idx)
-        self.near_idx = torch.where(is_goal & (self.near_idx < 0) & (goal_xy <= GOAL_TRUNCATE_DIST), c, self.near_idx)
+        self.near_idx = torch.where(
+            is_goal & (self.near_idx < 0) & (goal_xy <= GOAL_TRUNCATE_DIST) & (goal_dz.abs() <= GOAL_Z_TOL),
+            c,
+            self.near_idx,
+        )
         self.work = torch.where(first, torch.zeros_like(self.work), self.work)
         if work_power is not None:
             self.work = self.work + torch.where(is_goal, work_power.to(self.device, torch.float32), torch.zeros_like(self.work))

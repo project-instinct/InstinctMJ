@@ -299,10 +299,13 @@ def build_artifact(
     max_contacts: int = 64,
     max_rows: int = 320,
     cap_points: int = 5,
+    with_dr: bool = True,
+    contact_grad: bool = True,
 ) -> Path:
-    """Compile the NablaEngine CUDA megakernel artifact and save pair-to-body metadata next to it."""
+    """Compile the NablaEngine CUDA megakernel artifact and save pair-to-body & DR metadata next to it."""
     from nablaengine import engines, torch_ffi
     from nablaengine.model import capability
+    from nablaengine.params import PhysicsParams
     from nablaengine.terrain import TerrainConfig
 
     params = json.loads(params_json.read_text())
@@ -317,6 +320,21 @@ def build_artifact(
     print(rep.summary())
     assert rep.ok(), "NablaEngine capability check failed!"
 
+    leg_bodies = tuple(
+        m.body(b).name
+        for b in range(1, m.nbody)
+        if any(k in m.body(b).name for k in ("_hip_", "_knee_", "_ankle_"))
+    )
+    phys_params = (
+        PhysicsParams(
+            fields=("dof_armature", "torso_mass", "body_inertial", "actuator_kp", "actuator_kv"),
+            inertial_bodies=leg_bodies,
+            nu=int(m.nu),
+        )
+        if with_dr
+        else None
+    )
+
     tcfg = TerrainConfig(geoms="body", floor=False, mode="native", cap_points=cap_points, maxcon=max_contacts)
     art = torch_ffi.build(
         arch,
@@ -325,25 +343,39 @@ def build_artifact(
         set_current=False,
         terrain=tcfg,
         com_body="torso_link",
+        params=phys_params,
         max_contacts=max_contacts,
         max_rows=max_rows,
         contact_forces=True,
+        contact_grad=bool(contact_grad),
     )
     art_path = Path(str(art))
-    meta_path = out_dir / f"acp_g1_{tag}_nabla_meta.json"
-    meta_path.write_text(
-        json.dumps(
-            {
-                "artifact": str(art_path),
-                "xml": str(out_xml),
-                "articulated_wrists": bool(params.get("articulated_wrists", False)),
-                "joint_names": [x["name"] for x in params["joints"]],
-                "foot_pair_ids": foot_pair_ids,
-                "pair_source_bodies": pair_source_bodies,
-            },
-            indent=2,
-        )
-    )
+    torso_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    leg_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bn) for bn in leg_bodies]
+    meta_suffix = "_dr" if with_dr else ""
+    meta_path = out_dir / f"acp_g1_{tag}{meta_suffix}_nabla_meta.json"
+    meta_data = {
+        "artifact": str(art_path),
+        "xml": str(out_xml),
+        "articulated_wrists": bool(params.get("articulated_wrists", False)),
+        "with_dr": bool(with_dr),
+        "contact_grad": bool(contact_grad),
+        "timestep": float(m.opt.timestep),
+        "nq": int(m.nq),
+        "nv": int(m.nv),
+        "nu": int(m.nu),
+        "joint_names": [x["name"] for x in params["joints"]],
+        "foot_pair_ids": foot_pair_ids,
+        "pair_source_bodies": pair_source_bodies,
+        "leg_bodies": list(leg_bodies),
+        "nominal_armature": [float(x) for x in m.dof_armature],
+        "nominal_torso_mass": float(m.body_mass[torso_id]),
+        "nominal_leg_masses": [float(m.body_mass[b]) for b in leg_ids],
+        "nominal_leg_inertias": [[float(v) for v in m.body_inertia[b]] for b in leg_ids],
+        "nominal_kp": [float(x) for x in m.actuator_gainprm[:, 0]],
+        "nominal_kv": [float(-x) for x in m.actuator_biasprm[:, 2]],
+    }
+    meta_path.write_text(json.dumps(meta_data, indent=2))
     print(f"Built ACP NablaEngine artifact: {art_path}\nSaved metadata: {meta_path}")
     return art_path
 
@@ -357,13 +389,23 @@ def main() -> None:
     p.add_argument("--arch", default=os.environ.get("NABLA_ARCH", "sm_86"))
     p.add_argument("--max-contacts", type=int, default=64)
     p.add_argument("--max-rows", type=int, default=320)
+    p.add_argument("--no-with-dr", action="store_true", help="Disable per-world PhysicsParams DR.")
+    p.add_argument("--no-contact-grad", action="store_true", help="Disable differentiable contact forces VJP.")
     args = p.parse_args()
     tag = "29dof" if args.articulated_wrists else "23dof"
     params_json = args.out_dir / f"acp_g1_{tag}_params.json"
     if args.export_spec:
         export_acp_spec(args.out_dir, articulated_wrists=args.articulated_wrists)
     if args.build:
-        build_artifact(params_json, args.out_dir, arch=args.arch, max_contacts=args.max_contacts, max_rows=args.max_rows)
+        build_artifact(
+            params_json,
+            args.out_dir,
+            arch=args.arch,
+            max_contacts=args.max_contacts,
+            max_rows=args.max_rows,
+            with_dr=not args.no_with_dr,
+            contact_grad=not args.no_contact_grad,
+        )
 
 
 if __name__ == "__main__":
