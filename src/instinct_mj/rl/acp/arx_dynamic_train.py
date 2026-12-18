@@ -39,6 +39,7 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
     make_nabla_terrain,
 )
 from instinct_mj.rl.acp.kinematics import ACPKinematics
+from instinct_mj.rl.acp.runner import lambda_return_targets
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
 from instinct_mj.rl.supermimic.rotations import mat_to_6d, mm, mv, quat_to_mat, rot_angle_sq, yaw_mat
 
@@ -161,23 +162,25 @@ class TrainConfig:
     action_noise: float = 0.04
     gamma: float = 0.99
     lam: float = 0.95
-    # PODS
+    # PODS (official NablaMimic)
     pods_steps: int = 8
-    pods_batch: int = 4096
+    pods_batch: int = 8192
     pods_lr: float = 6e-4
     pods_step_rms: float = 0.03
     pods_step_floor: float = 0.08
     pods_decay_iters: int = 10000
     pods_clip: float = 3.0
     pods_max_rad: float = 0.15
+    imagine_action_noise: float = 0.04
+    soft_term_softness: float = 0.05
+    ring_buffer_steps: int = 32
     actor_ema: float = 0.005
     norm_freeze_iter: int = 3500
-    # Critic
+    # Critic (official NablaMimic survival-weighted TD-lambda + smooth value_bound)
     critic_lr: float = 5e-4
-    critic_steps: int = 4
-    critic_ema: float = 0.02
-    v_min: float = -20.0
-    v_max: float = 40.0
+    critic_epochs: int = 4
+    critic_minibatches: int = 4
+    v_max: float = 38.0
     term_penalty: float = 0.5
     # DR & noise
     with_dr: bool = True
@@ -499,8 +502,9 @@ class ArxDynamicEnvHelper:
         a_prev: torch.Tensor,
         frame_idx: torch.Tensor,
         term_penalty_w: float = 0.5,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Differentiable step reward + early failure termination + metrics."""
+        soft_term_softness: float = 0.05,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Differentiable step reward + soft termination d_t + hard failure + metrics."""
         ds = self.ds
         q_ref = ds.qpos[frame_idx]
         v_ref = ds.qvel[frame_idx]
@@ -624,9 +628,14 @@ class ArxDynamicEnvHelper:
             + r_act_rate + r_limits + r_term_pen
         )
 
-        # Hard failure termination (detached)
-        failed = (e_z > h_z) | (e_xy > h_xy) | (e_pg > h_pg) | (e_foot > h_foot) | (e_obj_pos > h_obj)
-        failed = failed | (~torch.isfinite(qpos).all(-1)) | (~torch.isfinite(qvel).all(-1))
+        # Differentiable soft termination (official SuperMimic/NablaMimic softness=0.05) + hard failure
+        max_ratio = torch.stack(
+            [e_z / h_z, e_xy / h_xy, e_pg / h_pg, e_foot / h_foot, e_obj_pos / h_obj], dim=-1
+        ).max(dim=-1).values
+        d_soft = torch.sigmoid((max_ratio - 1.0) / max(soft_term_softness, 1e-3))
+        nonfin = (~torch.isfinite(qpos).all(-1)) | (~torch.isfinite(qvel).all(-1))
+        d_soft = torch.where(nonfin, torch.ones_like(d_soft), d_soft)
+        failed = (max_ratio > 1.0) | nonfin
 
         metrics = {
             "r_robot": (r_base_pos + r_base_ori + r_q + r_body_pos + r_grasp).detach(),
@@ -641,7 +650,7 @@ class ArxDynamicEnvHelper:
             "m_brg": m_brg.detach(),
             "m_door": m_door.detach(),
         }
-        return rew, failed.detach(), metrics
+        return rew, d_soft, failed.detach(), metrics
 
 
 class AdaptiveBinSampler:
@@ -790,7 +799,7 @@ def evaluate_real_mujoco(
             v_t = torch.tensor(d.qvel[m2u_v], dtype=torch.float32, device=dev).unsqueeze(0)
             f_next = torch.tensor([s0 + step + 1], dtype=torch.long, device=dev)
             lk_t2 = torch.tensor([locked], dtype=torch.bool, device=dev)
-            _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
+            _, _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
             a_prev = a
             p_new = helper.proprio_step(q_t, v_t, a_prev)
             prop_hist = torch.cat([prop_hist[:, 1:], p_new.unsqueeze(1)], dim=1)
@@ -840,10 +849,6 @@ def train(cfg: TrainConfig) -> None:
     ac_ema.load_state_dict(ac.state_dict())
     for p in ac_ema.parameters():
         p.requires_grad_(False)
-    critic_tgt = ActorCritic().to(device)
-    critic_tgt.load_state_dict(ac.state_dict())
-    for p in critic_tgt.parameters():
-        p.requires_grad_(False)
 
     opt_pods = torch.optim.Adam(ac.actor.parameters(), lr=cfg.pods_lr)
     opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr)
@@ -854,7 +859,6 @@ def train(cfg: TrainConfig) -> None:
         ck = torch.load(cfg.load_checkpoint, map_location=device, weights_only=False)
         ac.load_state_dict(ck["ac"])
         ac_ema.load_state_dict(ck.get("ac_ema", ck["ac"]))
-        critic_tgt.load_state_dict(ck["ac"])
         if "opt_pods" in ck:
             opt_pods.load_state_dict(ck["opt_pods"])
         if "opt_critic" in ck:
@@ -960,6 +964,23 @@ def train(cfg: TrainConfig) -> None:
         hist_env[ids] = p0.unsqueeze(1).expand(m, PROPRIO_HIST, -1)
         ep_len_env[ids] = 0
 
+    # Rolling state ring buffer (decorrelates starting states across recent collection steps, like official NablaMimic)
+    buf_cap = max(1, int(cfg.ring_buffer_steps))
+    buf_q = torch.zeros((buf_cap, N, meta["nq"]), dtype=torch.float32, device=device)
+    buf_v = torch.zeros((buf_cap, N, meta["nv"]), dtype=torch.float32, device=device)
+    buf_lk = torch.zeros((buf_cap, N), dtype=torch.bool, device=device)
+    buf_hist = torch.zeros((buf_cap, N, PROPRIO_HIST, PROPRIO_STEP_DIM), dtype=torch.float32, device=device)
+    buf_ap = torch.zeros((buf_cap, N, ACT_DIM), dtype=torch.float32, device=device)
+    buf_f = torch.zeros((buf_cap, N), dtype=torch.long, device=device)
+    buf_pw = torch.zeros((buf_cap, N, com_words), dtype=torch.float32, device=device)
+    buf_fr = torch.zeros((buf_cap, N), dtype=torch.float32, device=device)
+    buf_bs = torch.zeros((buf_cap, N, 29), dtype=torch.float32, device=device)
+    buf_ptr = 0
+    buf_len = 0
+
+    def _value_bound(v: torch.Tensor) -> torch.Tensor:
+        return cfg.v_max * torch.tanh(v / cfg.v_max)
+
     # Rolling log accumulators
     ep_lens_hist: list[float] = []
     ep_fail_hist: list[float] = []
@@ -970,12 +991,28 @@ def train(cfg: TrainConfig) -> None:
             return floor
         return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it / cfg.pods_decay_iters))
 
+    scale_vec = torch.full((ACT_DIM,), cfg.action_scale, dtype=torch.float32, device=device)
+    scale_vec[29:31] = 1.0  # gripper actions already in unit tanh space
+
     for it in range(start_it + 1, cfg.max_iters + 1):
         # ------------------------------------------------------------------
         # 1. Real-horizon vectorized collection in NablaEngine (no_grad)
         # ------------------------------------------------------------------
         with torch.no_grad():
             for _ in range(cfg.collect_steps_per_iter):
+                # Store current pre-step state into ring buffer before advancing
+                buf_q[buf_ptr].copy_(q_env)
+                buf_v[buf_ptr].copy_(v_env)
+                buf_lk[buf_ptr].copy_(lk_env)
+                buf_hist[buf_ptr].copy_(hist_env)
+                buf_ap[buf_ptr].copy_(a_prev_env)
+                buf_f[buf_ptr].copy_(frame_env)
+                buf_pw[buf_ptr].copy_(pw_env)
+                buf_fr[buf_ptr].copy_(fric_env)
+                buf_bs[buf_ptr].copy_(bias_env)
+                buf_ptr = (buf_ptr + 1) % buf_cap
+                buf_len = min(buf_len + 1, buf_cap)
+
                 obs_c, cobs_c = helper.build_obs(
                     q_env, v_env, lk_env, hist_env, frame_env, noise_scale=cfg.obs_noise_scale
                 )
@@ -1000,8 +1037,9 @@ def train(cfg: TrainConfig) -> None:
                 timeout = frame_env >= clip_end
                 frame_clamped = torch.minimum(frame_env, clip_end)
 
-                _, failed, _ = helper.compute_reward_and_done(
-                    q_env, v_env, lk_env, a_exec, a_prev_env, frame_clamped, term_penalty_w=cfg.term_penalty
+                _, _, failed, _ = helper.compute_reward_and_done(
+                    q_env, v_env, lk_env, a_exec, a_prev_env, frame_clamped,
+                    term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
                 )
                 a_prev_env = a_exec
                 p_new = helper.proprio_step(q_env, v_env, a_prev_env, bias_env)
@@ -1019,44 +1057,53 @@ def train(cfg: TrainConfig) -> None:
                     reset_envs(d_ids)
 
         # ------------------------------------------------------------------
-        # 2. H-step Exact Differentiable BPTT + NablaMimic PODS Actor Update
+        # 2. Official NablaMimic Closed-Loop PODS + Randomized Smoothing BPTT
         # ------------------------------------------------------------------
-        B = min(cfg.bptt_batch, N)
-        idx = torch.randperm(N, device=device)[:B]
-        q_b = q_env[idx].detach().clone()
-        v_b = v_env[idx].detach().clone()
-        w_b = w_env[idx].detach().clone()
-        lk_b = lk_env[idx].detach().clone()
-        hist_b = hist_env[idx].detach().clone()
-        a_prev_b = a_prev_env[idx].detach().clone()
-        f_b = frame_env[idx].detach().clone()
-        pw_b = pw_env[idx].detach().clone()
-        fric_b = fric_env[idx].detach().clone()
-        bias_b = bias_env[idx].detach().clone()
+        B = cfg.bptt_batch
+        HZ = cfg.horizon
+        # Sample decorrelated starting states uniformly across filled ring buffer
+        s_t = torch.randint(0, buf_len, (B,), device=device)
+        s_e = torch.randint(0, N, (B,), device=device)
+        q_b = buf_q[s_t, s_e].clone()
+        v_b = buf_v[s_t, s_e].clone()
+        w_b = torch.zeros_like(v_b)
+        lk_b = buf_lk[s_t, s_e].clone()
+        hist_b = buf_hist[s_t, s_e].clone()
+        a_prev_b = buf_ap[s_t, s_e].clone()
+        f_b = buf_f[s_t, s_e].clone()
+        pw_b = buf_pw[s_t, s_e].clone()
+        fric_b = buf_fr[s_t, s_e].clone()
+        bias_b = buf_bs[s_t, s_e].clone()
 
         cid_b = ds.frame_clip_id[f_b]
         clip_end_b = ds.clip_starts[cid_b] + ds.clip_lengths[cid_b] - 1
 
-        # Roll out H steps through NablaEngine with leaf actions a_leaf (clean PODS window)
-        obs_list, cobs_list, a_pi_list, a_leaf_list = [], [], [], []
-        rew_list, surv_list, v_boot_list = [], [], []
-        surv = torch.ones((B,), dtype=torch.float32, device=device)
+        # Freeze actor & critic parameters during closed-loop BPTT rollout (keep state->obs->actor graph!)
+        for p_ in ac.parameters():
+            p_.requires_grad_(False)
+
+        delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
+        obs_list, cobs_list, a_pi_list = [], [], []
+        rew_list, dsoft_list = [], []
         met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "e_pelvis_mm": 0.0,
                    "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
         cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0}
 
-        for t in range(cfg.horizon):
+        for t in range(HZ):
             obs_t, cobs_t = helper.build_obs(
                 q_b, v_b, lk_b, hist_b, f_b, noise_scale=cfg.obs_noise_scale
             )
-            with torch.no_grad():
-                a_pi_t = ac.act(obs_t).detach()
-            a_leaf_t = a_pi_t.clone().requires_grad_(True)
+            # Closed-loop policy: differentiable wrt obs_t (hence q_b, v_b), weights frozen!
+            a_pi_t = ac.act(obs_t)
+            if cfg.imagine_action_noise > 0.0:
+                a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t)
+            else:
+                a_exec_t = a_pi_t
+            a_t = a_exec_t + delta[t]
 
             obs_list.append(obs_t.detach())
             cobs_list.append(cobs_t.detach())
-            a_pi_list.append(a_pi_t)
-            a_leaf_list.append(a_leaf_t)
+            a_pi_list.append(a_pi_t.detach())
 
             # Dynamic latch update (discrete trigger from current state)
             with torch.no_grad():
@@ -1065,21 +1112,21 @@ def train(cfg: TrainConfig) -> None:
             pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
             pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
 
-            u_t = helper.action_to_ctrl(a_leaf_t, action_scale=cfg.action_scale, enc_bias=bias_b)
+            u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
             q_b, v_b, w_b = torch_ffi.step(
                 q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
             )
 
             f_next = torch.minimum(f_b + 1, clip_end_b)
-            rew_t, failed_t, met_t = helper.compute_reward_and_done(
-                q_b, v_b, lk_b, a_leaf_t, a_prev_b, f_next, term_penalty_w=cfg.term_penalty
+            rew_t, dsoft_t, _, met_t = helper.compute_reward_and_done(
+                q_b, v_b, lk_b, a_t, a_prev_b, f_next,
+                term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
             )
 
             rew_list.append(rew_t)
-            surv_list.append(surv)
-            surv = surv * (~failed_t).float()
+            dsoft_list.append(dsoft_t)
 
-            a_prev_b = a_leaf_t
+            a_prev_b = a_t
             p_new_b = helper.proprio_step(q_b, v_b, a_prev_b, bias_b)
             hist_b = torch.cat([hist_b[:, 1:], p_new_b.unsqueeze(1)], dim=1)
             f_b = f_next
@@ -1100,118 +1147,101 @@ def train(cfg: TrainConfig) -> None:
                     met_acc["e_handle_deg"] += float((met_t["e_handle_deg"] * met_t["m_door"]).sum().item())
                     cnt_acc["door"] += float(met_t["m_door"].sum().item())
 
-        # Terminal bootstrap value (differentiable through final state q_b, v_b; clamped to physical return bounds!)
+        # Official NablaMimic soft survival + smooth value_bound terminal bootstrap!
         _, cobs_H = helper.build_obs(q_b, v_b, lk_b, hist_b, f_b, noise_scale=0.0)
-        v_H = critic_tgt.value(cobs_H).clamp(cfg.v_min, cfg.v_max)
+        r_mat = torch.stack(rew_list, dim=0)       # (H, B)
+        d_mat = torch.stack(dsoft_list, dim=0)     # (H, B)
+        alive = torch.cumprod(1.0 - d_mat, dim=0)  # (H, B)
+        c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
+        cT = alive[-1]
+        disc = (cfg.gamma ** torch.arange(HZ, device=device, dtype=torch.float32)).unsqueeze(-1)
+        v_H = _value_bound(ac.value(cobs_H))
+        J = (disc * c_t * r_mat).sum(dim=0) + (cfg.gamma ** HZ) * cT * v_H
+        loss = -J.mean()
 
-        # Compute discounted return J = sum_t gamma^t * surv_t * rew_t + gamma^H * surv_H * v_H
-        J = torch.zeros((B,), dtype=torch.float32, device=device)
-        disc = 1.0
-        for t in range(cfg.horizon):
-            J = J + disc * surv_list[t] * rew_list[t]
-            disc *= cfg.gamma
-        J = J + disc * surv * v_H
+        # Exact closed-loop PODS gradient d(-J.mean()) / d(delta) through NablaEngine + closed-loop policy!
+        grad_a = torch.autograd.grad(loss, delta, retain_graph=False)[0]  # (H, B, 31)
 
-        # Exact dJ / d(a_leaf) through NablaEngine multi-tree contact adjoint!
-        grads = torch.autograd.grad(J.sum(), a_leaf_list, retain_graph=False)
-        grads_t = torch.stack(grads, dim=0)  # (H, B, 31)
-        a_pi_t = torch.stack(a_pi_list, dim=0)  # (H, B, 31)
-        obs_t_all = torch.stack(obs_list, dim=0)  # (H, B, obs_dim)
-        surv_t_all = torch.stack(surv_list, dim=0)  # (H, B)
+        # Unfreeze actor & critic parameters for regression updates
+        for p_ in ac.parameters():
+            p_.requires_grad_(True)
 
-        # Guard against rare NaN/Inf in contact gradients
-        finite_row = torch.isfinite(grads_t).all(dim=-1) & (surv_t_all > 0.5)
-        grads_clean = torch.where(finite_row.unsqueeze(-1), grads_t, torch.zeros_like(grads_t))
+        obs_all = torch.stack(obs_list, dim=0)    # (H, B, actor_dim)
+        a_pi_all = torch.stack(a_pi_list, dim=0)  # (H, B, 31)
 
-        # NablaMimic PODS target computation (median-clipped + RMS normalized + trust-region bounded)
+        # Official NablaMimic PODS target computation (median-clipped + RMS normalized + trust-region bounded)
         step_rms = cfg.pods_step_rms * _pods_cosine(it, cfg.pods_step_floor)
-        pods_lr_now = cfg.pods_lr * _pods_cosine(it, 0.08)
+        pods_lr_now = cfg.pods_lr * _pods_cosine(it, 0.1)
         for pg in opt_pods.param_groups:
             pg["lr"] = pods_lr_now
 
-        # Flatten (H*B, ...)
-        obs_flat = obs_t_all.reshape(-1, ACTOR_OBS_DIM)
-        a_pi_flat = a_pi_t.reshape(-1, ACT_DIM)
-        g_flat = grads_clean.reshape(-1, ACT_DIM)
-        valid_flat = finite_row.reshape(-1)
-        scale_vec = torch.full((ACT_DIM,), cfg.action_scale, dtype=torch.float32, device=device)
-        scale_vec[29:31] = 1.0  # gripper actions already in unit tanh space
-
-        # Compute PODS targets on valid rows (note: pods_compute_targets takes grad of LOSS = -dJ/da!)
-        if valid_flat.any():
-            v_idx = valid_flat.nonzero(as_tuple=False).squeeze(-1)
-            a_tgt_v, w_v, pods_stats = pods_compute_targets(
-                grad_a=-g_flat[v_idx],
-                a_pi=a_pi_flat[v_idx],
-                act_scale=scale_vec,
-                kappa=cfg.pods_clip,
-                step_rms=step_rms,
-                max_delta_rad=cfg.pods_max_rad,
-            )
-            obs_v = obs_flat[v_idx]
-            n_v = obs_v.shape[0]
-            mb = min(cfg.pods_batch, n_v)
-            p_loss_val = 0.0
-            for _ in range(cfg.pods_steps):
-                perm = torch.randint(0, n_v, (mb,), device=device)
-                pred = ac.act(obs_v[perm])
-                wp = w_v[perm]
-                per_row = ((pred - a_tgt_v[perm]) ** 2).mean(dim=-1)
-                loss_p = (per_row * wp).sum() / wp.sum().clamp(min=1e-6)
-                opt_pods.zero_grad(set_to_none=True)
-                loss_p.backward()
-                torch.nn.utils.clip_grad_norm_(ac.actor.parameters(), 1.0)
+        tgt_all, w_rows, pods_stats = pods_compute_targets(
+            grad_a=grad_a,
+            a_pi=a_pi_all,
+            act_scale=scale_vec,
+            kappa=cfg.pods_clip,
+            step_rms=step_rms,
+            action_bound=0.0,
+            row_weight=c_t.detach(),
+            max_delta_rad=cfg.pods_max_rad,
+        )
+        x_flat = obs_all.reshape(-1, ACTOR_OBS_DIM)
+        y_flat = tgt_all.reshape(-1, ACT_DIM)
+        w_flat = w_rows.reshape(-1)
+        n_tot = x_flat.shape[0]
+        mb_n = min(cfg.pods_batch, n_tot)
+        p_loss_val = 0.0
+        for _ in range(cfg.pods_steps):
+            perm = torch.randint(0, n_tot, (mb_n,), device=device)
+            pred = ac.act(x_flat[perm])
+            err = (pred - y_flat[perm]) * scale_vec
+            wb = w_flat[perm]
+            loss_p = (wb * (err ** 2).mean(dim=-1)).sum() / wb.sum().clamp(min=1.0)
+            opt_pods.zero_grad(set_to_none=True)
+            loss_p.backward()
+            gn = torch.nn.utils.clip_grad_norm_(ac.actor.parameters(), 1.0)
+            if torch.isfinite(gn):
                 opt_pods.step()
-                p_loss_val = float(loss_p.item())
-        else:
-            p_loss_val = 0.0
+            p_loss_val = float(loss_p.item())
 
         # ------------------------------------------------------------------
-        # 3. Critic TD(lambda) Update + Target EMA
+        # 3. Official NablaMimic Survival-Weighted TD(lambda) Critic Update
         # ------------------------------------------------------------------
         with torch.no_grad():
-            cobs_all = torch.stack(cobs_list, dim=0)  # (H, B, critic_dim)
-            rews_det = torch.stack([r.detach() for r in rew_list], dim=0)  # (H, B)
-            # Compute TD(lambda) targets backwards (clamped to physical return bounds to prevent value blowup!)
-            v_all = critic_tgt.value(cobs_all.reshape(-1, CRITIC_OBS_DIM)).view(cfg.horizon, B).clamp(cfg.v_min, cfg.v_max)
-            v_next = torch.cat([v_all[1:], v_H.detach().unsqueeze(0)], dim=0)
-            not_done = torch.cat([surv_t_all[1:], surv.unsqueeze(0)], dim=0)
-            ret = torch.zeros_like(rews_det)
-            last_ret = v_H.detach()
-            for t in reversed(range(cfg.horizon)):
-                nd = not_done[t]
-                td = (rews_det[t] + cfg.gamma * nd * ((1.0 - cfg.lam) * v_next[t] + cfg.lam * last_ret)).clamp(cfg.v_min, cfg.v_max)
-                ret[t] = td
-                last_ret = td
-
-            cobs_v = cobs_all.reshape(-1, CRITIC_OBS_DIM)[valid_flat]
-            ret_v = ret.reshape(-1)[valid_flat]
+            cobs_seq = torch.cat([torch.stack(cobs_list, dim=0), cobs_H.detach().unsqueeze(0)], dim=0)  # (H+1, B, D)
+            V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, CRITIC_OBS_DIM))).view(HZ + 1, B)
+            rews_det = r_mat.detach()
+            dones_det = d_mat.detach()
+            targets = lambda_return_targets(rews_det, dones_det, V_seq, cfg.gamma, cfg.lam).clamp(-cfg.v_max, cfg.v_max)
+            Xf = cobs_seq[:-1].reshape(-1, CRITIC_OBS_DIM)
+            Yf = targets.reshape(-1)
+            Wf = c_t.detach().reshape(-1)
 
         v_loss_val = 0.0
-        if cobs_v.shape[0] > 0:
-            n_cv = cobs_v.shape[0]
-            mb_c = min(cfg.pods_batch, n_cv)
-            for _ in range(cfg.critic_steps):
-                perm = torch.randint(0, n_cv, (mb_c,), device=device)
-                v_pred = ac.value(cobs_v[perm])
-                loss_v = F.smooth_l1_loss(v_pred, ret_v[perm])
+        n_cv = Xf.shape[0]
+        mb_c = max(1, n_cv // max(1, cfg.critic_minibatches))
+        perm_c = torch.randperm(n_cv, device=device)
+        for _ in range(cfg.critic_epochs):
+            for bi in range(cfg.critic_minibatches):
+                idx_c = perm_c[bi * mb_c : (bi + 1) * mb_c]
+                wb = Wf[idx_c]
+                v_pred = ac.value(Xf[idx_c])
+                loss_v = (wb * ((v_pred - Yf[idx_c]) ** 2)).sum() / wb.sum().clamp(min=1.0)
                 opt_critic.zero_grad(set_to_none=True)
                 loss_v.backward()
-                torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), 1.0)
-                opt_critic.step()
+                gn_v = torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), 1.0)
+                if torch.isfinite(gn_v):
+                    opt_critic.step()
                 v_loss_val = float(loss_v.item())
 
-        # EMA sync critic_tgt & ac_ema
+        # EMA sync ac_ema
         with torch.no_grad():
-            for pt, ps in zip(critic_tgt.parameters(), ac.parameters()):
-                pt.data.mul_(1.0 - cfg.critic_ema).add_(ps.data, alpha=cfg.critic_ema)
-            for bt, bs in zip(critic_tgt.buffers(), ac.buffers()):
-                bt.copy_(bs)
             ema_tau = 1.0 if it <= 50 else cfg.actor_ema
             for pt, ps in zip(ac_ema.parameters(), ac.parameters()):
                 pt.data.mul_(1.0 - ema_tau).add_(ps.data, alpha=ema_tau)
             for bt, bs in zip(ac_ema.buffers(), ac.buffers()):
                 bt.copy_(bs)
+        surv = cT.detach()
 
         # ------------------------------------------------------------------
         # 4. Logging, Real-MuJoCo Evaluation & Checkpointing

@@ -151,7 +151,7 @@ def render_clips(
             v_t = torch.tensor(d.qvel[m2u_v], dtype=torch.float32, device=device).unsqueeze(0)
             f_next = torch.tensor([s0 + step + 1], dtype=torch.long, device=device)
             lk_t2 = torch.tensor([locked], dtype=torch.bool, device=device)
-            _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
+            _, _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
             a_prev = a
             p_new = helper.proprio_step(q_t, v_t, a_prev)
             prop_hist = torch.cat([prop_hist[:, 1:], p_new.unsqueeze(1)], dim=1)
