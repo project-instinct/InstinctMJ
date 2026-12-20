@@ -18,10 +18,11 @@ class AcpRlEnv(InstinctRlEnv):
     def __init__(self, cfg, *args, **kwargs):
         if hasattr(cfg, "sync_perception"):
             cfg.sync_perception()
-        super().__init__(cfg=cfg, *args, **kwargs)
+        super().__init__(cfg, *args, **kwargs)
 
     def load_managers(self) -> None:
         super().load_managers()
+        self._collector = None
         self._skip_next_sim_forward = False
         compute = self.termination_manager.compute
         sim_forward = self.sim.forward
@@ -33,6 +34,9 @@ class AcpRlEnv(InstinctRlEnv):
             return sim_forward(*args, **kwargs)
 
         def compute_with_fresh_kinematics(*args, **kwargs):
+            if self._collector is not None:
+                self._collector.refresh()
+                return compute(*args, **kwargs)
             sim_forward()
             # When auto_reset=False and no step/interval events write sim state between
             # termination_manager.compute() and step()'s post-reset sim.forward(), qpos/qvel
@@ -48,6 +52,16 @@ class AcpRlEnv(InstinctRlEnv):
 
         self.sim.forward = guarded_forward
         self.termination_manager.compute = compute_with_fresh_kinematics
+
+    def install_collector(self, collector) -> None:
+        """Keep the manager step/reset order, including all four delayed actuator writes and history updates."""
+        if self._collector is not None or self.cfg.auto_reset:
+            raise ValueError("Native ACP collection requires one collector and explicit resets")
+        self._collector = collector
+        self._can_fuse_substeps = False
+        self.sim.step = collector.substep
+        self.sim.forward = collector.forward
+        self.sim.sense = collector.sense
 
     def reset(self, *args, **kwargs):
         self._skip_next_sim_forward = False

@@ -6,12 +6,13 @@
     (``Instinct-ACP-Stage3-Nabla-G1-v1`` / Depth variant)
 
 Design:
-  * Reuses 100% of ``ACPRunner`` / ``ACPStage3Runner`` infrastructure: real ``mjwarp`` collection,
+  * Reuses the ACPRunner and ACPStage3Runner collection loop, with MJWarp by default or
+    NablaEngine via ``--agent.nabla-collect True``. Both paths share
     ``ACPMDP`` / ``ACPStage3MDP`` rewards & terminations, ``ReturnSampler`` adaptive bins,
     ``EpisodeRecorder`` + hindsight labeling + ``PartitionedReplay`` + ``AttentionContactPlanner``
     + ``PlannerTrainer``, Stage 2 ``eta_obs`` / ``eta_rew`` schedules, Stage 3 dual critics (``Vm``
     + ``Vfs``), separate return normalization, ``StumbleHead``, and ``OnPolicyRunner`` / ONNX export.
-  * Replaces ONLY the learned neural world model with ``ACPNablaPhysics`` (exact GPU-differentiable
+  * Replaces the learned neural world model with ``ACPNablaPhysics`` (exact GPU-differentiable
     MuJoCo physics via ``NablaEngine``) + NablaMimic median-relative per-sample action cotangent
     clipping (``clip_rows_to_median``) at every step of the ``H``-step BPTT rollout.
   * Zero world model training (``wm_only_iters=0``, ``wm_batches=1`` no-op except Stage 3's
@@ -44,6 +45,8 @@ from .stage3_runner import ACPStage3Runner
 class ACPNablaCfg:
     """Additional hyperparameters mixed into ACP runner configs for NablaEngine physics."""
 
+    nabla_collect: bool = False
+    """Use NablaEngine dynamics, contact tables and rays for real collection as well as imagination."""
     cuda_graph_policy: bool = True
     """Capture the imagination rollout, backward pass and fixed-size critic epochs."""
     nabla_artifact: str = ""
@@ -164,6 +167,12 @@ class ACPNablaMixin:
             contact_temp=self.cfg.get("nabla_contact_temp", 2.0),
             device=self.device,
         )
+
+        if self.cfg.get("nabla_collect", False):
+            from .nabla_collect import NablaCollector
+
+            self.native_collector = NablaCollector(self)
+            self.unwrapped.install_collector(self.native_collector)
 
         # Explicit geometry-only rewards, force-VJP artifacts and disabled
         # label gradients keep their existing behavior.
@@ -674,7 +683,7 @@ class ACPNablaMixin:
         if self.opt_pods is not None and "opt_pods" in ck:
             try:
                 self.opt_pods.load_state_dict(ck["opt_pods"])
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - retain compatibility with old optional PODS sidecars
                 print(f"[INFO] Skipped loading opt_pods state ({exc})", flush=True)
         self.wall_offset, self.sim_steps = ck.get("wall_time", 0.0), ck.get("sim_steps", 0)
         if self.latent_dec is not None and "latent_dec" in ck:

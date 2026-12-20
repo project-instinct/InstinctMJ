@@ -286,6 +286,7 @@ class ACPNablaPhysics:
             if np.prod(np.maximum(span, 1.0)) < len(ter.meshes):
                 cell = 0.25
         torch_ffi.set_terrain(ter, device=device, cell=cell)
+        self.terrain, self.cell = ter, cell
         dr_keys = [k for k in self._com_layout if k != "com_offset"]
         print(
             f"[INFO] ACP NablaEngine ready: engine={self.info['engine']} nq={self.info['nq']} nv={self.info['nv']} "
@@ -311,6 +312,7 @@ class ACPNablaPhysics:
         # NablaEngine assigns virtual pair index (NPAIR + t) to terrain_geoms[t] = [geom_id, floor_pair_id, ...]
         tgeoms = self.info.get("terrain_geoms") or []
         ter_slots = [base_slots[int(tg[1])] if 0 <= int(tg[1]) < len(base_slots) else -1 for tg in tgeoms]
+        self.pair_source_bodies = source_bodies
         self._pair_to_slot = torch.tensor(base_slots + ter_slots, dtype=torch.long, device=device)
 
     def _setup_dr_params(self, env, meta: dict | None) -> None:
