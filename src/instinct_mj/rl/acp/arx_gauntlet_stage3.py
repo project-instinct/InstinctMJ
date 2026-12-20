@@ -53,21 +53,23 @@ class Config(Stage3Config):
     run_name: str = "arx_gauntlet"
     free_frac: float = 0.70
     action_blend: float = (
-        0.72  # 1.0 disables filtering. Gripper commands always pass through.
+        0.95  # 1.0 disables filtering. Gripper commands always pass through.
     )
-    anchor: float = 0.35
-    rate: float = 0.22
-    acceleration: float = 0.12
-    action_noise: float = 0.015
-    imagine_action_noise: float = 0.015
-    pods_step_rms: float = 0.012
+    anchor: float = 0.08
+    rate: float = 0.08
+    acceleration: float = 0.04
+    action_noise: float = 0.025
+    imagine_action_noise: float = 0.025
+    pods_step_rms: float = 0.025
     critic_warmup_steps: int = 0
     verify: bool = False
     log_interval: int = 10
     # Free resets only. Warm starts below are conditional on the sampled stage.
     stage_fractions: tuple[float, float, float, float] = (0.30, 0.30, 0.20, 0.20)
     bridge_start: float = 0.5
-    max_ep_steps: int = 2000
+    max_ep_steps: int = 900
+    collect_steps: int = 4
+    stall_steps: int = 450
     interaction_start: float = 0.5
 
 
@@ -416,10 +418,15 @@ class Course:
             on_rack[:, None],
         )
         # Follow edge_grip's lift, carry at ~0.75 m, then lower onto the
-        # sills. Avoid asking the planner to lower a board mid-lift.
+        # sills. Break the crouch-lift deadlock by commanding lift height once
+        # the robot has crouched to grip the plank OR once the plank rises.
         lifted = ((plank[:, 2] - self.rest[2]) / 0.12).clamp(0, 1)
+        crouched = ((0.56 - q[:, 2]) / 0.08).clamp(0, 1) * (
+            (q[:, :2] - self.pick[:2]).norm(dim=-1) < 0.45
+        ).float()
+        lift_cmd = torch.maximum(lifted, crouched)
         remaining = (plank[:, :2] - self.target[:2]).norm(dim=-1)
-        carry = lifted * ((remaining - 0.04) / 0.18).clamp(0, 1)
+        carry = lift_cmd * ((remaining - 0.04) / 0.18).clamp(0, 1)
         dest[:, 2] = self.target[2] + (0.75 - self.target[2]) * carry
         delta = dest - plank[:, :3]
         step = delta * (0.24 / delta.norm(dim=-1, keepdim=True).clamp_min(0.24))
@@ -541,7 +548,7 @@ class Trainer:
         self.state = self.reset(torch.arange(cfg.num_envs, device="cuda"))
         self.ring = {}
         for key, x in self.state.items():
-            if key not in ("warm", "length", "passed"):
+            if key not in ("warm", "length", "passed", "best_x", "stall"):
                 dtype = torch.float16 if key in ("down", "front") else x.dtype
                 self.ring[key] = torch.empty(
                     (cfg.ring_buffer_steps, *x.shape), device="cuda", dtype=dtype
@@ -584,6 +591,8 @@ class Trainer:
             "down": down,
             "front": front,
             "length": torch.zeros_like(frame),
+            "best_x": q[:, 0].clone(),
+            "stall": torch.zeros_like(frame),
         }
 
     def sense(self, s, noise, nfree):
@@ -681,10 +690,22 @@ class Trainer:
         nxt = self.advance(s, a + cfg.action_noise * torch.randn_like(a), pack)
         nxt["length"] += 1
         q = nxt["q"]
+        progressed = (q[:, 0] < (s["best_x"] - 0.05)) | (
+            (q[:, self.course.plank][:, :3] - s["q"][:, self.course.plank][:, :3])
+            .norm(dim=-1)
+            > 0.005
+        )
+        nxt["best_x"] = torch.minimum(s["best_x"], q[:, 0])
+        nxt["stall"] = torch.where(
+            progressed, torch.zeros_like(s["stall"]), s["stall"] + 1
+        )
+        stalled = nxt["stall"] >= cfg.stall_steps
+        stalled[self.nfree :] = False
         done = (
             (self.course.fall_ratio(q) > 1)
             | (q[:, 0] < scene.FINISH)
             | (nxt["length"] >= cfg.max_ep_steps)
+            | stalled
         )
         # Record first forward crossings per episode (free rows only).
         boundary = self.course.hinges - 0.28
@@ -761,6 +782,28 @@ class Trainer:
 
         def progress(p):
             return torch.sigmoid((c.hinges - 0.18 - p[:, 0:1]) * 8).sum(-1)
+
+        # Broad handle-reach shaping so robots approaching locked doors from
+        # 0.8–1.2 m away (or laterally offset) receive a clean gradient toward
+        # the brass lever instead of stalling at the door leaf.
+        from instinct_mj.rl.acp.arx_dualcam_stage3 import _extract_door_front_handle_w
+
+        p_hdl, _, _ = _extract_door_front_handle_w(c.helper, lq)
+        _, _, _, _, _, _, bp_f, bR_f, _, _ = c.helper.extract_robot_fk(lq, lv)
+        r_grasp = bp_f[:, RIGHT_HAND_IDX] + mv(
+            bR_f[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
+        )
+        l_grasp = bp_f[:, LEFT_HAND_IDX] + mv(
+            bR_f[:, LEFT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
+        )
+        d_hand_hdl = torch.minimum(
+            torch.linalg.norm(r_grasp - p_hdl, dim=-1),
+            torch.linalg.norm(l_grasp - p_hdl, dim=-1),
+        )
+        rf = rf + c.helper.dt * lock.float() * (
+            2.2 * torch.exp(-(d_hand_hdl**2) / (0.85**2))
+            + 1.5 * torch.exp(-((lq[:, 1] - (-0.88)) ** 2) / (0.28**2))
+        )
 
         # Keep credit for cleared doors when the local task switches back
         # to a locked door. Otherwise waiting in a doorway earns more return.
@@ -1014,7 +1057,8 @@ class Trainer:
         timings = []
         for it in range(1, cfg.iters + 1):
             start = time.perf_counter()
-            q = self.collect()
+            for _ in range(max(1, cfg.collect_steps)):
+                q = self.collect()
             batch = self.sample()
             self.ac.requires_grad_(False)
             try:

@@ -337,7 +337,14 @@ def waypoint(q, hinges):
     lane = torch.sigmoid((GAP[0] + 2.0 - x) * 4) * torch.sigmoid((x - GAP[0] + 1.7) * 4)
     gx = hinges[0] - 1.05 + (hinges[1] - hinges[0]) * cleared[:, 0]
     gx = gx + (hinges[2] - hinges[1]) * cleared[:, 1] - 1.15 * cleared[:, 2]
-    gy = -0.78 + 0.28 * lane + 0.18 * cleared[:, 2]
+    # Align the right-hand shoulder with the brass lever (y=-0.82) when
+    # approaching locked doors 1 & 3, and center at y=-0.68 for push door 2.
+    near_lock1 = torch.sigmoid((x - (hinges[0] - 0.05)) * 6)
+    near_lock3 = torch.sigmoid((hinges[1] - 0.65 - x) * 4) * torch.sigmoid(
+        (x - (hinges[2] - 0.05)) * 6
+    )
+    lock_bias = -0.18 * torch.clamp(near_lock1 + near_lock3, 0.0, 1.0)
+    gy = -0.70 + lock_bias + 0.20 * lane + 0.10 * cleared[:, 2]
     return torch.stack((gx, gy, torch.full_like(x, 0.76)), dim=-1)
 
 
