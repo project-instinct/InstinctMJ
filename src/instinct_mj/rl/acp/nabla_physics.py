@@ -139,36 +139,6 @@ def _resolve_acp_artifact(artifact: str) -> tuple[str, dict | None]:
     )
 
 
-def _current_terrain_artifact(path, meta):
-    """Rebuild a pre-ABI-change ACP artifact from its companion XML and build options."""
-    from nablaengine import engines, torch_ffi
-    from nablaengine.params import PhysicsParams
-    from nablaengine.terrain import TERRAIN_ABI, TerrainConfig
-
-    info = json.loads(Path(path).read_text())
-    # NablaEngine v5 uploads the complete v4 prefix. Respect compatible
-    # prebuilt artifacts, as torch_ffi.load does, without a startup rebuild.
-    if info.get("terrain_abi") == 4 and TERRAIN_ABI == 5:
-        return path
-    if info.get("terrain_abi") == TERRAIN_ABI or not info.get("terrain"):
-        return path
-    if not meta or not meta.get("xml") or info.get("actuator"):
-        # A standalone artifact lacks the source model. Let the loader report the ABI mismatch.
-        return path
-    model = mujoco.MjModel.from_xml_path(meta["xml"])
-    engines.prefer_forest(model)
-    fields = list(info.get("params") or ())
-    extra = fields.pop() if fields and isinstance(fields[-1], dict) else {}
-    return str(torch_ffi.build(
-        info["arch"], model=model, foot_pairs=info["foot_pairs"], set_current=False,
-        terrain=TerrainConfig(**info["terrain"]), com_body=info["com_body"],
-        params=PhysicsParams(fields=tuple(fields), **extra) if fields else None,
-        max_contacts=info["maxcon"], max_rows=info["nefc"], contact_forces="substeps",
-        contact_surrogate=not info.get("contact_grad", False),
-        contact_grad=info.get("contact_grad", False),
-    ))
-
-
 class ContactLabelSTE:
     """Force-based forward label with the pose derivative of a 3D clearance sigmoid.
 
@@ -233,12 +203,18 @@ class ACPNablaPhysics:
         self.contact_temp = float(contact_temp)
 
         art_path, meta = _resolve_acp_artifact(artifact)
-        art_path = _current_terrain_artifact(art_path, meta)
         self.info = torch_ffi.init(device=device, artifact=art_path)
+        forces = self.info.get("contact_forces") or {}
+        if forces.get("mode") != "substeps" or not self.info.get("ctrl_schedule") or not self.info.get("compact_grid"):
+            raise RuntimeError(
+                "ACP requires a forest terrain artifact with ctrl_schedule, compact_grid and "
+                f"contact_forces='substeps'. Rebuild {art_path} with "
+                "python -m instinct_mj.rl.acp.build_nabla_model --export-spec --build"
+            )
         self._meta = meta or {}
         self._com_words = int(self.info.get("com_words", 3))
         self._com_layout = self.info.get("com_layout") or {"com_offset": [0, 3]}
-        self._has_contact_grad = bool(self.info.get("contact_grad", False))
+        self._has_contact_grad = self.info["contact_grad"]
         self.nabla_grad_decay = float(nabla_grad_decay)
         self.nabla_cone_mu = float(nabla_cone_mu)
         self.nabla_impulse_clip = nabla_impulse_clip
@@ -249,11 +225,6 @@ class ACPNablaPhysics:
         if delay and nabla_substep_lag is False:
             raise ValueError("Disable actuator delay in the environment before setting nabla_substep_lag=False")
         self.substep_lag = delay if nabla_substep_lag is None else nabla_substep_lag
-        forces = self.info.get("contact_forces") or {}
-        # Legacy last-only builds must still read every physics step.
-        self.split_steps = forces.get("mode") != "substeps" or (
-            self.substep_lag and not self.info.get("ctrl_schedule", False)
-        )
 
         # Verify joint ordering, dimensions, and timestep match live ACP robot
         robot = env.scene["robot"]
@@ -295,7 +266,7 @@ class ACPNablaPhysics:
             f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} com_words={self._com_words} "
             f"dr={dr_keys} contact_grad={self._has_contact_grad} forces={forces.get('mode')} "
             f"z_cull={(self.info.get('terrain') or {}).get('z_cull', False)} "
-            f"substep_lag={self.substep_lag} split_steps={self.split_steps} | "
+            f"substep_lag={self.substep_lag} | "
             f"terrain: {n_boxes} boxes, {len(ter.capsules)} capsules, {len(ter.cylinders)} cylinders, "
             f"{len(ter.spheres)} spheres, {len(ter.ellipsoids)} ellipsoids, {len(ter.meshes)} convex hulls, cell={cell} m, "
             f"{n_hfs} native hfields ({n_floats * 4 / 1e6:.2f} MB)",
@@ -435,7 +406,6 @@ class ACPNablaPhysics:
     ):
         """Exact differentiable 1-control-step ACP transition with official PhysicsParams DR, exact integer substep
         action delay, and multi-substep world-Z contact force readout (with differentiable STE VJP when available)."""
-        B = qpos.shape[0]
         if warm is None:
             warm = torch.zeros_like(qvel)
 
@@ -447,56 +417,30 @@ class ACPNablaPhysics:
         if self.substep_lag:
             ctrl_prev = self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a_prev) - bias
             lag = xi[..., XI_LAG]
-
-        def advance(q, v, w, ctrl, steps, decay):
-            result = self.torch_ffi.step(
-                q, v, w, ctrl, fric, com_full, iterations=self.iterations, substeps=steps,
-                normal=self.normal, clamp_kv=0, contacts=self._has_contact_grad, grad_decay=decay, cone_mu=self.nabla_cone_mu,
-                impulse_clip=self.nabla_impulse_clip,
-            )
-            # Read the just-launched step's buffer on the same stream. Capture
-            # the reduction itself so replay never consults Python's last step.
-            table = (self.torch_ffi.contact_table(result[3], substeps=steps) if self._has_contact_grad
-                     else self.torch_ffi.last_contacts(self.device))
-            if table is None or "force" not in table:
-                raise RuntimeError("ACP needs a NablaEngine artifact with contact_forces='substeps'")
-            pair = table["pair"].reshape(B, -1, table["pair"].shape[-1])
-            return *result[:3], pair, table["force"][..., 2].reshape_as(pair)
-
-        if not self.split_steps:
+            # Preserve reverse-order FP32 additions into a and a_prev across delayed substeps.
+            ctrl = torch.stack([torch.where(lag > s, ctrl_prev, ctrl_now) for s in range(self.substeps)], dim=1)
+        else:
             ctrl = ctrl_now
+
+        qpos_s, qvel_s, warm_s, raw = self.torch_ffi.step(
+            qpos, qvel, warm, ctrl, fric, com_full, iterations=self.iterations, substeps=self.substeps,
+            normal=self.normal, clamp_kv=0, contacts=True, grad_decay=self.nabla_grad_decay,
+            cone_mu=self.nabla_cone_mu, impulse_clip=self.nabla_impulse_clip,
+        )
+        if not self._has_contact_grad:
+            forces = self.torch_ffi.reduce_contacts(raw, self._pair_to_slot, NUM_CONTACT, self.substeps)
+            fz_max = forces["force_xyz"][..., 2].abs().amax(dim=1)
+        else:
+            table = self.torch_ffi.contact_table(raw, substeps=self.substeps)
+            pair, fz = table["pair"], table["force"][..., 2]
             if self.substep_lag:
-                # Keep the original reverse-order additions into a and a_prev. A broadcast
-                # where would use a different FP32 reduction across the substep dimension.
-                ctrl = torch.stack([torch.where(lag > s, ctrl_prev, ctrl_now) for s in range(self.substeps)], dim=1)
-            qpos_s, qvel_s, warm_s, pair, fz = advance(qpos, qvel, warm, ctrl, self.substeps, self.nabla_grad_decay)
-            if self.substep_lag and self._has_contact_grad:
-                # Preserve the split reduction shape and sequential tie weights for the STE.
-                for s in range(self.substeps):
+                # Keep sequential tie weights for the delayed-control STE.
+                fz_max = self._world_fz_per_link(pair[:, :1], fz[:, :1])
+                for s in range(1, self.substeps):
                     peak = self._world_fz_per_link(pair[:, s : s + 1], fz[:, s : s + 1])
-                    fz_max = peak if s == 0 else torch.maximum(fz_max, peak)
+                    fz_max = torch.maximum(fz_max, peak)
             else:
                 fz_max = self._world_fz_per_link(pair, fz)
-        else:
-            qpos_s, qvel_s, warm_s = qpos, qvel, warm
-            pairs, forces = [], []
-            for s in range(self.substeps):
-                ctrl = torch.where(lag > s, ctrl_prev, ctrl_now) if self.substep_lag else ctrl_now
-                # Decay the incoming state cotangent once per control interval.
-                qpos_s, qvel_s, warm_s, pair, fz = advance(
-                    qpos_s, qvel_s, warm_s, ctrl, 1, self.nabla_grad_decay if s == 0 else 1.0,
-                )
-                if self._has_contact_grad:
-                    # Preserve the optional STE's tie gradients across equal peaks.
-                    peak = self._world_fz_per_link(pair, fz)
-                    fz_max = peak if s == 0 else torch.maximum(fz_max, peak)
-                else:
-                    # pair is already an int32 copy. Save the strided force channel
-                    # before the next step and reduce all substeps in one scatter.
-                    pairs.append(pair)
-                    forces.append(fz.contiguous())
-            if not self._has_contact_grad:
-                fz_max = self._world_fz_per_link(torch.cat(pairs, 1), torch.cat(forces, 1))
 
         S1 = self.mj_to_state(qpos_s, qvel_s)
         fk1 = self.fk_all(S1)
