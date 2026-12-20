@@ -24,18 +24,30 @@ from instinct_mj.rl.acp.arx_gauntlet_stage3 import (
     Config,
     Course,
 )
-from instinct_mj.rl.supermimic.rotations import quat_to_mat
 
 CASES = {
-    "locked_center": (48.93, -0.69, 0.0, False),
-    "locked_offset": (49.18, -0.9, 0.14, False),
-    "locked_angle": (48.82, -0.46, -0.16, False),
-    "push": (48.94, -0.68, 0.0, True),
+    "locked_center": (48.93, -0.69, 0.0),
+    "locked_offset": (49.18, -0.9, 0.14),
+    "locked_angle": (48.82, -0.46, -0.16),
+}
+# Additional local starts for camera and manipulation diagnostics. These
+# never count as a complete gauntlet traversal.
+PROBES = {
+    "bridge": (scene.GAP[0] + 0.61, scene.GAP[1], math.pi / 2),
+    "push": (scene.DOORS[1] + 0.85, -0.68, 0.0),
+    "last_lock": (scene.DOORS[2] + 0.85, -0.68, 0.0),
 }
 
 
 def picture(renderer, m, d, camera, pack, locked):
-    camera.lookat[:] = [d.qpos[0] - 0.35, -0.52, 1.03]
+    # Raise the spectator view near the gap so the bank faces don't hide
+    # the placement. The robot's depth cameras keep their calibrated poses.
+    near = np.clip((2.2 - abs(d.qpos[0] - scene.GAP[0])) / 1.25, 0.0, 1.0)
+    near = near * near * (3 - 2 * near)
+    camera.azimuth = 112.0 - 20.0 * near
+    camera.elevation = -16.0 - 30.0 * near
+    camera.distance = 3.35 + 0.35 * near
+    camera.lookat[:] = [d.qpos[0] - 0.35, -0.52, 1.03 - 0.38 * near]
     renderer.update_scene(d, camera)
     # Only change the visualization copy. Keep collision and depth opaque.
     foreground = {
@@ -70,7 +82,8 @@ def picture(renderer, m, d, camera, pack, locked):
             cv2.LINE_AA,
         )
     status = "    ".join(
-        f"{i + 1} {'LOCKED' if l else 'OPEN LATCH'}" for i, l in enumerate(locked)
+        f"{i + 1} {'PUSH' if not scene.DOOR_HAS_HANDLE[i] else ('LOCKED' if l else 'RELEASED')}"
+        for i, l in enumerate(locked)
     )
     cv2.rectangle(image, (10, 12), (475, 44), (24, 34, 44), -1)
     cv2.putText(
@@ -109,31 +122,39 @@ def evaluate(args):
     c.ema.eval()
     args.output.mkdir(exist_ok=True, parents=True)
     camera = mujoco.MjvCamera()
-    camera.azimuth, camera.elevation, camera.distance = 112.0, -16.0, 3.35
-    latch = [m.actuator("door_latch" + s).id for s in scene.SUFFIX]
+    latch = [m.actuator("door_latch" + scene.SUFFIX[i]).id for i in scene.HANDLE_DOORS]
     with mujoco.Renderer(m, height=576, width=1024) as renderer:
         for case in args.cases:
-            x, y, dyaw, push = CASES[case]
+            x, y, dyaw = (CASES | PROBES)[case]
             d = mujoco.MjData(m)
             q = c.standing_pose(c.stand.new_tensor([math.pi + dyaw]))
             q[0, :2] = q.new_tensor([x, y])
             q[:, c.angles] = 0.0
             q[:, c.handles] = 0.0
-            for j, a in enumerate(c.cam.boxes):
-                start = (46.5, -0.58, 0.23) if push and not j else scene.PARK[j]
-                q[0, a : a + 7] = q.new_tensor([*start, 1, 0, 0, 0])
+            q[:, c.plank] = c.rest
+            if case == "bridge":
+                q = c.ds.qpos[c.edge[:1]].clone()
+            elif case in ("push", "last_lock"):
+                q[0, c.plank] = q.new_tensor([*scene.PLANK_TARGET, 1, 0, 0, 0])
             d.qpos[:] = q.cpu().numpy()[0, mq]
             mujoco.mj_forward(m, d)
             v = q.new_zeros(1, m.nv)
-            locks = torch.tensor(scene.DOOR_HAS_HANDLE, dtype=torch.bool, device=q.device).unsqueeze(0)
-            unlocked = ~np.asarray(scene.DOOR_HAS_HANDLE, dtype=bool)
-            hist, down, front = c.histories(
-                q, v, q.new_zeros(1, ACT_DIM), q.new_zeros(1, 29)
+            locks = torch.tensor(
+                scene.DOOR_HAS_HANDLE, dtype=torch.bool, device=q.device
+            ).unsqueeze(0)
+            unlocked = np.zeros(len(latch), bool)
+            bias = q.new_zeros(1, 29)
+            action = (
+                c.holding_action(q, bias)
+                if case == "bridge"
+                else q.new_zeros(1, ACT_DIM)
             )
-            action = q.new_zeros(1, ACT_DIM)
+            hist, down, front = c.histories(q, v, action, bias)
             dest = args.output / f"{case}.mp4"
             deltas = []
-            passed = 0
+            initial = sum(x < door - 0.28 for door in scene.DOORS)
+            passed = initial
+            crossed = False
             result = "timeout"
             with imageio.get_writer(
                 dest,
@@ -145,10 +166,11 @@ def evaluate(args):
                 for t in range(args.steps):
                     locks = c.latch(q, v, locks)
                     lk = locks[0].cpu().numpy()
-                    unlocked |= ~lk
-                    m.actuator_gainprm[latch, 0] = scene.LATCH_KP * lk
-                    m.actuator_biasprm[latch, 1] = -scene.LATCH_KP * lk
-                    m.actuator_biasprm[latch, 2] = -scene.LATCH_KV * lk
+                    active = lk[list(scene.HANDLE_DOORS)]
+                    unlocked |= ~active
+                    m.actuator_gainprm[latch, 0] = scene.LATCH_KP * active
+                    m.actuator_biasprm[latch, 1] = -scene.LATCH_KP * active
+                    m.actuator_biasprm[latch, 2] = -scene.LATCH_KV * active
                     vec, depth, _, pack = c.observe(q, v, locks, hist, down, front, 0.0)
                     if t % 2 == 0:
                         writer.append_data(picture(renderer, m, d, camera, pack, lk))
@@ -159,9 +181,12 @@ def evaluate(args):
                             (action[:, :29] - previous[:, :29]).square().mean()
                         )
                     ctrl = c.helper.action_to_ctrl(action, c.cfg.action_scale)
-                    d.ctrl[:] = np.pad(ctrl[0].cpu().numpy(), (0, 2))[mu]
+                    d.ctrl[:] = np.pad(
+                        ctrl[0].cpu().numpy(), (0, m.nu - ctrl.shape[1])
+                    )[mu]
                     mujoco.mj_step(m, d, nstep=4)
                     mujoco.mj_forward(m, d)
+                    prev_q = q
                     q = torch.as_tensor(d.qpos[eq], device="cuda", dtype=torch.float32)[
                         None
                     ]
@@ -177,23 +202,30 @@ def evaluate(args):
                     hist = append(hist, c.helper.proprio_step(q, v, action))
                     down = append(down, pack["d_dn"])
                     front = append(front, pack["d_fw"])
-                    if q[0, 2] < 0.44 or quat_to_mat(q[:, 3:7])[0, 2, 2] < 0.55:
+                    if c.fall_ratio(q)[0] > 1:
                         result = "fall"
                         break
+                    if scene.missed_bridge(prev_q, q, q[:, c.plank])[0]:
+                        result = "missed bridge"
+                        break
+                    if prev_q[0, 0] >= scene.GAP[0] and q[0, 0] < scene.GAP[0]:
+                        crossed = True
                     if passed < 3 and q[0, 0] < scene.DOORS[passed] - 0.28:
                         if lk[passed]:
                             result = "invalid crossing"
                             break
                         passed += 1
-                    if passed == 3 and q[0, 0] < 40.95:
-                        result = "finished"
+                    if passed == 3 and q[0, 0] < scene.FINISH:
+                        result = "probe finished" if case in PROBES else "finished"
                         break
             print(
                 case,
                 result,
                 "doors",
-                passed,
-                "unlocked",
+                passed - initial,
+                "bridge crossed",
+                crossed,
+                "unlocked 1/3",
                 unlocked,
                 "steps",
                 t + 1,
@@ -210,7 +242,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", default=DEFAULT_CKPT)
     parser.add_argument("--dataset", default=DEFAULT_DATA)
-    parser.add_argument("--steps", type=int, default=1100)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--steps", type=int, default=Config.max_ep_steps)
+    parser.add_argument(
+        "--cases", nargs="+", choices=CASES | PROBES, default=list(CASES)
+    )
     parser.add_argument("--output", type=Path, default=Path("acp_videos/gauntlet"))
     evaluate(parser.parse_args())

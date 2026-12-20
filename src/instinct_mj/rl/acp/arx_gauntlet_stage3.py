@@ -1,4 +1,4 @@
-"""Dual-camera Stage 3 with three independent locks and two movable obstacles."""
+"""Dual-camera Stage 3 with two locks, a handle-free door and the edge_grip crossing."""
 
 from __future__ import annotations
 
@@ -30,16 +30,18 @@ from instinct_mj.rl.acp.arx_dualcam_stage3 import (
     assemble_stage3_free_obs,
     compute_stage3_free_reward_and_done,
 )
-from instinct_mj.rl.acp.arx_dynamic_scene import load_arx_dynamic_dataset
+from instinct_mj.rl.acp.arx_dynamic_scene import TILE_ORIGINS, load_arx_dynamic_dataset
 from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     ACT_DIM,
+    LEFT_HAND_IDX,
     PROPRIO_HIST,
+    RIGHT_HAND_IDX,
     GenericArxEnvHelper,
 )
 from instinct_mj.rl.acp.optim import CapturedUpdate
 from instinct_mj.rl.acp.runner import lambda_return_targets
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
-from instinct_mj.rl.supermimic.rotations import quat_to_mat
+from instinct_mj.rl.supermimic.rotations import mv, quat_to_mat, yaw_mat
 
 DEFAULT_CKPT = "/tmp/arx_s2_4000/dual_s2_model_4000_local.pt"
 DEFAULT_DATA = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts_stride"
@@ -52,7 +54,7 @@ class Config(Stage3Config):
     run_name: str = "arx_gauntlet"
     free_frac: float = 0.70
     action_blend: float = (
-        0.85  # 1.0 disables filtering. Gripper commands always pass through.
+        0.72  # 1.0 disables filtering. Gripper commands always pass through.
     )
     anchor: float = 0.35
     rate: float = 0.22
@@ -60,12 +62,11 @@ class Config(Stage3Config):
     action_noise: float = 0.015
     imagine_action_noise: float = 0.015
     pods_step_rms: float = 0.012
-    max_ep_steps: int = 1100
     critic_warmup_steps: int = 0
     verify: bool = False
     log_interval: int = 10
-    crate_probability: float = 0.5
-    locked_probability: float = 1.0  # Doors with handles (DOOR_HAS_HANDLE) are locked; handle-free doors are always unlocked push doors.
+    bridge_start: float = 0.15  # Practice handling the plank in free-goal worlds.
+    max_ep_steps: int = 2000
     interaction_start: float = 0.15  # Free worlds starting at the first handle.
 
 
@@ -82,11 +83,12 @@ class GauntletCamera(DualDepthCameraGPU):
         super().__init__(meta, ds)
         self.sr = DepthRays("cuda", terrain=scene.terrain(), cell=0.5)
         m = mujoco.MjModel.from_xml_path(meta["xml"])
-        self.boxes = [meta["block_qadr"], meta["bridge_qadr"]]
-        names = ["block", "bridge"] + [
-            name + s for name in ("door", "handle") for s in scene.SUFFIX
-        ]
-        self.ids = [m.body(n).id for n in names]
+        self.bridge = m.body("bridge").id
+        self.doors = [m.body("door" + s).id for s in scene.SUFFIX]
+        self.levers = {
+            j: m.body("handle" + scene.SUFFIX[j]).id for j in scene.HANDLE_DOORS
+        }
+        ids = {self.bridge, *self.doors, *self.levers.values()}
         # pybind enum membership is asymmetric for NumPy integer scalars.
         # Give BodyScene typed mjtGeom values for the capsule dispatch.
         from types import SimpleNamespace
@@ -100,7 +102,7 @@ class GauntletCamera(DualDepthCameraGPU):
             geom_type=list(map(mujoco.mjtGeom, m.geom_type)),
         )
         self.dyn = BodyScene(
-            view, geom_ids=[i for i, b in enumerate(m.geom_bodyid) if b in self.ids]
+            view, geom_ids=[i for i, b in enumerate(m.geom_bodyid) if b in ids]
         )
         self.hinges = torch.tensor(scene.DOORS, device="cuda")
         self.angles = torch.tensor(meta["doors_q_idx"], device="cuda")
@@ -109,10 +111,10 @@ class GauntletCamera(DualDepthCameraGPU):
     def slots(self, q):
         pos = q.new_zeros(len(q), self.dyn.nbody, 3)
         quat = q.new_zeros(len(q), self.dyn.nbody, 4)
-        for b, a in zip(self.ids[:2], self.boxes, strict=True):
-            pos[:, b] = q[:, a : a + 3]
-            quat[:, b] = q[:, a + 3 : a + 7]
-        d, h = q[:, self.angles], q[:, self.handles]
+        a = self.bridge_qadr
+        pos[:, self.bridge] = q[:, a : a + 3]
+        quat[:, self.bridge] = q[:, a + 3 : a + 7]
+        d, h = q[:, self.angles], handle_columns(q, self.handles)
         cd, sd, ch, sh = (
             torch.cos(d / 2),
             -torch.sin(d / 2),
@@ -122,13 +124,13 @@ class GauntletCamera(DualDepthCameraGPU):
         z = torch.zeros_like(d)
         qd = torch.stack((cd, z, z, sd), -1)
         qh = torch.stack((cd * ch, cd * sh, sd * sh, sd * ch), -1)
-        for j in range(3):
-            door, handle = self.ids[2 + j], self.ids[5 + j]
+        for j, door in enumerate(self.doors):
             pos[:, door, 0] = self.hinges[j]
+            quat[:, door] = qd[:, j]
+        for j, handle in self.levers.items():
             pos[:, handle, 0] = self.hinges[j] - 0.9 * torch.sin(d[:, j])
             pos[:, handle, 1] = -0.9 * torch.cos(d[:, j])
             pos[:, handle, 2] = 0.98
-            quat[:, door] = qd[:, j]
             quat[:, handle] = qh[:, j]
         return self.dyn.slots(pos, quat)
 
@@ -140,15 +142,75 @@ class GauntletCamera(DualDepthCameraGPU):
         return p, R, bp[:, 0], br[:, 0], self.slots(q)
 
 
+def handle_columns(x, indices):
+    """Insert a zero in the push door column without adding a phantom joint."""
+    real = x[:, indices]
+    return torch.stack(
+        [
+            real[:, scene.HANDLE_DOORS.index(i)]
+            if has
+            else torch.zeros_like(real[:, 0])
+            for i, has in enumerate(scene.DOOR_HAS_HANDLE)
+        ],
+        dim=-1,
+    )
+
+
+def map_edge_grip(ds, meta):
+    """Rigidly move Tile 2 into the corridor. Free-joint angular rates are body-local."""
+    edge = ds.frame_obj_kind == 1
+    origin = ds.qpos.new_tensor(TILE_ORIGINS[2])
+    target = ds.qpos.new_tensor(scene.GAP)
+    flip = ds.qpos.new_tensor([-1.0, -1.0, 1.0])
+
+    def point(x):
+        return (x - origin) * flip + target
+
+    for a, b in ((0, 0), (meta["bridge_qadr"], meta["bridge_vadr"])):
+        ds.qpos[edge, a : a + 3] = point(ds.qpos[edge, a : a + 3])
+        w, x, y, z = ds.qpos[edge, a + 3 : a + 7].unbind(-1)
+        ds.qpos[edge, a + 3 : a + 7] = torch.stack((-z, -y, x, w), -1)
+        ds.qvel[edge, b : b + 3] *= flip
+    ds.frame_tile_origin[edge] = target
+    ds.goal_pos_w[edge] = point(ds.goal_pos_w[edge])
+    ds.goal_yaw[edge] += math.pi
+    ds.ref_body_pos[edge] = point(ds.ref_body_pos[edge])
+    ds.ref_body_rot[edge] *= flip[:, None]
+    for pos, valid in (
+        (ds.region_pos_w, ds.region_flag),
+        (ds.next_target_w, ds.next_target_valid),
+    ):
+        mask = edge[:, None] & valid
+        pos[mask] = point(pos[mask])
+    ds.qpos[~edge, meta["bridge_qadr"] : meta["bridge_qadr"] + 7] = ds.qpos.new_tensor(
+        scene.PLANK_START
+    )
+
+
 class Course:
     def __init__(self, meta, cfg, *, evaluation=False):
         if not 0 < cfg.action_blend <= 1:
             raise ValueError("action_blend must be in (0,1]")
         self.cfg = cfg
         self.meta = meta
-        ds = self.ds = load_arx_dynamic_dataset(cfg.dataset, meta)
-        self.helper = GenericArxEnvHelper(ds, meta)
-        self.cam = GauntletCamera(meta, ds)
+        # Stage 2's generic helpers read both free-object channels before
+        # masking by kind. Only bridge and door clips are sampled here. The
+        # unused block channel can share the plank slice without a physics body.
+        view = dict(
+            meta, block_qadr=meta["bridge_qadr"], block_vadr=meta["bridge_vadr"]
+        )
+        ds = self.ds = load_arx_dynamic_dataset(cfg.dataset, view)
+        map_edge_grip(ds, meta)
+        self.helper = GenericArxEnvHelper(ds, view)
+        self.cam = GauntletCamera(view, ds)
+        self.plank = slice(meta["bridge_qadr"], meta["bridge_qadr"] + 7)
+        self.handle_vel = torch.tensor(meta["handles_v_idx"], device="cuda")
+        self.has_handle = torch.tensor(scene.DOOR_HAS_HANDLE, device="cuda")
+        self.target = torch.tensor(scene.PLANK_TARGET, device="cuda")
+        self.pick = torch.tensor(
+            [scene.GAP[0] + 0.61, scene.GAP[1], 0.76], device="cuda"
+        )
+        self.rest = torch.tensor(scene.PLANK_START, device="cuda")
         self.hinges = self.cam.hinges
         self.angles = self.cam.angles
         self.handles = self.cam.handles
@@ -172,7 +234,7 @@ class Course:
         )
         clips = _opening_clips(ds)
         self.stand = ds.qpos[ds.clip_starts[clips[2]]].clone()
-        self.demo = torch.cat(
+        self.door_demo = torch.cat(
             [
                 torch.arange(
                     int(ds.clip_starts[c]),
@@ -182,17 +244,22 @@ class Course:
                 for c in clips
             ]
         )
-        # Bootstrap reach and press gradients within H=16, even before the
-        # free policy learns to approach the first lock. No future demo input.
-        approach = ds.qpos[self.demo, 0] - self.hinges[0]
-        self.reach = self.demo[
-            (approach > 0.22) & (approach < 0.60) & ds.locked[self.demo].bool()
+        edge = ds.clip_names.index("edge_grip")
+        self.edge = torch.arange(
+            int(ds.clip_starts[edge]),
+            int(ds.clip_starts[edge] + ds.clip_lengths[edge]) - 20,
+            device="cuda",
+        )
+        self.demo = torch.cat((self.door_demo, self.edge))
+        # Free warm starts only take a state. Future labels are restricted
+        # to the regularization rows.
+        approach = ds.qpos[self.door_demo, 0] - self.hinges[0]
+        self.reach = self.door_demo[
+            (approach > 0.22) & (approach < 0.60) & ds.locked[self.door_demo].bool()
         ]
         if not len(self.reach) and cfg.interaction_start and not evaluation:
-            raise ValueError(
-                "No locked approach frames. Set --interaction-start 0 to use standing starts only."
-            )
-        self.park = torch.tensor(scene.PARK, device="cuda")
+            raise ValueError("No locked approach frames")
+        self.pickup = self.edge[ds.qpos[self.edge, 0] > scene.GAP[0] + 0.4]
         self.policy = DualCamTrackerAC().cuda()
         self.ema = DualCamTrackerAC().cuda()
         self.planner = DualCamAttentionContactPlanner().cuda()
@@ -219,7 +286,7 @@ class Course:
 
     def latch(self, q, v, locked):
         return scene.latch_state(
-            locked, q[:, self.angles], q[:, self.handles], v[:, self.vel]
+            locked, q[:, self.angles], handle_columns(q, self.handles), v[:, self.vel]
         )
 
     def standing_pose(self, yaw):
@@ -243,37 +310,40 @@ class Course:
         v = q.new_zeros(n, self.meta["nv"])
         q[:, 0] = 48.7 + rand(n) * 0.68
         q[:, 1] = -0.99 + rand(n) * 0.56
-        has_handle = torch.tensor(scene.DOOR_HAS_HANDLE, dtype=torch.bool, device="cuda").unsqueeze(0)
-        locked = has_handle & (rand(n, 3) < self.cfg.locked_probability)
-        q[:, self.angles] = (~locked).float() * (0.04 * rand(n, 3))
-        q[:, self.handles] = 0
-        if self.cfg.interaction_start:
-            at_handle = (~ref) & (rand(n) < self.cfg.interaction_start)
-            starts = self.reach[torch.randint(len(self.reach), (n,), device=q.device)]
-            # Leave the second and third randomized door states intact.
-            stop = self.meta["doors_q_idx"][1]
-            vstop = self.meta["doors_v_idx"][1]
-            q[at_handle, :stop] = self.ds.qpos[starts[at_handle], :stop]
-            v[at_handle, :vstop] = self.ds.qvel[starts[at_handle], :vstop]
-            locked[at_handle, 0] = True
+        locked = self.has_handle.expand(n, -1).clone()
+        q[:, self.angles] = 0.0
+        q[:, self.handles] = 0.0
+        q[:, self.plank] = self.rest
+        mode = rand(n)
+        for pool, use in (
+            (self.reach, mode < self.cfg.interaction_start),
+            (
+                self.pickup,
+                (mode >= self.cfg.interaction_start)
+                & (mode < self.cfg.interaction_start + self.cfg.bridge_start),
+            ),
+        ):
+            if len(pool):
+                ids = use & ~ref
+                src = pool[torch.randint(len(pool), (n,), device=q.device)][ids]
+                q[ids] = self.ds.qpos[src]
+                v[ids] = self.ds.qvel[src]
         q[ref] = self.ds.qpos[f[ref]]
         v[ref] = self.ds.qvel[f[ref]]
-        locked[ref, 0] = self.ds.locked[f[ref]]
-        locked[ref, 1:] = True
-        for j, a in enumerate(self.cam.boxes):
-            on = (rand(n) < self.cfg.crate_probability) & ~ref
-            pos = torch.stack(
-                (
-                    self.hinges[j] - 1.45 - 0.1 * rand(n),
-                    -0.75 + 0.35 * rand(n),
-                    q.new_full((n,), 0.23),
-                ),
-                -1,
-            )
-            q[:, a : a + 3] = torch.where(on[:, None], pos, self.park[j])
-            q[:, a + 3 : a + 7] = 0
-            q[:, a + 3] = 1
-        return q, v, locked, f
+        # Demo rows may resume after door 1 has already been unlatched.
+        locked[ref, 0] = self.ds.locked[f[ref]] | (self.ds.frame_obj_kind[f[ref]] == 1)
+        resumed = ref | (mode < self.cfg.interaction_start + self.cfg.bridge_start)
+        return q, v, locked, f, resumed
+
+    def holding_action(self, q, bias):
+        # Mid-motion starts should not command the default standing pose on
+        # the first filtered step. Invert the position and aperture servos.
+        joints = (
+            q[:, self.helper.robot_q_idx] + bias - self.ds.default_q
+        ) / self.cfg.action_scale
+        fingers = q[:, self.helper.finger_q_idx].reshape(len(q), 2, 2).sum(-1)
+        grip = torch.atanh((fingers / 0.044 - 1).clamp(-0.99, 0.99))
+        return torch.cat((joints, grip), -1)
 
     def histories(self, q, v, a, bias):
         p = self.helper.proprio_step(q, v, a, bias)
@@ -298,23 +368,90 @@ class Course:
             -1,
         )
 
-        def select(x, start):
-            pairs = x[:, start : start + 6].reshape(len(q), 3, 2)
-            return pairs.gather(1, idx[:, None, None].expand(-1, 1, 2)).squeeze(1)
-
         local_q, local_v = q.clone(), v.clone()
         local_q[:, :3] = q[:, :3] + offset
-        for x, src, i in (
-            (local_q, q, self.helper.door_qadr),
-            (local_v, v, self.helper.door_vadr),
+        for x, src, angles, handles, i in (
+            (local_q, q, self.angles, self.handles, self.helper.door_qadr),
+            (local_v, v, self.vel, self.handle_vel, self.helper.door_vadr),
         ):
-            x[:, i : i + 2] = select(src, i)
+            x[:, i] = src[:, angles].gather(1, idx[:, None]).squeeze(1)
+            x[:, i + 1] = (
+                handle_columns(src, handles).gather(1, idx[:, None]).squeeze(1)
+            )
         return local_q, local_v, locked.gather(1, idx[:, None]).squeeze(1), offset
+
+    def commands(self, q):
+        # Stage 2 commands are expressed in the robot's yaw frame. Issue
+        # pickup, carry and crossing waypoints without a reference clock.
+        x = q[:, 0]
+        plank = q[:, self.plank]
+        approach = torch.sigmoid((self.hinges[0] - 0.8 - x) * 6)
+        near = torch.exp(-((x - self.pick[0]) / 0.68).square())
+        placed = scene.bridge_ready(plank)
+        working = (
+            approach * (~placed).float() * torch.sigmoid((x - self.target[0]) * 10)
+        )
+        goal = torch.lerp(
+            scene.waypoint(q, self.hinges),
+            self.pick.expand(len(q), -1),
+            working[:, None],
+        )
+        # Face the cradle until the plank has been lifted, then turn toward the sills.
+        on_rack = torch.sigmoid((0.43 - plank[:, 2]) * 16) * torch.sigmoid(
+            (self.target[1] - 0.27 - plank[:, 1]) * 16
+        )
+        yaw = math.pi + 0.5 * math.pi * near * working * on_rack
+        return goal, yaw, working, on_rack
+
+    def fall_ratio(self, q):
+        # The edge grip crouch reaches z=0.445 m with a forward lean. Apply
+        # the relaxed limits only at the pickup station.
+        pickup = (q[:, 0] - self.pick[0]).abs() < 0.65
+        low = (0.76 - q[:, 2]).clamp_min(0) / torch.where(pickup, 0.42, 0.32)
+        tilt = (1 - quat_to_mat(q[:, 3:7])[:, 2, 2]).clamp_min(0) / torch.where(
+            pickup, 0.72, 0.45
+        )
+        return torch.maximum(low, tilt)
+
+    def bridge_reward(self, q, v):
+        plank = q[:, self.plank]
+        pos = plank[:, :3]
+        rot = quat_to_mat(plank[:, 3:])
+        # Match both grippers to the two long edges in either hand order.
+        _, _, _, _, _, _, bp, br, _, _ = self.helper.extract_robot_fk(q, v)
+
+        def grasp(i):
+            return bp[:, i] + mv(br[:, i], self.helper.hand_grasp_local.unsqueeze(0))
+
+        left, right = grasp(LEFT_HAND_IDX) - pos, grasp(RIGHT_HAND_IDX) - pos
+        side = 0.16 * rot[:, :, 1]
+
+        def error(edge):
+            return (left - edge).square().sum(-1) + (right + edge).square().sum(-1)
+
+        reach = torch.exp(-torch.minimum(error(side), error(-side)) / 0.14)
+        lift = ((pos[:, 2] - 0.166) / 0.42).clamp(0, 1)
+        delta = pos - self.target
+        align = rot[:, 0, 0].square() * rot[:, 2, 2].clamp_min(0)
+        approach = torch.exp(-delta.square().sum(-1) / 0.42)
+        seated = torch.exp(-delta.square().sum(-1) / 0.007) * align
+        return 5 * reach * (1 + lift) + 6 * approach + 10 * seated
 
     def observe(self, q, v, locked, hist, down, front, noise):
         idx = scene.door_index(q[:, 0], self.hinges)
-        goal = scene.waypoint(q, self.hinges)
-        yaw = q.new_full((len(q),), math.pi)
+        goal, yaw, working, on_rack = self.commands(q)
+        RyT = yaw_mat(quat_to_mat(q[:, 3:7])).transpose(-1, -2)
+        dest = torch.lerp(
+            self.target.expand(len(q), -1),
+            self.rest[:3].expand(len(q), -1),
+            on_rack[:, None],
+        )
+        rel_goal = mv(RyT, dest - q[:, :3])
+        bridge_token = torch.cat((rel_goal, torch.zeros_like(rel_goal)), dim=-1)
+        bridge_token[:, 4] = 1.0
+        token = self.token.expand(len(q), -1).clone()
+        token[:, 5] *= self.has_handle[idx].float()
+        token = torch.lerp(token, bridge_token, working[:, None])
         lock = locked.gather(1, idx[:, None]).squeeze(1)
         vec, ds, critic, pack = assemble_stage3_free_obs(
             self.helper,
@@ -339,16 +476,24 @@ class Course:
                     -((q[:, 0:1] - self.hinges[None, :] - 0.53) / 0.52).square()
                 ).amax(1, keepdim=True)
             ),
-            obj_goal=self.token,
+            obj_goal=token.detach(),
         )
-        # Only the privileged final nine words describe the door. RGB-D rays
-        # and all policy inputs always use the actual world, including past doors.
+        # Reuse the last nine privileged critic features for the current object.
+        # Both cameras see the entire course, including cleared doors.
         from instinct_mj.rl.acp.arx_dualcam_stage3 import _extract_door_front_handle_w
-        from instinct_mj.rl.supermimic.rotations import mv, yaw_mat
 
         lq, lv, _, _ = self.local(q, v, locked, idx)
         handle, d, h = _extract_door_front_handle_w(self.helper, lq)
-        rel = mv(yaw_mat(quat_to_mat(q[:, 3:7])).transpose(-1, -2), handle - lq[:, :3])
+        # A flat push door has a leaf centre, not a graspable lever.
+        leaf = torch.stack(
+            (
+                self.hinges[0] - 0.507 * d.sin(),
+                -0.507 * d.cos(),
+                torch.full_like(d, 1.05),
+            ),
+            -1,
+        )
+        rel = mv(RyT, torch.where(self.has_handle[idx, None], handle, leaf) - lq[:, :3])
         info = torch.stack(
             (
                 d,
@@ -356,11 +501,22 @@ class Course:
                 h,
                 lv[:, self.helper.handle_vadr],
                 lock.float(),
-                torch.ones_like(d),
+                self.has_handle[idx].float(),
             ),
             -1,
         )
-        return vec, ds, torch.cat((critic[:, :-9], rel, info), -1), pack
+        plank = q[:, self.plank]
+        plank_info = torch.cat(
+            (
+                mv(RyT, plank[:, :3] - q[:, :3]),
+                (RyT @ quat_to_mat(plank[:, 3:]))[:, :, :2].flatten(1),
+            ),
+            dim=1,
+        )
+        info = torch.where(
+            (working > 0.5)[:, None], plank_info, torch.cat((rel, info), -1)
+        )
+        return vec, ds, torch.cat((critic[:, :-9], info), -1), pack
 
 
 class Trainer:
@@ -400,13 +556,13 @@ class Trainer:
                     (cfg.ring_buffer_steps, *x.shape), device="cuda", dtype=dtype
                 )
         self.count = 0
-        self.crossings = torch.zeros(3, device="cuda", dtype=torch.long)
+        self.crossings = torch.zeros(4, device="cuda", dtype=torch.long)
 
     @torch.no_grad()
     def reset(self, ids):
         c = self.course
         n = len(ids)
-        q, v, locked, frame = c.starting_state(n, ids >= self.nfree)
+        q, v, locked, frame, resumed = c.starting_state(n, ids >= self.nfree)
         end = c.ds.clip_starts + c.ds.clip_lengths - 1
         params = self.nominal.expand(n, -1).clone()
 
@@ -418,14 +574,14 @@ class Trainer:
             start = self.layout["params.actuator_" + k][0]
             params[:, start : start + 29] *= 1 + 0.10 * noise(29)
         bias = 0.01 * noise(29)
-        prev = q.new_zeros(n, ACT_DIM)
+        prev = torch.where(resumed[:, None], c.holding_action(q, bias), 0.0)
         hist, down, front = c.histories(q, v, prev, bias)
         return {
             "q": q,
             "v": v,
             "warm": torch.zeros_like(v),
             "locked": locked,
-            "passed": torch.zeros_like(locked),
+            "passed": locked.new_zeros(n, 4),
             "frame": frame,
             "end": end[c.ds.frame_clip_id[frame]],
             "params": params,
@@ -481,7 +637,9 @@ class Trainer:
         params = scene.latch_params(s["params"], locked, self.layout)
         action = c.apply_action(action, s["prev"])
         ctrl = c.helper.action_to_ctrl(action, self.cfg.action_scale, s["bias"])
-        ctrl = torch.nn.functional.pad(ctrl, (0, 2))
+        ctrl = torch.nn.functional.pad(
+            ctrl, (0, self.course.meta["nu"] - ctrl.shape[1])
+        )
         q, v, w = torch_ffi.step(
             s["q"],
             s["v"],
@@ -514,7 +672,9 @@ class Trainer:
     def invalid_crossing(self, s, nxt):
         boundary = self.course.hinges - 0.28
         crossing = (s["q"][:, :1] >= boundary) & (nxt["q"][:, :1] < boundary)
-        return (crossing & nxt["locked"]).any(dim=1)
+        return (crossing & nxt["locked"]).any(dim=1) | scene.missed_bridge(
+            s["q"], nxt["q"], nxt["q"][:, self.course.plank]
+        )
 
     @torch.no_grad()
     def collect(self):
@@ -531,17 +691,19 @@ class Trainer:
         nxt["length"] += 1
         q = nxt["q"]
         done = (
-            (q[:, 2] < 0.44)
-            | (quat_to_mat(q[:, 3:7])[:, 2, 2] < 0.55)
-            | (q[:, 0] < 40.95)
+            (self.course.fall_ratio(q) > 1)
+            | (q[:, 0] < scene.FINISH)
             | (nxt["length"] >= cfg.max_ep_steps)
         )
         # Record first forward crossings per episode (free rows only).
         boundary = self.course.hinges - 0.28
-        through = (q[:, :1] < boundary) & ~nxt["locked"]
+        doors = (s["q"][:, :1] >= boundary) & (q[:, :1] < boundary)
+        bridge = (s["q"][:, :1] >= scene.GAP[0]) & (q[:, :1] < scene.GAP[0])
+        invalid = self.invalid_crossing(s, nxt)
+        through = torch.cat((doors[:, :1], bridge, doors[:, 1:]), 1) & ~invalid[:, None]
         self.crossings += (through & ~s["passed"])[: self.nfree].sum(0)
         nxt["passed"] = s["passed"] | through
-        done |= self.invalid_crossing(s, nxt)
+        done |= invalid
         done |= (q[:, 1] < -1.7) | (q[:, 1] > 0.7)
         done[self.nfree :] |= nxt["frame"][self.nfree :] >= nxt["end"][self.nfree :]
         ids = done.nonzero().flatten()
@@ -575,9 +737,9 @@ class Trainer:
         a, prev, prev2 = nxt["prev"], s["prev"], s["prev2"]
         idx = scene.door_index(s["q"][free, 0].detach(), c.hinges)
         lq, lv, lock, offset = c.local(q[free], v[free], nxt["locked"][free], idx)
-        goal = scene.waypoint(s["q"][free].detach(), c.hinges)
+        goal, yaw, working, _ = c.commands(s["q"][free].detach())
         distance = (s["q"][free, :2] - goal[:, :2]).norm(dim=-1)
-        rf, df, _, mf = compute_stage3_free_reward_and_done(
+        rf, _, _, mf = compute_stage3_free_reward_and_done(
             c.helper,
             lq,
             lv,
@@ -588,14 +750,21 @@ class Trainer:
             bv,
             distance,
             goal + offset,
-            q.new_full((self.bfree,), math.pi),
+            yaw,
             pack["plan_pos_w"][free] + offset[:, None],
             pack["plan_valid"][free],
             action_scale=cfg.action_scale,
             term_penalty_w=cfg.term_penalty,
             soft_term_softness=cfg.soft_term_softness,
         )
-        # Reward progress through every portal and clearing the lane near a crate.
+        # The single-door helper bounds x to Tile 3. Use the corridor limits
+        # here, or it would terminate the rollout before reaching the gap.
+        ratio = torch.maximum(
+            c.fall_ratio(q[free]), (q[free, 1] - scene.GAP[1]).abs() / 1.2
+        )
+        df = torch.sigmoid((ratio - 1) / max(cfg.soft_term_softness, 1e-3))
+        df = torch.where(q[free, 0] < scene.FINISH, torch.ones_like(df), df)
+        # Reward progress through every portal and crossing on the plank.
         before = s["q"][free, :3]
         after = q[free, :3]
 
@@ -609,14 +778,14 @@ class Trainer:
             + c.helper.dt * 13.0 * idx.float()
             + 2 * (progress(after) - progress(before))
         )
-        for j in c.cam.boxes:
-            near = torch.exp(
-                -((before[:, :2] - s["q"][free, j : j + 2]).square().sum(-1)) / 0.7
-            )
-            clearance = (q[free, j + 1] + 0.5).square() - (
-                s["q"][free, j + 1] + 0.5
-            ).square()
-            rf = rf + near * clearance.clamp(-0.1, 0.1)
+        seated = scene.bridge_ready(q[free, c.plank])
+        crossing = torch.sigmoid((scene.GAP[0] - after[:, 0]) * 7)
+        # Retain placement credit through landing so holding a plank in midair
+        # cannot earn more than placing it and continuing through the course.
+        rf = rf + c.helper.dt * (
+            working * c.bridge_reward(q[free], v[free])
+            + seated.float() * (24 + 6 * crossing)
+        )
         invalid = self.invalid_crossing(s, nxt)[free]
         rf = torch.where(invalid, -torch.ones_like(rf), rf)
         df = torch.where(invalid, torch.ones_like(df), df)
@@ -831,7 +1000,7 @@ class Trainer:
             if it % cfg.log_interval == 0 or it in (1, cfg.iters):
                 print(
                     f"iter={it} J={out['objective'].mean():.4f} da={out['da']:.4f} raw_da={out['raw_da']:.4f} critic={loss:.4f} "
-                    f"grad_rms={out['grad'].square().mean().sqrt():.6g} crossings={self.crossings.tolist()}",
+                    f"grad_rms={out['grad'].square().mean().sqrt():.6g} crossings[lock,gap,push,lock]={self.crossings.tolist()}",
                     flush=True,
                 )
             if it % cfg.save_interval == 0 or it == cfg.iters:
@@ -874,10 +1043,11 @@ if __name__ == "__main__":
     if any(
         not 0 <= prob <= 1
         for prob in (
-            config.crate_probability,
-            config.locked_probability,
+            config.bridge_start,
             config.interaction_start,
         )
     ):
         raise ValueError("Reset probabilities must be in [0,1]")
+    if config.bridge_start + config.interaction_start > 1:
+        raise ValueError("Free start probabilities must sum to at most 1")
     Trainer(config).train()

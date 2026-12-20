@@ -20,24 +20,50 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
     HANDLE_UNLOCK_RAD,
     LATCH_KP,
     LATCH_KV,
+    TILE_STATIC_BOXES,
     build_arx_dynamic_spec,
 )
 
-DOORS = (48.0, 45.3, 42.6)
-DOOR_HAS_HANDLE = (True, False, True)  # True = locked handle door, False = handle-free push door
-PARK = ((46.55, 2.1, 0.23), (43.85, 2.1, 0.23))
-CRATE = (0.21, 0.30, 0.23)
+DOORS = (48.0, 40.8, 37.8)
+DOOR_HAS_HANDLE = (True, False, True)
+HANDLE_DOORS = tuple(i for i, has in enumerate(DOOR_HAS_HANDLE) if has)
+GAP = (44.4, -0.50, 0.0)
+FINISH = DOORS[-1] - 1.65
+# The edge_grip recording begins with the long axis across the two supports.
+PLANK_START = (GAP[0] + 0.61, GAP[1] - 0.61, 0.166, -(0.5**0.5), 0.0, 0.0, 0.5**0.5)
+PLANK_TARGET = (*GAP[:2], 0.166)
 CACHE = Path.home() / ".cache/instinct_mj/arx_gauntlet"
 SUFFIX = ("", "_2", "_3")
 WALL = (0.32, 0.46, 0.54, 1.0)
 FRAME = (0.14, 0.24, 0.31, 1.0)
+# Tile 2 rotated by pi around Z. Keep the original banks and join their
+# outer edges to the rest of the corridor. No continuous floor under the slit.
 BOXES = [
-    ("ground", (45, 0, -0.12), (6, 3, 0.12), (0.65, 0.69, 0.7, 1.0)),
-    ("near_wall", (45, -1.76, 1.35), (5.65, 0.06, 1.35), WALL),
-    ("far_wall", (45, 0.76, 1.35), (5.65, 0.06, 1.35), WALL),
-    ("start_wall", (50.6, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
-    ("end_wall", (39.4, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
+    (name, (GAP[0] - p[0], GAP[1] - p[1], p[2]), tuple(r), tuple(color))
+    for name, p, r, _, color in TILE_STATIC_BOXES[2]
 ]
+start, end = 50.6, 34.6
+center, half = (start + end) / 2, (start - end) / 2
+for name, lo, hi in (
+    ("approach", GAP[0] + 3.22, start + 0.1),
+    ("exit", end - 0.1, GAP[0] - 3.22),
+):
+    BOXES.append(
+        (
+            name,
+            ((lo + hi) / 2, GAP[1], -0.46),
+            ((hi - lo) / 2, 2.1, 0.46),
+            (0.34, 0.44, 0.52, 1.0),
+        )
+    )
+BOXES.extend(
+    [
+        ("near_wall", (center, -1.76, 0.85), (half + 0.05, 0.06, 1.85), WALL),
+        ("far_wall", (center, 0.76, 0.85), (half + 0.05, 0.06, 1.85), WALL),
+        ("start_wall", (start, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
+        ("end_wall", (end, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
+    ]
+)
 for x, s in zip(DOORS, SUFFIX, strict=True):
     BOXES.extend(
         [
@@ -56,8 +82,8 @@ def terrain():
     )
 
 
-def scene_xml(real=False, door_handles=DOOR_HAS_HANDLE):
-    """Keep the first door and the two free joint names for the demonstration loader."""
+def scene_xml(real=False):
+    """Reuse Tile 2’s free plank and only install handle hardware on locking doors."""
     root = ET.fromstring(
         build_arx_dynamic_spec(
             include_static_boxes=False, include_visuals=real
@@ -80,29 +106,14 @@ def scene_xml(real=False, door_handles=DOOR_HAS_HANDLE):
         motor.set("name", "door_latch" + s)
         motor.set("joint", "door_hinge" + s)
         actuators.append(motor)
-    for d_el, s, has_handle in zip(doors_el, SUFFIX, door_handles, strict=True):
+    for d_el, suffix, has_handle in zip(doors_el, SUFFIX, DOOR_HAS_HANDLE, strict=True):
         if not has_handle:
-            h_el = d_el.find(f"body[@name='handle{s}']")
-            if h_el is not None:
-                for geom in list(h_el.findall("geom")):
-                    h_el.remove(geom)
-    for name, pos in zip(("block", "bridge"), PARK, strict=True):
-        body = world.find(f"body[@name='{name}']")
-        body.set("pos", " ".join(map(str, pos)))
-        for geom in body.findall("geom"):
-            body.remove(geom)
-        ET.SubElement(
-            body,
-            "geom",
-            name=name + "_crate",
-            type="box",
-            size=" ".join(map(str, CRATE)),
-            mass="5",
-            group="2",
-            rgba=".72 .38 .11 1",
-            friction=".5 .005 .0001",
-            priority="1",
-        )
+            d_el.remove(d_el.find(f"body[@name='handle{suffix}']"))
+            actuators.remove(actuators.find(f"*[@name='door_latch{suffix}']"))
+    world.remove(world.find("body[@name='block']"))
+    bridge = world.find("body[@name='bridge']")
+    bridge.set("pos", " ".join(map(str, PLANK_START[:3])))
+    bridge.set("quat", " ".join(map(str, PLANK_START[3:])))
     if real:
         from instinct_mj.assets.acp_g1 import ACP_G1_MESHES_DIR
 
@@ -117,6 +128,8 @@ def scene_xml(real=False, door_handles=DOOR_HAS_HANDLE):
                 pos=" ".join(map(str, p)),
                 size=" ".join(map(str, r)),
                 rgba=" ".join(map(str, color)),
+                friction="1.2 .005 .0001" if name.startswith("t2_") else "1 .005 .0001",
+                priority="1",
                 solref=".005 1",
                 solimp=".985 .995 .001 .5 2",
             )
@@ -140,7 +153,7 @@ def engine_xml():
         for i, b in enumerate(m.geom_bodyid)
         if m.body_rootid[b] == m.body("pelvis").id
     }
-    boxes = {"block_crate", "bridge_crate"}
+    plank = {"plank"}
     doors = {
         name + s
         for name in ("leaf", "stem", "lever_front", "lever_back")
@@ -149,14 +162,14 @@ def engine_xml():
     contact = root.find("contact")
     for p in list(contact):
         pair = {p.get("geom1"), p.get("geom2")}
-        # Terrain replaces the floor for robot and crate pairs. Hinges cannot
-        # reach one another. Keep crate/door and crate/crate impacts.
-        if (pair & robot and pair & (boxes | doors | {"floor"})) or (
-            pair & boxes and pair <= boxes | doors | {"floor"}
+        # Terrain replaces the floor for robot and plank pairs. Hinges cannot
+        # reach one another. Keep plank/door impacts.
+        if (pair & robot and pair & (plank | doors | {"floor"})) or (
+            pair & plank and pair <= plank | doors | {"floor"}
         ):
             p.set("condim", "3")
-            if pair & boxes and "floor" in pair:
-                p.set("friction", ".5 .5 .005 .0001 .0001")
+            if pair & plank and "floor" in pair:
+                p.set("friction", "1.2 1.2 .005 .0001 .0001")
         else:
             contact.remove(p)
     return ET.tostring(root, encoding="unicode")
@@ -186,7 +199,7 @@ def metadata(xml):
         ("robot", names),
         ("finger", fingers),
         ("doors", ["door_hinge" + s for s in SUFFIX]),
-        ("handles", ["handle_axis" + s for s in SUFFIX]),
+        ("handles", ["handle_axis" + SUFFIX[i] for i in HANDLE_DOORS]),
     ):
         meta[key + "_q_idx"], meta[key + "_v_idx"] = map(
             list, zip(*(addresses(n) for n in seq), strict=True)
@@ -194,16 +207,13 @@ def metadata(xml):
     for key, j in (
         ("door", "door_hinge"),
         ("handle", "handle_axis"),
-        ("block", "block_free"),
         ("bridge", "bridge_free"),
     ):
         meta[key + "_qadr"], meta[key + "_vadr"] = addresses(j)
     meta["latch_act_id"] = m.actuator("door_latch").id
-    assert m.nv <= 64 and [m.actuator("door_latch" + s).id for s in SUFFIX] == [
-        33,
-        34,
-        35,
-    ]
+    assert m.nv <= 64 and [
+        m.actuator("door_latch" + SUFFIX[i]).id for i in HANDLE_DOORS
+    ] == list(range(33, m.nu))
     return meta, m
 
 
@@ -299,8 +309,15 @@ def initialize(meta):
 
 def latch_state(locked, angle, handle, velocity):
     """Re-arm only on return to the jamb with the handle released."""
-    return (locked & (handle <= HANDLE_UNLOCK_RAD)) | (
+    engaged = (locked & (handle <= HANDLE_UNLOCK_RAD)) | (
         (angle < DOOR_RELOCK_RAD) & (handle < HANDLE_RELOCK_RAD) & (velocity < 0)
+    )
+    return torch.stack(
+        [
+            engaged[:, i] if has else torch.zeros_like(engaged[:, i])
+            for i, has in enumerate(DOOR_HAS_HANDLE)
+        ],
+        -1,
     )
 
 
@@ -308,7 +325,9 @@ def latch_params(params, locked, layout):
     out = params.clone()
     for key, value in (("actuator_kp", LATCH_KP), ("actuator_kv", LATCH_KV)):
         start = layout["params." + key][0] + 33
-        out[:, start : start + 3] = locked.float() * value
+        out[:, start : start + len(HANDLE_DOORS)] = (
+            torch.stack([locked[:, i] for i in HANDLE_DOORS], -1).float() * value
+        )
     return out
 
 
@@ -317,13 +336,33 @@ def door_index(x, hinges):
 
 
 def waypoint(q, hinges):
-    """Continuous targets just beyond each portal, then past each crate."""
+    """Advance along -X with a smooth transition into the bridge lane."""
     x = q[:, 0]
-    stage = torch.sigmoid((hinges[None, :] - x[:, None]) * 7)
-    mid = torch.sigmoid((hinges[None, :2] - 1.42 - x[:, None]) * 7)
-    gx = hinges[0] - 1.05 - 1.35 * (stage[:, :2] + mid).sum(-1) - 0.9 * stage[:, 2]
-    gy = -0.78 + 0.18 * (stage.sum(-1) - mid.sum(-1))
+    cleared = torch.sigmoid((hinges - 0.12 - x[:, None]) * 7)
+    lane = torch.sigmoid((GAP[0] + 2.0 - x) * 4) * torch.sigmoid((x - GAP[0] + 1.7) * 4)
+    gx = hinges[0] - 1.05 + (hinges[1] - hinges[0]) * cleared[:, 0]
+    gx = gx + (hinges[2] - hinges[1]) * cleared[:, 1] - 1.15 * cleared[:, 2]
+    gy = -0.78 + 0.28 * lane + 0.18 * cleared[:, 2]
     return torch.stack((gx, gy, torch.full_like(x, 0.76)), dim=-1)
+
+
+def bridge_ready(plank):
+    """Both ends overlap the two raised sills, with the board flat at sill height."""
+    x, y, z, _w, i, j, k = plank.unbind(-1)
+    along = (1 - 2 * (j.square() + k.square())).abs()
+    up = 1 - 2 * (i.square() + j.square())
+    return (
+        ((x - GAP[0]).abs() + 0.22 < 0.27 * along)
+        & ((y - GAP[1]).abs() < 0.11)
+        & ((z - PLANK_TARGET[2]).abs() < 0.02)
+        & (up > 0.995)
+        & (along > 0.98)
+    )
+
+
+def missed_bridge(before, after, plank):
+    crossed = (before[:, 0] >= GAP[0]) & (after[:, 0] < GAP[0])
+    return crossed & (~bridge_ready(plank) | ((after[:, 1] - plank[:, 1]).abs() > 0.16))
 
 
 def model_order(src, dst):

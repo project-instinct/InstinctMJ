@@ -18,23 +18,26 @@ from instinct_mj.rl.acp.arx_gauntlet_stage3 import Config, Trainer
 
 def check_latches(tr):
     press = torch.eye(3, dtype=torch.bool, device="cuda")
-    closed = torch.ones_like(press)
+    c = tr.course
+    closed = c.has_handle.expand(3, -1)
     z = press.float() * 0
     unlocked = scene.latch_state(closed, z, press.float() * 0.53, z)
-    assert torch.equal(unlocked, ~press)
+    assert torch.equal(unlocked, closed & ~press)
     assert torch.equal(scene.latch_state(unlocked, z + 0.4, z, z - 1), unlocked)
     assert torch.equal(scene.latch_state(unlocked, z, z, z - 1), closed)
     par = scene.latch_params(tr.state["params"][:3], unlocked, tr.layout)
     for key, k in (("kp", scene.LATCH_KP), ("kv", scene.LATCH_KV)):
         i = tr.layout["params.actuator_" + key][0] + 33
-        assert torch.equal(par[:, i : i + 3], unlocked.float() * k)
-    # Deflect all three doors identically. The unlocked hinge in each row
-    # must stay put, while both locked neighbours get a restoring torque.
-    c = tr.course
+        assert torch.equal(
+            par[:, i : i + len(scene.HANDLE_DOORS)],
+            unlocked[:, scene.HANDLE_DOORS].float() * k,
+        )
+    # Deflect all three doors identically. The flat middle door and any
+    # released latch must stay put while locked neighbours restore.
     q = tr.state["q"][:3].clone()
     q[:, 0] = 49.3
     q[:, c.angles] = 0.04
-    q[:, c.handles] = press.float() * 0.53
+    q[:, c.handles] = press[:, scene.HANDLE_DOORS].float() * 0.53
     v = torch.zeros_like(tr.state["v"][:3])
     u = q.new_zeros(3, c.meta["nu"])
     _, w, _ = torch_ffi.step(
@@ -42,52 +45,72 @@ def check_latches(tr):
     )
     speed = w[:, c.vel]
     print("hinge speeds after 4 substeps", speed.tolist())
-    assert (speed[unlocked] < -0.05).all() and (speed[press].abs() < 0.02).all()
+    assert (speed[unlocked] < -0.05).all() and (speed[~unlocked].abs() < 0.02).all()
     print("independent press/hold/relock and per-world actuator gains verified")
 
 
 def physics(tr):
     c, s = tr.course, tr.state
     q, v = s["q"].clone(), s["v"].clone()
-    # Replay identical door interactions translated to each of the three portals.
-    f = c.demo[torch.linspace(0, len(c.demo) - 1, 200, device="cuda").long()]
+    assert (s["locked"][: tr.nfree] == c.has_handle).all()
+    assert (q[:, c.angles[1]] == 0).all()
+    assert not s["locked"][:, 1].any()
+    ref = s["frame"][tr.nfree :]
+    assert (c.ds.frame_obj_kind[ref] == 1).any()
+    assert (c.ds.frame_obj_kind[ref] == 2).any()
+    print(
+        "edge_grip in reference starts",
+        int((c.ds.frame_obj_kind[ref] == 1).sum()),
+        "/",
+        len(ref),
+    )
+    f = c.door_demo[torch.linspace(0, len(c.door_demo) - 1, 180, device="cuda").long()]
     locked = s["locked"].clone()
     for i in range(3):
-        sl = slice(i * 200, (i + 1) * 200)
-        q[sl, : c.meta["block_qadr"]] = c.ds.qpos[f, : c.meta["block_qadr"]]
-        v[sl, : c.meta["block_vadr"]] = c.ds.qvel[f, : c.meta["block_vadr"]]
-        q[sl, 0] -= 2.7 * i
+        sl = slice(i * 180, (i + 1) * 180)
+        q[sl] = c.ds.qpos[f]
+        v[sl] = c.ds.qvel[f]
+        q[sl, 0] += scene.DOORS[i] - scene.DOORS[0]
+        q[sl, c.angles[0] :] = 0
+        v[sl, c.vel[0] :] = 0
         q[sl, c.angles[i]] = c.ds.qpos[f, c.angles[0]]
-        q[sl, c.handles[i]] = c.ds.qpos[f, c.handles[0]]
         v[sl, c.vel[i]] = c.ds.qvel[f, c.vel[0]]
-        v[sl, c.vel[i] + 1] = c.ds.qvel[f, c.vel[0] + 1]
-        locked[sl, i] = c.ds.locked[f]
-        for j, a in enumerate(c.cam.boxes):
-            q[sl, a : a + 3] = c.park[j]
-    # Position a set of crates within pushing range.
-    for i, a in enumerate(c.cam.boxes):
-        sl = slice(600 + 50 * i, 650 + 50 * i)
-        q[sl] = c.stand
-        q[sl, :3] = q.new_tensor([49.15, -0.6, 0.77])
-        q[sl, 3:7] = q.new_tensor([0, 0, 0, 1])
-        v[sl] = 0
-        v[sl, 0] = -1.5
-        for j, adr in enumerate(c.cam.boxes):
-            q[sl, adr : adr + 3] = c.park[j]
-            q[sl, adr + 3 : adr + 7] = q.new_tensor([1, 0, 0, 0])
-        q[sl, a : a + 2] = q[sl, :2]
-        q[sl, a] -= torch.linspace(0.248, 0.27, 50, device=q.device)
+        if scene.DOOR_HAS_HANDLE[i]:
+            h = scene.HANDLE_DOORS.index(i)
+            q[sl, c.handles[h]] = c.ds.qpos[f, c.handles[0]]
+            v[sl, c.handle_vel[h]] = c.ds.qvel[f, c.handle_vel[0]]
+            locked[sl, i] = c.ds.locked[f]
+    # Replay the recorded pickup, lift, seating on the two sills and traversal.
+    frames = c.edge[torch.linspace(0, len(c.edge) - 1, 380, device="cuda").long()]
+    q[540:920] = c.ds.qpos[frames]
+    v[540:920] = c.ds.qvel[frames]
+    edge = c.ds.qpos[c.edge]
+    torch.testing.assert_close(edge[0, c.plank], c.rest, atol=0.001, rtol=0)
+    assert not scene.bridge_ready(edge[:1, c.plank]).item()
+    assert scene.bridge_ready(edge[-1:, c.plank]).item()
+    assert not scene.missed_bridge(edge[:-1], edge[1:], edge[1:, c.plank]).any()
+    assert scene.missed_bridge(edge[:1], edge[-1:], edge[:1, c.plank]).item()
+    assert (c.fall_ratio(edge) <= 1).all()
+    # Compare gravity on the rack, on the sills and inside the gap. The
+    # sideways plank fits through the gap and must not hit a phantom floor.
+    q[-3:] = c.stand
+    v[-3:] = 0
+    q[-3, c.plank] = c.rest
+    q[-2, c.plank] = q.new_tensor([*scene.PLANK_TARGET, 1, 0, 0, 0])
+    q[-1, c.plank] = c.rest
+    q[-1, c.plank.start : c.plank.start + 3] = q.new_tensor([*scene.GAP[:2], 0.026])
     params = scene.latch_params(s["params"], c.latch(q, v, locked), tr.layout)
-    u = torch.nn.functional.pad(c.helper.action_to_ctrl(s["prev"]), (0, 2))
+    u = torch.nn.functional.pad(
+        c.helper.action_to_ctrl(s["prev"]), (0, c.meta["nu"] - 34)
+    )
     inputs = (q.requires_grad_(), v.requires_grad_(), u.requires_grad_())
     p, w, _ = torch_ffi.step(
         q, v, s["warm"], u, s["friction"], params, iterations=10, substeps=4, normal=2
     )
-    for i, a in enumerate(c.cam.boxes):
-        sl = slice(600 + 50 * i, 650 + 50 * i)
-        displacement = q[sl, a] - p[sl, a]
-        print("crate", i + 1, "max push (m)", displacement.detach().max().item())
-        assert (displacement > 1.0e-4).any()
+    assert (p[540:920, c.plank] - q[540:920, c.plank]).abs().max() > 0.001
+    fall = w[-3:, c.meta["bridge_vadr"] + 2].detach()
+    print("plank vertical velocity (resting, seated, in gap)", fall.tolist())
+    assert (fall[:2].abs() < 0.04).all() and fall[-1] < -0.18
     grads = torch.autograd.grad(
         (p, w), inputs, (torch.randn_like(p), torch.randn_like(w))
     )
@@ -103,16 +126,64 @@ def physics(tr):
     return out
 
 
+def check_bridge_reference(c, m, order):
+    # Check the complete clip, including the final frames excluded at reset.
+    d = mujoco.MjData(m)
+    edge = c.ds.frame_obj_kind == 1
+    rows = c.ds.qpos[edge].cpu().numpy()[:, order]
+    body = [m.body(name).id for name in c.ds.contact_links]
+    refs = c.ds.ref_body_pos[edge].cpu().numpy()
+    axes = c.ds.ref_body_rot[edge].cpu().numpy()
+    pos_err = rot_err = 0.0
+    for row, ref, mat in zip(rows, refs, axes, strict=True):
+        d.qpos[:] = row
+        mujoco.mj_kinematics(m, d)
+        pos_err = max(pos_err, np.max(np.abs(d.xpos[body] - ref)))
+        rot_err = max(rot_err, np.max(np.abs(d.xmat[body].reshape(-1, 3, 3) - mat)))
+    print(
+        "edge_grip frames", len(rows), "FK position/rotation errors", pos_err, rot_err
+    )
+    assert pos_err < 1.0e-5 and rot_err < 1.0e-6
+    # Let gravity settle each placement without hand contact.
+    for row, rest in [(rows[0], "support"), (rows[-1], "sill")]:
+        mujoco.mj_resetData(m, d)
+        d.qpos[:] = row
+        d.qpos[:2] = [49, -0.5]
+        mujoco.mj_step(m, d, nstep=100)
+        plank = m.geom("plank").id
+        supports = {
+            m.geom(g).name
+            for pair in d.contact.geom
+            if plank in pair
+            for g in pair
+            if g != plank
+        }
+        print("settled contacts", sorted(supports))
+        assert supports == {f"t2_{rest}_m1", f"t2_{rest}_p1"}
+
+
 @torch.no_grad()
 def check_scene(c):
     m = mujoco.MjModel.from_xml_string(scene.scene_xml(real=True))
     eng = mujoco.MjModel.from_xml_path(c.meta["xml"])
     order, _, _ = scene.model_order(eng, m)
     d = mujoco.MjData(m)
-    assert m.nv == 57 and m.ntree == 6
+    check_bridge_reference(c, m, order)
+    assert m.nv == 50 and m.ntree == 5 and m.nu == 35
+    assert abs(m.body("bridge").mass[0] - 1.35) < 1.0e-6
+    np.testing.assert_allclose(m.geom("plank").size, [0.27, 0.16, 0.026])
+    assert not any("crate" in m.geom(i).name for i in range(m.ngeom))
+    for typ, name in [
+        (mujoco.mjtObj.mjOBJ_BODY, "block"),
+        (mujoco.mjtObj.mjOBJ_BODY, "handle_2"),
+        (mujoco.mjtObj.mjOBJ_ACTUATOR, "door_latch_2"),
+        (mujoco.mjtObj.mjOBJ_JOINT, "handle_axis_2"),
+    ]:
+        assert mujoco.mj_name2id(m, typ, name) == -1
     for suffix in scene.SUFFIX:
         assert abs(m.body("door" + suffix).mass[0] - 18) < 1.0e-5
-        assert m.joint("handle_axis" + suffix).stiffness[0] > 0
+        if suffix != "_2":
+            assert m.joint("handle_axis" + suffix).stiffness[0] > 0
     # Setting only a pure yaw quaternion would lift one foot and push
     # the other underground because the standing reference has trunk tilt.
     poses = c.standing_pose(c.stand.new_tensor([np.pi - 0.18, np.pi, np.pi + 0.18]))
@@ -124,7 +195,7 @@ def check_scene(c):
                 m,
                 d,
                 m.geom(side + "_foot4_collision").id,
-                m.geom("ground").id,
+                m.geom("approach").id,
                 0.1,
                 None,
             )
@@ -151,11 +222,11 @@ def check_scene(c):
         contact("near_wall", x + 0.7, -1.68)
         contact("far_wall", x + 0.7, 0.69)
     print("12 physical robot/jamb and robot/wall probes passed")
-    names = [b[0] for b in scene.BOXES] + ["block_crate", "bridge_crate"]
+    names = [b[0] for b in scene.BOXES] + ["plank"] + ["leaf" + s for s in scene.SUFFIX]
     names += [
-        g + s
-        for g in ("leaf", "stem", "lever_front", "lever_back")
-        for s in scene.SUFFIX
+        g + scene.SUFFIX[i]
+        for g in ("stem", "lever_front", "lever_back")
+        for i in scene.HANDLE_DOORS
     ]
     m.geom_group[:] = 5
     for name in names:
@@ -183,12 +254,10 @@ def check_scene(c):
     states[:, c.angles] = 0
     states[3:, c.angles] = states.new_tensor([0.27, 0.57, 0.85])
     states[3:, c.handles] = 0.36
-    for i, a in enumerate(c.cam.boxes):
-        states[:, a : a + 7] = states.new_tensor(
-            [scene.DOORS[i] - 1.45, -0.57, 0.23, 1.0, 0.0, 0.0, 0.0]
-        )
-        states[3:, a + 1] += 0.22
-        states[3:, a + 3 : a + 7] = states.new_tensor([np.cos(0.2), 0, 0, np.sin(0.2)])
+    states = torch.cat((states, c.ds.qpos[c.edge[[0, 90, 208, 310, 440, 510, 600]]]))
+    extra = c.standing_pose(states.new_tensor([np.pi]))
+    extra[0, :2] = states.new_tensor([scene.GAP[0] + 0.67, scene.GAP[1]])
+    states = torch.cat((states, extra))
     cam = c.cam
     _, _, pt, rt, slots = cam._torso_and_objs(states)
     down, _, front, _ = cam.render_both(states)
@@ -215,8 +284,22 @@ def check_scene(c):
                     else np.array([1.0, 0.0, 0.0])
                 )
                 dist = 0.2
-            if name == "ground":
-                center[:2] = [49, -0.4]
+            if name == "t2_bottom":
+                center[1] += 0.55
+            if name == "plank":
+                axis = d.geom_xmat[g].reshape(3, 3)[:, 2]
+            if name.startswith("t2_support"):
+                axis = np.array([1.0, 0.0, 0.0])
+                dist = 0.17
+            if name.startswith("t2_sill"):
+                axis = (
+                    np.array([1.0, 0.0, 0.0])
+                    if name.endswith("p1")
+                    else np.array([-1.0, 0.0, 0.0])
+                )
+                dist = 0.08
+            if name.startswith("t2_bank"):
+                center[1] += 0.32
             if name.startswith(("left", "right")):
                 axis = np.array([1.0, 0.0, 0.0])
                 dist = 0.18
@@ -234,9 +317,13 @@ def check_scene(c):
         )
         err = np.abs(got[0].cpu().numpy() - expected)
         assert max(err) < 1.0e-4, (names[np.argmax(err)], max(err))
+        torso = d.body("torso_link")
+        R = torso.xmat.reshape(3, 3)
+        np.testing.assert_allclose(pt[b].cpu().numpy(), torso.xpos, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(rt[b].cpu().numpy(), R, rtol=0, atol=1e-5)
         for which, img in (("down", down), ("fwd", front)):
-            pos = (pt[b] + rt[b] @ getattr(cam, which + "_off_torso")).cpu().numpy()
-            vecs = (getattr(cam, which + "_dirs") @ rt[b].T).cpu().numpy()
+            pos = torso.xpos + R @ getattr(cam, which + "_off_torso").cpu().numpy()
+            vecs = getattr(cam, which + "_dirs").cpu().numpy() @ R.T
             ref = []
             for vec in vecs:
                 distance = ray(pos, vec)
@@ -260,6 +347,17 @@ def check_scene(c):
         "hits",
         sorted(seen),
     )
+    assert {
+        "leaf",
+        "leaf_2",
+        "leaf_3",
+        "lever_front",
+        "lever_front_3",
+        "plank",
+        "t2_bottom",
+        "t2_sill_m1",
+        "t2_sill_p1",
+    } <= seen
     assert np.isfinite(errors).all() and max(errors) < 1.0e-3
 
 
@@ -286,7 +384,7 @@ def main():
         {k: (result[k] - x).abs().max().item() for k, x in dense.items()},
     )
     for k, x in dense.items():
-        torch.testing.assert_close(result[k], x, rtol=1.0e-5, atol=1.0e-5)
+        torch.testing.assert_close(result[k], x, rtol=0, atol=0)
     check_scene(tr.course)
 
 
