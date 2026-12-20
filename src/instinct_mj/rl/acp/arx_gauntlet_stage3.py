@@ -65,8 +65,8 @@ class Config(Stage3Config):
     verify: bool = False
     log_interval: int = 10
     crate_probability: float = 0.5
-    locked_probability: float = 0.65
-    interaction_start: float = 0.15  # Free worlds starting at the first handle.
+    locked_probability: float = 0.0
+    interaction_start: float = 0.0  # Free worlds starting from standing poses (push doors, no locks).
 
 
 class DepthRays(SceneRays):
@@ -244,7 +244,7 @@ class Course:
         q[:, 0] = 48.7 + rand(n) * 0.68
         q[:, 1] = -0.99 + rand(n) * 0.56
         locked = rand(n, 3) < self.cfg.locked_probability
-        q[:, self.angles] = (~locked).float() * (0.26 + 0.7 * rand(n, 3))
+        q[:, self.angles] = (~locked).float() * (0.04 * rand(n, 3))
         q[:, self.handles] = 0
         if self.cfg.interaction_start:
             at_handle = (~ref) & (rand(n) < self.cfg.interaction_start)

@@ -55,7 +55,7 @@ def terrain():
     )
 
 
-def scene_xml(real=False):
+def scene_xml(real=False, with_handles=False):
     """Keep the first door and the two free joint names for the demonstration loader."""
     root = ET.fromstring(
         build_arx_dynamic_spec(
@@ -65,6 +65,11 @@ def scene_xml(real=False):
     world = root.find("worldbody")
     actuators = root.find("actuator")
     door = world.find("body[@name='door']")
+    if not with_handles:
+        handle = door.find("body[@name='handle']")
+        if handle is not None:
+            for geom in list(handle.findall("geom")):
+                handle.remove(geom)
     latch = actuators.find("*[@name='door_latch']")
     for x, s in zip(DOORS[1:], SUFFIX[1:], strict=True):
         extra = copy.deepcopy(door)
