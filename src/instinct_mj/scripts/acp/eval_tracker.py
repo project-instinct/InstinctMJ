@@ -74,7 +74,7 @@ def main() -> None:
         agent.update({k: v for k, v in _saved_cfg.items() if not isinstance(v, dict) and k in agent})
         if isinstance(_saved_cfg.get("policy"), dict) and isinstance(agent.get("policy"), dict):
             agent["policy"].update(_saved_cfg["policy"])
-    agent.update(compile=False, compile_policy=False, buffer_steps=64, warmup_steps=32)
+    agent.update(compile=False, compile_policy=False, buffer_steps=64, warmup_steps=32, nabla_collect=False)
     runner = load_runner_cls(args.task)(vec, agent, None, device)
     runner.load(args.checkpoint)
     runner.setup_training()

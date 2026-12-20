@@ -251,7 +251,9 @@ class ACPNablaPhysics:
         self.substep_lag = delay if nabla_substep_lag is None else nabla_substep_lag
         forces = self.info.get("contact_forces") or {}
         # Legacy last-only builds must still read every physics step.
-        self.split_steps = self.substep_lag or forces.get("mode") != "substeps"
+        self.split_steps = forces.get("mode") != "substeps" or (
+            self.substep_lag and not self.info.get("ctrl_schedule", False)
+        )
 
         # Verify joint ordering, dimensions, and timestep match live ACP robot
         robot = env.scene["robot"]
@@ -292,6 +294,7 @@ class ACPNablaPhysics:
             f"[INFO] ACP NablaEngine ready: engine={self.info['engine']} nq={self.info['nq']} nv={self.info['nv']} "
             f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} com_words={self._com_words} "
             f"dr={dr_keys} contact_grad={self._has_contact_grad} forces={forces.get('mode')} "
+            f"z_cull={(self.info.get('terrain') or {}).get('z_cull', False)} "
             f"substep_lag={self.substep_lag} split_steps={self.split_steps} | "
             f"terrain: {n_boxes} boxes, {len(ter.capsules)} capsules, {len(ter.cylinders)} cylinders, "
             f"{len(ter.spheres)} spheres, {len(ter.ellipsoids)} ellipsoids, {len(ter.meshes)} convex hulls, cell={cell} m, "
@@ -461,8 +464,19 @@ class ACPNablaPhysics:
             return *result[:3], pair, table["force"][..., 2].reshape_as(pair)
 
         if not self.split_steps:
-            qpos_s, qvel_s, warm_s, pair, fz = advance(qpos, qvel, warm, ctrl_now, self.substeps, self.nabla_grad_decay)
-            fz_max = self._world_fz_per_link(pair, fz)
+            ctrl = ctrl_now
+            if self.substep_lag:
+                # Keep the original reverse-order additions into a and a_prev. A broadcast
+                # where would use a different FP32 reduction across the substep dimension.
+                ctrl = torch.stack([torch.where(lag > s, ctrl_prev, ctrl_now) for s in range(self.substeps)], dim=1)
+            qpos_s, qvel_s, warm_s, pair, fz = advance(qpos, qvel, warm, ctrl, self.substeps, self.nabla_grad_decay)
+            if self.substep_lag and self._has_contact_grad:
+                # Preserve the split reduction shape and sequential tie weights for the STE.
+                for s in range(self.substeps):
+                    peak = self._world_fz_per_link(pair[:, s : s + 1], fz[:, s : s + 1])
+                    fz_max = peak if s == 0 else torch.maximum(fz_max, peak)
+            else:
+                fz_max = self._world_fz_per_link(pair, fz)
         else:
             qpos_s, qvel_s, warm_s = qpos, qvel, warm
             pairs, forces = [], []

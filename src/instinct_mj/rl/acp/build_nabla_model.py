@@ -397,11 +397,21 @@ def build_artifact(
         contact_grad=bool(contact_grad),
     )
     art_path = Path(str(art))
+    art_info = json.loads(art_path.read_text()) if art_path.is_file() else {}
+    import nablaengine
+    from nablaengine.terrain import TERRAIN_ABI
+
     torso_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     leg_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bn) for bn in leg_bodies]
     meta_data = {
         "artifact": str(art_path),
         "xml": str(out_xml.resolve()),
+        "nabla_version": getattr(nablaengine, "__version__", "unknown"),
+        "terrain_abi": int(art_info.get("terrain_abi", TERRAIN_ABI)),
+        "mujoco_version": str(mujoco.__version__),
+        "arch": str(arch),
+        "max_contacts": int(max_contacts),
+        "max_rows": int(max_rows),
         "articulated_wrists": wrists,
         "with_dr": bool(with_dr),
         "contact_grad": bool(contact_grad),

@@ -1617,6 +1617,9 @@ class ACPRunner:
                         row["planner/replay_positive_rate"] = float(self.replay.sample(4096)["target_flag"].float().mean())  # share of (step, body) labels with a target
                     planner_msg = (f"| planner replay {len(self.replay)} ep {int(sum(stats_h['rec_episodes']))} loss_aff {row.get('planner/affordance', float('nan')):.3f} "
                                    f"occ {row.get('planner/occupancy', float('nan')):.3f} acc {row.get('planner/occ_acc', float('nan')):.3f} ")
+                extra_log = getattr(self, "_extra_log_metrics", None)
+                if extra_log is not None:
+                    extra_log(row)
                 if self.writer is not None:
                     for k, v in row.items():
                         if not math.isnan(v):

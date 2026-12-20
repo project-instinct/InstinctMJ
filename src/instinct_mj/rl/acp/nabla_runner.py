@@ -45,7 +45,7 @@ from .stage3_runner import ACPStage3Runner
 class ACPNablaCfg:
     """Additional hyperparameters mixed into ACP runner configs for NablaEngine physics."""
 
-    nabla_collect: bool = False
+    nabla_collect: bool = True
     """Use NablaEngine dynamics, contact tables and rays for real collection as well as imagination."""
     cuda_graph_policy: bool = True
     """Capture the imagination rollout, backward pass and fixed-size critic epochs."""
@@ -168,7 +168,7 @@ class ACPNablaMixin:
             device=self.device,
         )
 
-        if self.cfg.get("nabla_collect", False):
+        if self.cfg.get("nabla_collect", True):
             from .nabla_collect import NablaCollector
 
             self.native_collector = NablaCollector(self)
@@ -206,6 +206,46 @@ class ACPNablaMixin:
                 self._critic_epoch,
                 state=lambda: graph_state([self.critic], [self.opt_v], grad_modules=[self.critic]),
             )
+        self._nabla_diag_prev: dict[str, int] = {}
+
+    def _extra_log_metrics(self, row: dict[str, float]) -> None:
+        """Log per-log-interval NablaEngine solver/overflow/replay diagnostics without per-step GPU syncs."""
+        diag_fn = getattr(self.nabla.torch_ffi, "diagnostics", None)
+        if diag_fn is None:
+            return
+        try:
+            cur = diag_fn(self.device)
+        except Exception:
+            return
+        keys = (
+            "fwd_unsupported_worlds",
+            "fwd_iteration_limit_worlds",
+            "nonconv_records",
+            "singular_records",
+            "nonfinite_rows",
+            "replay_mismatch_worlds",
+            "fwd_contact_overflow_worlds",
+            "fwd_row_overflow_worlds",
+        )
+        alerts = []
+        alert_keys = {
+            "nonfinite_rows",
+            "replay_mismatch_worlds",
+            "fwd_contact_overflow_worlds",
+            "fwd_row_overflow_worlds",
+            "fwd_unsupported_worlds",
+        }
+        for k in keys:
+            if k not in cur:
+                continue
+            val = int(cur[k])
+            delta = val - self._nabla_diag_prev.get(k, 0)
+            self._nabla_diag_prev[k] = val
+            row[f"nabla_diag/{k}"] = float(delta)
+            if k in alert_keys and delta > 0:
+                alerts.append(f"{k}=+{delta}")
+        if alerts:
+            print(f"  [WARN] nabla_diag it {self.it}: " + " ".join(alerts), flush=True)
 
     def _bptt_state(self):
         modules = [self.ac, self.critic, self.pol_norm, self.planner, self.term_head,

@@ -409,7 +409,7 @@ def build_or_load_arx_dynamic_nabla(
     from nablaengine.envs.convert import to_engine
     from nablaengine.model import capability
     from nablaengine.params import PhysicsParams
-    from nablaengine.terrain import TerrainConfig
+    from nablaengine.terrain import TERRAIN_ABI, TerrainConfig
     from nablaengine import torch_ffi
 
     out_dir = Path(os.path.expanduser(str(out_dir)))
@@ -420,8 +420,13 @@ def build_or_load_arx_dynamic_nabla(
 
     if meta_path.exists() and xml_path.exists():
         meta = json.loads(meta_path.read_text())
-        if Path(meta["artifact"]).exists():
-            return meta_path, meta
+        art_file = Path(meta.get("artifact", ""))
+        if art_file.is_file():
+            art_info = json.loads(art_file.read_text())
+            art_abi = art_info.get("terrain_abi")
+            abi_ok = (art_abi == TERRAIN_ABI) or (art_abi == 4 and TERRAIN_ABI == 5)
+            if abi_ok and art_info.get("arch") == arch:
+                return meta_path, meta
 
     spec = build_arx_dynamic_spec(include_static_boxes=False, include_visuals=False, dt=dt)
     root = ET.fromstring(spec.to_xml())
@@ -538,9 +543,13 @@ def build_or_load_arx_dynamic_nabla(
     finger_q_idx = [j_qadr[jn] for jn in finger_names]
     finger_v_idx = [j_vadr[jn] for jn in finger_names]
 
+    art_info = json.loads(Path(str(art)).read_text()) if Path(str(art)).is_file() else {}
     meta = {
         "artifact": str(art),
         "xml": str(xml_path),
+        "terrain_abi": int(art_info.get("terrain_abi", TERRAIN_ABI)),
+        "mujoco_version": str(mujoco.__version__),
+        "arch": str(arch),
         "with_dr": bool(with_dr),
         "timestep": float(mp.opt.timestep),
         "nq": int(mp.nq),
