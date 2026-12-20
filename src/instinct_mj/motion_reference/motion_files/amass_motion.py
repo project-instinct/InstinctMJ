@@ -214,40 +214,26 @@ class AmassMotion(MotionBuffer):
         assert self.env_ids_is_assigned(env_ids).all(), "The env_ids should be assigned to this motion buffer."
         assigned_ids = self.env_ids_to_assigned_ids(env_ids).to(self.buffer_device)
 
-        frame_selection = torch.floor(
-            self._motion_buffer_start_time_s[assigned_ids]
-            * self._all_motion_sequences.framerate[self._assigned_env_motion_selection[assigned_ids]]
-        ).to(torch.long)
-
-        base_pos_w = self._all_motion_sequences.base_pos_w[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
-        base_quat_w = self._all_motion_sequences.base_quat_w[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
-
-        base_lin_vel_w = self._all_motion_sequences.base_lin_vel_w[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
-        base_ang_vel_w = self._all_motion_sequences.base_ang_vel_w[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
-
-        joint_pos = self._all_motion_sequences.joint_pos[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
-
-        joint_vel = self._all_motion_sequences.joint_vel[
-            self._assigned_env_motion_selection[assigned_ids], frame_selection
-        ]
+        seq = self._all_motion_sequences
+        motion = self._assigned_env_motion_selection[assigned_ids]
+        frame = torch.floor(self._motion_buffer_start_time_s[assigned_ids] * seq.framerate[motion]).long()
+        # All fields are packed with the same per-motion lengths. Validate
+        # once, before adding offsets, so an invalid frame cannot read the next clip.
+        if not (frame < seq.buffer_length[motion]).all():
+            raise IndexError("Initial reference frame outside the selected motion")
+        rows = seq.base_pos_w.batch_starts[motion] + frame
+        base_pos_w = seq.base_pos_w.concatenated_tensor[rows]
+        base_quat_w = seq.base_quat_w.concatenated_tensor[rows]
+        base_lin_vel_w = seq.base_lin_vel_w.concatenated_tensor[rows]
+        base_ang_vel_w = seq.base_ang_vel_w.concatenated_tensor[rows]
+        joint_pos = seq.joint_pos.concatenated_tensor[rows]
+        joint_vel = seq.joint_vel.concatenated_tensor[rows]
 
         base_pos_w += self._get_motion_based_origin(env_origins, env_ids)
 
         # check if any link is below the ground
         if self.cfg.ensure_link_below_zero_ground:
-            link_pos_w = self._all_motion_sequences.link_pos_w[
-                self._assigned_env_motion_selection[assigned_ids], frame_selection
-            ].to(self.output_device)
+            link_pos_w = seq.link_pos_w.concatenated_tensor[rows].to(self.output_device)
             min_link_height = link_pos_w[..., 2].min(dim=-1).values
             if (min_link_height < 0).any():
                 # if any link is below the ground, raise it
@@ -270,161 +256,36 @@ class AmassMotion(MotionBuffer):
     ) -> None:
         assigned_ids = self.env_ids_to_assigned_ids(env_ids).to(self.buffer_device)
 
-        # compute the frame selection for each env
-        frame_selections = torch.round(
-            (self._motion_buffer_start_time_s[assigned_ids].unsqueeze(-1) + sample_timestamp.to(self.buffer_device))
-            * self._all_motion_sequences.framerate[self._assigned_env_motion_selection[assigned_ids]].unsqueeze(-1)
-        )  # shape [len(env_ids), num_frames]
+        seq = self._all_motion_sequences
+        motion = self._assigned_env_motion_selection[assigned_ids]
+        frames = torch.round(
+            (self._motion_buffer_start_time_s[assigned_ids, None] + sample_timestamp.to(self.buffer_device))
+            * seq.framerate[motion, None]
+        )
+        lengths = seq.buffer_length[motion, None]
+        valid = frames < lengths
+        data_buffer.validity[env_ids] = valid.to(self.output_device)
+        # make_emtpy_concat_batch packs every field in the same frame order.
+        # Clamp at clip end once instead of synchronously checking 14 gathers.
+        rows = seq.base_pos_w.batch_starts[motion, None] + torch.where(valid, frames, lengths - 1).long()
+        for name in (
+            "joint_pos", "joint_vel", "link_pos_b", "link_quat_b", "link_pos_w", "link_quat_w",
+            "link_lin_vel_b", "link_ang_vel_b", "link_lin_vel_w", "link_ang_vel_w",
+            "base_pos_w", "base_lin_vel_w", "base_quat_w", "base_ang_vel_w",
+        ):
+            getattr(data_buffer, name)[env_ids] = getattr(seq, name).concatenated_tensor[rows].to(self.output_device)
 
-        # check if the sample_frame_idx is out of range
-        data_buffer.validity[env_ids] = (
-            (
-                frame_selections
-                < self._all_motion_sequences.buffer_length[self._assigned_env_motion_selection[assigned_ids]].unsqueeze(
-                    -1
-                )
-            )
-            .to(torch.bool)
-            .to(self.output_device)
-        )
-        frame_selections = torch.where(
-            data_buffer.validity[env_ids].to(self.buffer_device),
-            frame_selections,
-            self._all_motion_sequences.buffer_length[self._assigned_env_motion_selection[assigned_ids]].unsqueeze(-1)
-            - 1,
-        ).to(torch.long)
+        origin = self._get_motion_based_origin(env_origins, env_ids)
+        data_buffer.base_pos_w[env_ids] += origin[:, None]
+        data_buffer.link_pos_w[env_ids] += origin[:, None, None]
 
-        # flattened indexing to get the data from all motion sequences
-        assigned_ids_across_frame = assigned_ids.unsqueeze(-1).repeat(
-            1, frame_selections.shape[1]
-        )  # shape [len(env_ids), num_frames]
-        assigned_ids_across_frame_ = assigned_ids_across_frame.flatten()
-        frame_selections_ = frame_selections.flatten()
-
-        # joint
-        data_buffer.joint_pos[env_ids] = (
-            self._all_motion_sequences.joint_pos[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.joint_pos.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.joint_vel[env_ids] = (
-            self._all_motion_sequences.joint_vel[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.joint_vel.shape[1:])
-            .to(self.output_device)
-        )
-        # link_pos_b and link_quat_b
-        data_buffer.link_pos_b[env_ids] = (
-            self._all_motion_sequences.link_pos_b[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_pos_b.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.link_quat_b[env_ids] = (
-            self._all_motion_sequences.link_quat_b[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_quat_b.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.link_pos_w[env_ids] = (
-            self._all_motion_sequences.link_pos_w[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_pos_w.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.link_quat_w[env_ids] = (
-            self._all_motion_sequences.link_quat_w[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_quat_w.shape[1:])
-            .to(self.output_device)
-        )
-        # link_lin_vel_b and link_ang_vel_b
-        data_buffer.link_lin_vel_b[env_ids] = (
-            self._all_motion_sequences.link_lin_vel_b[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_lin_vel_b.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.link_ang_vel_b[env_ids] = (
-            self._all_motion_sequences.link_ang_vel_b[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_ang_vel_b.shape[1:])
-            .to(self.output_device)
-        )
-        # link_lin_vel_w and link_ang_vel_w
-        data_buffer.link_lin_vel_w[env_ids] = (
-            self._all_motion_sequences.link_lin_vel_w[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_lin_vel_w.shape[1:])
-            .to(self.output_device)
-        )
-        data_buffer.link_ang_vel_w[env_ids] = (
-            self._all_motion_sequences.link_ang_vel_w[
-                self._assigned_env_motion_selection[assigned_ids_across_frame_],
-                frame_selections_,
-            ]
-            .reshape(len(env_ids), *data_buffer.link_ang_vel_w.shape[1:])
-            .to(self.output_device)
-        )
-
-        # base_pos and base_quat
-        base_pos_w = self._all_motion_sequences.base_pos_w[
-            self._assigned_env_motion_selection[assigned_ids_across_frame_],
-            frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
-        base_lin_vel_w = self._all_motion_sequences.base_lin_vel_w[
-            self._assigned_env_motion_selection[assigned_ids_across_frame_],
-            frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
-        base_quat_w = self._all_motion_sequences.base_quat_w[
-            self._assigned_env_motion_selection[assigned_ids_across_frame_],
-            frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 4)
-        base_ang_vel_w = self._all_motion_sequences.base_ang_vel_w[
-            self._assigned_env_motion_selection[assigned_ids_across_frame_],
-            frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
-        data_buffer.base_pos_w[env_ids] = base_pos_w.to(self.output_device)
-        data_buffer.base_lin_vel_w[env_ids] = base_lin_vel_w.to(self.output_device)
-        data_buffer.base_quat_w[env_ids] = base_quat_w.to(self.output_device)
-        data_buffer.base_ang_vel_w[env_ids] = base_ang_vel_w.to(self.output_device)
-
-        # update the base_pos_w and link_pos_w with the env_origins
-        data_buffer.base_pos_w[env_ids] += self._get_motion_based_origin(env_origins, env_ids).unsqueeze(
-            1
-        )  # avoiding inplace operation
-        data_buffer.link_pos_w[env_ids] += (
-            self._get_motion_based_origin(env_origins, env_ids).unsqueeze(1).unsqueeze(1)
-        )  # avoiding inplace operation
-
-        # AMASS provides all joints/links, so all masks are valid
-        data_buffer.joint_pos_mask[env_ids] = True
-        data_buffer.joint_vel_mask[env_ids] = True
-        data_buffer.base_pos_plane_mask[env_ids] = True
-        data_buffer.base_pos_height_mask[env_ids] = True
-        data_buffer.base_orientation_mask[env_ids] = True
-        data_buffer.base_heading_mask[env_ids] = True
-        data_buffer.link_pos_mask[env_ids] = True
-        data_buffer.link_rot_mask[env_ids] = True
+        # AMASS provides all joints/links, so all masks are valid.
+        ids = torch.as_tensor(env_ids, device=self.output_device, dtype=torch.long)
+        for name in (
+            "joint_pos_mask", "joint_vel_mask", "base_pos_plane_mask", "base_pos_height_mask",
+            "base_orientation_mask", "base_heading_mask", "link_pos_mask", "link_rot_mask",
+        ):
+            getattr(data_buffer, name).index_fill_(0, ids, True)
 
     def get_current_motion_identifiers(self, env_ids: Sequence[int] | torch.Tensor | None = None) -> list[str]:
         """Get the identifiers of the motion files for each env.

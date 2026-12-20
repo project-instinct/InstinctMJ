@@ -226,8 +226,10 @@ class ACPRunnerCfg:
     """Planner optimizer steps per iteration (Table S5; default 10)."""
     planner_batch: int = 4096
     """Samples per planner optimizer step (Table S5; default 4096)."""
-    planner_sub_batches: int = 8
-    """Sub-batches a planner step is accumulated over (Table S5; default 8)."""
+    planner_sub_batches: int = 2
+    """Sub-batches a planner step is accumulated over (Table S5 used 8 for memory; 2 gives identical full-batch 4096 gradients at ~1.5 GB peak VRAM)."""
+    planner_bf16: bool = True
+    """Use bfloat16 autocast for AttentionContactPlanner forward passes (training + imagination) while keeping weights, loss, and Adam in fp32 (ame2_minimal)."""
     planner_min_entries: int = 1000
     """Planner training starts when the replay holds this many samples (Table S5; default 1000)."""
     planner_replay_capacity: int = 200_000
@@ -237,6 +239,27 @@ class ACPRunnerCfg:
     planner_success_only: bool = True
     """Keep only successful episodes for the planner (paper filter). False: label every episode, a test switch for runs whose tracker
     does not finish clips yet (default True)."""
+    planner_success_any_start: bool = True
+    """ACP-unspecified: a reference episode is successful from ANY start phase if it reaches 90 % of the clip without a failure termination
+    (False: the old rule, start phase <= 0.1 and end >= 0.9, which with reset-bin starts starves the planner replay)."""
+    resume_actor_freeze_iters: int = 0
+    """ACP-unspecified (NablaEngine runners): after loading a checkpoint (resume or the start of the next stage) the first N iterations
+    collect and fit the critic only, the actor is not updated. The rollout buffer restarts with post-reset states only and the critic
+    meets that distribution cold (critic loss 0.35 -> 1.5 at the restart), while the terminal-value gradient dominates the actor step
+    (2026-12-19 gradient decomposition): without the warm-up a 250-iteration Stage 1 continuation dropped curated28 success 0.79 -> 0.59
+    and the Stage 2 start collapsed it to 0.01 before any planner change."""
+    stage2_keep_reference_terms: str = ""
+    """ACP-unspecified: comma-separated reference-contact reward terms that keep their weight in Stage 2 instead of fading with ``1 - eta_rew``
+    (the paper fades all three). "track_contact_label": its weight-5 contact-timing reward (foot on the ground during the reference swing is
+    penalized) is stop-grad under BPTT, so it acts only through the returns / terminal critic; fading it removes the only contact-timing signal
+    of the return (2026-12-19 gradient decomposition: the actor step is dominated by the terminal value gradient, the planned-contact pathwise
+    gradient is ~100x smaller). Reference envs only (Stage 3 goal envs have no reference)."""
+    eta_gate_min_replay: int = 0
+    """ACP-unspecified: the eta_obs / eta_rew schedules of Eq. 3 count their iterations from the first iteration at which the planner replay
+    holds this many samples (0: from iteration 0, the paper). The planner must have data before the tracker is handed its targets."""
+    eta_gate_max_wait: int = 2000
+    """The eta gate opens at this iteration at the latest (with a warning) even if the replay is still short of ``eta_gate_min_replay``: the per-clip rings
+    (``planner_ref_tile_capacity`` x clips with successful episodes) may never reach it."""
     # ---- official HybridRobotics/supermimic: the remaining parameters ----
     wm_nominal: str = "0.01,0.02,0.1,3.14"
     """Nominal errors of the Bryson loss on the official gencoord loss blocks: root position [m], root rotation [rad] (rotation matrix x sqrt(1/2)), joint position [rad], joint

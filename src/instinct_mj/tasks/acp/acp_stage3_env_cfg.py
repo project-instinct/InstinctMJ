@@ -63,8 +63,8 @@ def make_stage3_commands() -> dict:
 
 def make_stage3_rewards() -> dict[str, RewTermCfg]:
     """Paper Table 3, Stage 3: the reference tracking terms of ``acp_cfg.make_rewards`` (the same definition as Stages 1 / 2, incl. the SuperMimic
-    body terms) on the reference envs, the three reference-contact terms disabled (``1 - eta_rew = 0``; ``track_body_pos_anchor`` fades with them
-    in the runner, ``ACPMDP.weights``), ``track_planned_contact`` 1.5 (evaluated against the reference targets by the env, the runner's reward
+    body terms) on the reference envs, the three reference-contact terms disabled (``1 - eta_rew = 0``; ``track_body_pos_anchor`` keeps its weight,
+    ``ACPMDP.weights``), ``track_planned_contact`` 1.5 (evaluated against the reference targets by the env, the runner's reward
     uses the planner targets), the goal terms on the goal envs and the goal style terms."""
     rewards = acp_cfg.make_rewards()
     for name, func in (

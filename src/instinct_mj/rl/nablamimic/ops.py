@@ -21,20 +21,17 @@ class _ClipRowsToMedian(torch.autograd.Function):
             return g, None, None
         flat = g.reshape(g.shape[0], -1)
         finite = torch.isfinite(flat).all(dim=-1)
-        nonfin = int((~finite).sum().item())
         safe = torch.where(finite.unsqueeze(-1), flat, torch.zeros_like(flat))
         norms = safe.norm(dim=-1)
-        pos = norms[norms > 0]
-        if pos.numel() == 0:
-            if ctx.stats is not None:
-                ctx.stats.append((0.0, 0.0, nonfin))
-            return safe.view_as(g), None, None
-        med = pos.median()
+        # Fixed-size lower median of positive rows. Boolean indexing would
+        # synchronize the host to determine the number of active samples.
+        med = torch.nanmedian(norms.masked_fill(norms <= 0, torch.nan)).nan_to_num(nan=0.0)
         cap = (kappa * med).clamp(min=1e-12)
         over = norms > cap
         scale = torch.where(over, cap / norms.clamp(min=1e-12), torch.ones_like(norms))
         out = (safe * scale.unsqueeze(-1)).view_as(g)
         if ctx.stats is not None:
+            nonfin = int((~finite).sum().item())
             ctx.stats.append((float(over.float().mean().item()), float(med.item()), nonfin))
         return out, None, None
 

@@ -27,6 +27,7 @@ MONOTONE = {
     "walled_stairs_down": ("step_height", 1), "walkup_platform": ("height", 1), "gap": ("gap", 1), "beam": ("width", -1), "pallets": ("gap", 1),
     "double_stones": ("pitch", 1), "discrete_platforms": ("gap", 1), "box_ascent": ("height", 1), "box_descent": ("height", 1),
     "uneven_climb": ("height", 1), "ladder": ("height", 1), "vault": ("height", 1), "getup": ("distance", 1),
+    **{name: ("difficulty", 1) for name in TERRAIN_TYPES if name.startswith("course_")},
 }  # fmt: skip
 
 
@@ -67,7 +68,7 @@ def reachable(tile: GoalTile) -> bool:
 
 
 def main() -> None:
-    arena = GoalArena(GoalArenaCfg())
+    arena = GoalArena(GoalArenaCfg(origin=(0.0, 0.0)))
     tables = arena.tables("cpu")
     failures = []
     print(f"{'type':<20}{'level':>6}{'boxes':>7}  parameters")

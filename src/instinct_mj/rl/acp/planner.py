@@ -110,11 +110,13 @@ class AttentionContactPlanner(nn.Module):
         """Contact targets (B, 9, 3) and validity (B, 9). ``points`` are the encoded scan points; targets are physical
         (base-yaw frame, z relative to pelvis). Invalid targets (occupancy <= threshold) are zero vectors."""
         points = points_physical(points)
-        top_a, top_i = out["alpha"].topk(k, dim=-1)  # (B, 9, k)
+        alpha = out["alpha"].float()
+        occ_logit = out["occ_logit"].float()
+        top_a, top_i = alpha.topk(k, dim=-1)  # (B, 9, k)
         w = torch.softmax(torch.log(top_a.clamp_min(1e-12)) / temperature, dim=-1)
         pts = torch.gather(points[:, None].expand(-1, NUM_BODIES, -1, -1), 2, top_i[..., None].expand(-1, -1, -1, 3))  # (B, 9, k, 3)
         targets = (w[..., None] * pts).sum(dim=2)
-        valid = torch.sigmoid(out["occ_logit"]) > occ_threshold
+        valid = torch.sigmoid(occ_logit) > occ_threshold
         return targets * valid[..., None], valid
 
     @torch.no_grad()
@@ -156,7 +158,7 @@ def planner_loss(out: dict[str, torch.Tensor], points: torch.Tensor, target_pos:
     over sub-batches passes the valid count of the WHOLE batch to every sub-batch (and ``occupancy_weight`` = 1 / sub-batches), so that the
     sum of the sub-batch losses is the loss of the whole batch."""
     points = points_physical(points)
-    alpha, logit = out["alpha"], out["occ_logit"]
+    alpha, logit = out["alpha"].float(), out["occ_logit"].float()
     flag = target_flag.float()
     d2 = (points[:, None] - target_pos[:, :, None]).pow(2).sum(-1)  # (N, 9, P)
     p_star = torch.softmax(-d2 / (2 * sigma**2), dim=-1)

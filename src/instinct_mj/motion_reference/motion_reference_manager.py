@@ -150,10 +150,9 @@ class MotionReferenceManager(Sensor):
             else:
                 outdated_mask = torch.logical_or(outdated_mask, elapsed >= (update_period - 1e-6))
 
-        if not outdated_mask.any():
-            return
-
         env_ids = self._ALL_INDICES[outdated_mask]
+        if not len(env_ids):
+            return
         self._update_buffers_impl(env_ids)
         # Align with InstinctLab SensorBase semantics: each data refresh updates
         # the "last update" timestamp used by aiming-frame timing helpers.
@@ -656,13 +655,14 @@ class MotionReferenceManager(Sensor):
         for name, buffer in self._motion_buffers.items():
             env_ids_assignment = self._motion_buffer_assignment[name]
             assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-            env_ids_this_buffer_mask = torch.logical_and(
-                env_ids >= env_ids_assignment.start, env_ids < env_ids_assignment.stop
-            )
-            env_ids_this_buffer = env_ids[env_ids_this_buffer_mask]
+            # A single buffer covering the scene needs no dynamic GPU compaction.
+            rows = slice(None)
+            if env_ids_assignment != slice(0, self._num_envs):
+                rows = (env_ids >= env_ids_assignment.start) & (env_ids < env_ids_assignment.stop)
+            env_ids_this_buffer = env_ids[rows]
             buffer.fill_motion_data(
                 env_ids_this_buffer,
-                self._timestamp[env_ids_this_buffer].unsqueeze(-1) + time_to_target_frame[env_ids_this_buffer_mask],
+                self._timestamp[env_ids_this_buffer].unsqueeze(-1) + time_to_target_frame[rows],
                 self.env_origins,
                 self._data,
             )

@@ -3,19 +3,16 @@
 Supports:
   * Both 23-DOF (welded wrists) and 29-DOF (``ACP_ARTICULATED_WRISTS=1``) ACP Unitree G1 models.
   * Stage 1 / Stage 2 dataset terrain tiles AND Stage 3 procedural goal-reaching arena tiles
-    (automatically extracted into tight GPU heightfield tiles for ``nablaengine.torch_ffi``).
+    (native 3D primitives, convex mesh hulls, and native MuJoCo heightfields for ``nablaengine.torch_ffi``).
   * Exact ACP actuator control law: per-env encoder bias (``XI_BIAS``), differentiable action-delay
     substep blending (``XI_LAG``), per-env friction (``XI_FRIC``), and torso CoM offset (``XI_COM``).
   * Zero-host-sync exact normal contact force readout across all 9 ACP ``CONTACT_LINKS`` directly
-    from ``torch_ffi.last_contacts()``, converted to sharp contact logits (or optionally blended with
-    ``mdp.geo`` geometric clearance when differentiable contact gradients are desired).
+    from the per-substep force tables, converted to binary-equivalent logits.
 """
 
 from __future__ import annotations
 
-import copy
 import json
-import math
 import os
 from pathlib import Path
 
@@ -24,90 +21,23 @@ import numpy as np
 import torch
 
 from instinct_mj.rl.supermimic.rotations import mat_to_quat, mv, quat_to_mat
-from instinct_mj.rl.supermimic.terrain import MISS_HEIGHT, load_or_build_heightmap
-from instinct_mj.tasks.acp.goal_terrains import ARENA_GEOM_PREFIX
 
 from .layout import ARTICULATED_WRISTS
 from .mdp import ACPMDP, XI_ARM, XI_BIAS, XI_COM, XI_FRIC, XI_KD, XI_KP, XI_LAG, XI_MASS
 from .motion import NUM_CONTACT
 from .planner import CONTACT_LINKS
+from .sdf_contact import SdfContact
 
 
-def _pack_heightmap_tiles(
-    heights: np.ndarray,
-    x0: float,
-    y0: float,
-    resolution: float,
-    centers: np.ndarray | None = None,
-    half_x: float = 12.0,
-    half_y: float = 8.0,
-    tile_chunk_m: float = 16.0,
-) -> tuple[list[np.ndarray], list[list[int]], list[np.ndarray]]:
-    """Slice a dense heightmap into tight non-empty MuJoCo heightfield tiles."""
-    ny, nx = heights.shape
-    hf_heads, hf_ints, hf_datas = [], [], []
-
-    def _emit_patch(r0: int, r1: int, c0: int, c1: int) -> None:
-        sub = heights[r0 : r1 + 1, c0 : c1 + 1]
-        valid = sub > MISS_HEIGHT + 1.0
-        if not valid.any():
-            return
-        ys, xs = np.where(valid)
-        rr0, rr1 = r0 + int(ys.min()), r0 + int(ys.max())
-        cc0, cc1 = c0 + int(xs.min()), c0 + int(xs.max())
-        patch = heights[rr0 : rr1 + 1, cc0 : cc1 + 1].copy()
-        z_min = float(patch[patch > MISS_HEIGHT + 1.0].min())
-        z_max = float(patch.max())
-        patch[patch <= MISS_HEIGHT + 1.0] = z_min
-        z_span = max(z_max - z_min, 1e-3)
-        norm_h = np.clip((patch - z_min) / z_span, 0.0, 1.0).astype(np.float64)
-        nrow, ncol = patch.shape
-        cx = x0 + 0.5 * (cc0 + cc1) * resolution
-        cy = y0 + 0.5 * (rr0 + rr1) * resolution
-        rx = 0.5 * max(ncol - 1, 1) * resolution
-        ry = 0.5 * max(nrow - 1, 1) * resolution
-        hf_heads.append(np.concatenate([[cx, cy, z_min], np.eye(3).flatten(), [rx, ry, z_span, 1.0]]))
-        hf_ints.append([nrow, ncol, 0, 0])  # adr filled by caller
-        hf_datas.append(norm_h.flatten())
-
-    if centers is not None and len(centers) > 0:
-        for ox, oy in centers[:, :2]:
-            ix0 = max(0, int(math.floor((ox - half_x - x0) / resolution)))
-            ix1 = min(nx - 1, int(math.ceil((ox + half_x - x0) / resolution)))
-            iy0 = max(0, int(math.floor((oy - half_y - y0) / resolution)))
-            iy1 = min(ny - 1, int(math.ceil((oy + half_y - y0) / resolution)))
-            if ix1 >= ix0 and iy1 >= iy0:
-                _emit_patch(iy0, iy1, ix0, ix1)
-    else:
-        step = max(8, int(round(tile_chunk_m / resolution)))
-        for r0 in range(0, ny, step):
-            r1 = min(ny - 1, r0 + step)
-            for c0 in range(0, nx, step):
-                c1 = min(nx - 1, c0 + step)
-                _emit_patch(r0, r1, c0, c1)
-
-    return hf_heads, hf_ints, hf_datas
-
-
-def _model_filter_arena(mj_model: mujoco.MjModel, keep_arena: bool) -> mujoco.MjModel:
-    m = copy.deepcopy(mj_model)
-    terrain = m.body("terrain").id
-    names = np.array([mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(m.ngeom)])
-    arena = np.char.startswith(names, ARENA_GEOM_PREFIX)
-    drop = (m.geom_bodyid == terrain) & (~arena if keep_arena else arena)
-    m.geom_bodyid[drop] = 0
-    return m
-
-
-def build_acp_terrain_tiles(env, resolution: float, cache_dir: str):
+def build_acp_terrain_tiles(env):
     """Build NablaEngine Terrain covering both ACP dataset tiles and (in Stage 3) procedural arena tiles.
 
-    Extracts exact 3D static primitives directly from the live ``mj_model``:
-      * ``mjGEOM_BOX`` -> exact oriented 3D box in ``Terrain.boxes`` (vaults, stakes, phpclimb boxes, ground slabs)
-      * ``mjGEOM_CYLINDER`` / ``mjGEOM_CAPSULE`` -> exact oriented 3D rung/rail box in ``Terrain.boxes``
-        (preserves TRUE 3D hollow space beneath ladder rungs, which a 2.5D heightfield cannot represent!)
+    Extracts exact 3D static geometry directly from the live ``mj_model``:
+      * ``mjGEOM_BOX`` -> native ``Terrain.boxes``
+      * ``mjGEOM_CAPSULE`` / ``mjGEOM_CYLINDER`` -> native ``Terrain.capsules`` / ``Terrain.cylinders``
+      * ``mjGEOM_SPHERE`` / ``mjGEOM_ELLIPSOID`` -> native ``Terrain.spheres`` / ``Terrain.ellipsoids``
+      * ``mjGEOM_MESH`` -> native convex hulls in ``Terrain.meshes`` (one MuJoCo collision hull per geom)
       * ``mjGEOM_HFIELD`` -> native MuJoCo heightfield directly
-      * ``mjGEOM_MESH`` (only if any terrain uses raw STL meshes instead of ``.geoms.yaml``) -> packed heightfield tiles.
     """
     from nablaengine.terrain import Terrain
 
@@ -115,10 +45,10 @@ def build_acp_terrain_tiles(env, resolution: float, cache_dir: str):
     d = mujoco.MjData(mj)
     mujoco.mj_kinematics(mj, d)
 
-    boxes = []
+    boxes, capsules, cylinders = [], [], []
     hf_heads, hf_ints, hf_datas = [], [], []
     adr = 0
-    has_mesh_terrain = False
+    spheres, ellipsoids, meshes = [], [], []
     for g in range(mj.ngeom):
         if mj.body_weldid[mj.geom_bodyid[g]] != 0:
             continue
@@ -129,13 +59,13 @@ def build_acp_terrain_tiles(env, resolution: float, cache_dir: str):
         if t == mujoco.mjtGeom.mjGEOM_BOX:
             boxes.append(np.concatenate([pos, rot, mj.geom_size[g]]))
         elif t == mujoco.mjtGeom.mjGEOM_CYLINDER:
-            # Equal-area square cross-section (0.886 * r): cuts 16-step ladder rung parity error 36% vs circumscribed [r, r]
-            r, hl = float(mj.geom_size[g][0]), float(mj.geom_size[g][1])
-            s = 0.886 * r
-            boxes.append(np.concatenate([pos, rot, [s, s, hl]]))
+            cylinders.append(np.concatenate([pos, rot, mj.geom_size[g]]))
         elif t == mujoco.mjtGeom.mjGEOM_CAPSULE:
-            r, hl = float(mj.geom_size[g][0]), float(mj.geom_size[g][1])
-            boxes.append(np.concatenate([pos, rot, [r, r, hl + r]]))
+            capsules.append(np.concatenate([pos, rot, mj.geom_size[g]]))
+        elif t == mujoco.mjtGeom.mjGEOM_SPHERE:
+            spheres.append(np.r_[pos, rot, mj.geom_size[g, 0], 0., 0.])
+        elif t == mujoco.mjtGeom.mjGEOM_ELLIPSOID:
+            ellipsoids.append(np.r_[pos, rot, mj.geom_size[g]])
         elif t == mujoco.mjtGeom.mjGEOM_PLANE:
             # Infinite plane -> huge flat slab whose top lies at pos[2]
             boxes.append(np.concatenate([[pos[0], pos[1], pos[2] - 0.5], np.eye(3).flatten(), [500.0, 500.0, 0.5]]))
@@ -148,57 +78,24 @@ def build_acp_terrain_tiles(env, resolution: float, cache_dir: str):
             hf_datas.append(mj.hfield_data[a : a + nrow * ncol].astype(np.float64))
             adr += nrow * ncol
         elif t == mujoco.mjtGeom.mjGEOM_MESH:
-            has_mesh_terrain = True
+            meshes.append(g)
 
-    n_ref_hf, n_arena_hf = 0, 0
-    if has_mesh_terrain:
-        mgr = env.scene["motion_reference"]
-        meta_yaml = next(iter(mgr.motion_buffers.values())).cfg.metadata_yaml
-        names = [mujoco.mj_id2name(mj, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(mj.ngeom)]
-        has_arena = any(n.startswith(ARENA_GEOM_PREFIX) for n in names)
-        ter_ent = getattr(env.scene, "terrain", None)
-        origins = (
-            ter_ent.terrain_origins.cpu().numpy().reshape(-1, 3)
-            if ter_ent is not None and getattr(ter_ent, "terrain_origins", None) is not None
-            else None
-        )
-        # Keep only MESH terrain geoms when rasterizing heightfields so primitive boxes/ladders are not duplicated
-        mesh_mj = copy.deepcopy(mj)
-        for g in range(mesh_mj.ngeom):
-            if mesh_mj.body_weldid[mesh_mj.geom_bodyid[g]] == 0 and int(mesh_mj.geom_type[g]) != mujoco.mjtGeom.mjGEOM_MESH:
-                mesh_mj.geom_bodyid[g] = 0
-        ref_model = _model_filter_arena(mesh_mj, keep_arena=False) if has_arena else mesh_mj
-        ref_h, ref_x0, ref_y0 = load_or_build_heightmap(ref_model, f"{meta_yaml}#meshonly", resolution, cache_dir)
-        h1, i1, d1 = _pack_heightmap_tiles(ref_h, ref_x0, ref_y0, resolution, centers=origins)
-        n_ref_hf = len(h1)
-        for meta, data in zip(i1, d1):
-            meta[2] = adr
-            adr += len(data)
-        hf_heads.extend(h1)
-        hf_ints.extend(i1)
-        hf_datas.extend(d1)
-        if has_arena:
-            arena_model = _model_filter_arena(mesh_mj, keep_arena=True)
-            arena_h, arena_x0, arena_y0 = load_or_build_heightmap(arena_model, f"{meta_yaml}#arena_meshonly", resolution, cache_dir)
-            h2, i2, d2 = _pack_heightmap_tiles(arena_h, arena_x0, arena_y0, resolution, centers=None, tile_chunk_m=12.0)
-            n_arena_hf = len(h2)
-            for meta, data in zip(i2, d2):
-                meta[2] = adr
-                adr += len(data)
-            hf_heads.extend(h2)
-            hf_ints.extend(i2)
-            hf_datas.extend(d2)
-
-    if not boxes and not hf_heads:
+    hulls = Terrain.mesh_fields(mj, d, meshes) if meshes else {}
+    if not any((boxes, hf_heads, capsules, cylinders, spheres, ellipsoids, hulls)):
         boxes = [np.array([0, 0, -0.5, 1, 0, 0, 0, 1, 0, 0, 0, 1, 50, 50, 0.5], dtype=np.float64)]
 
     ter = Terrain(
+        **hulls,
+        spheres=np.asarray(spheres, np.float64).reshape(-1, 15),
+        ellipsoids=np.asarray(ellipsoids, np.float64).reshape(-1, 15),
+        capsules=np.asarray(capsules, np.float64).reshape(-1, 15),
+        cylinders=np.asarray(cylinders, np.float64).reshape(-1, 15),
         boxes=np.asarray(boxes, np.float64).reshape(-1, 15) if boxes else np.zeros((0, 15), np.float64),
         hf_head=np.asarray(hf_heads, np.float64).reshape(-1, 16) if hf_heads else np.zeros((0, 16), np.float64),
         hf_int=np.asarray(hf_ints, np.int64).reshape(-1, 4) if hf_ints else np.zeros((0, 4), np.int64),
         hf_data=np.concatenate(hf_datas) if hf_datas else np.zeros(0, np.float64),
     )
-    return ter, len(boxes), n_ref_hf + n_arena_hf, adr
+    return ter, len(boxes), len(hf_heads), adr
 
 
 def _resolve_acp_artifact(artifact: str) -> tuple[str, dict | None]:
@@ -242,6 +139,62 @@ def _resolve_acp_artifact(artifact: str) -> tuple[str, dict | None]:
     )
 
 
+def _current_terrain_artifact(path, meta):
+    """Rebuild a pre-ABI-change ACP artifact from its companion XML and build options."""
+    from nablaengine import engines, torch_ffi
+    from nablaengine.params import PhysicsParams
+    from nablaengine.terrain import TERRAIN_ABI, TerrainConfig
+
+    info = json.loads(Path(path).read_text())
+    # NablaEngine v5 uploads the complete v4 prefix. Respect compatible
+    # prebuilt artifacts, as torch_ffi.load does, without a startup rebuild.
+    if info.get("terrain_abi") == 4 and TERRAIN_ABI == 5:
+        return path
+    if info.get("terrain_abi") == TERRAIN_ABI or not info.get("terrain"):
+        return path
+    if not meta or not meta.get("xml") or info.get("actuator"):
+        # A standalone artifact lacks the source model. Let the loader report the ABI mismatch.
+        return path
+    model = mujoco.MjModel.from_xml_path(meta["xml"])
+    engines.prefer_forest(model)
+    fields = list(info.get("params") or ())
+    extra = fields.pop() if fields and isinstance(fields[-1], dict) else {}
+    return str(torch_ffi.build(
+        info["arch"], model=model, foot_pairs=info["foot_pairs"], set_current=False,
+        terrain=TerrainConfig(**info["terrain"]), com_body=info["com_body"],
+        params=PhysicsParams(fields=tuple(fields), **extra) if fields else None,
+        max_contacts=info["maxcon"], max_rows=info["nefc"], contact_forces="substeps",
+        contact_surrogate=not info.get("contact_grad", False),
+        contact_grad=info.get("contact_grad", False),
+    ))
+
+
+class ContactLabelSTE:
+    """Force-based forward label with the pose derivative of a 3D clearance sigmoid.
+
+    Use the pre-weld G1 collision model so the wrists have their own link frames.
+    All steps of a rollout share a single batched clearance query.
+    """
+
+    def __init__(self, model: mujoco.MjModel, device: str, d0: float, tau: float):
+        if not np.isfinite(d0) or not np.isfinite(tau) or tau <= 0:
+            raise ValueError("Contact clearance requires a finite offset and a positive finite temperature")
+        self.d0, self.tau = d0, tau
+        # The float32 sigmoid is zero past this distance. Include the entire
+        # transition in the grid even for links reaching across a cell boundary.
+        self.sdf = SdfContact(model, device, links=CONTACT_LINKS, margin=max(0.05, d0 + 90 * tau))
+
+    def probability(self, bp: torch.Tensor, bR: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid((self.d0 - self.sdf.distance(bp, bR)) / self.tau)
+
+    def __call__(self, measured: torch.Tensor, bp: torch.Tensor, bR: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled() or not (bp.requires_grad or bR.requires_grad):
+            return measured
+        soft = self.probability(bp, bR)
+        # Subtract first to preserve even the small sigmoid(-10) exactly.
+        return measured.detach() + (soft - soft.detach())
+
+
 class ACPNablaPhysics:
     """Exact GPU-differentiable MuJoCo transition engine for ACP Stage 1 / Stage 2 / Stage 3."""
 
@@ -259,12 +212,19 @@ class ACPNablaPhysics:
         contact_threshold: float = 1.0,
         contact_temp: float = 2.0,
         device: str = "cuda:0",
+        *,
+        fk_all=None,
+        nabla_grad_decay: float = 1.0,
+        nabla_cone_mu: float = 0.0,
+        nabla_impulse_clip: float | None = None,
+        nabla_substep_lag: bool | None = None,
     ):
         from nablaengine import torch_ffi
 
         self.torch_ffi = torch_ffi
         self.mdp = mdp
         self.kin = kin
+        self.fk_all = fk_all or (lambda state: kin.forward_all(*state))
         self.device = device
         self.iterations = int(iterations)
         self.substeps = int(substeps)
@@ -273,11 +233,25 @@ class ACPNablaPhysics:
         self.contact_temp = float(contact_temp)
 
         art_path, meta = _resolve_acp_artifact(artifact)
+        art_path = _current_terrain_artifact(art_path, meta)
         self.info = torch_ffi.init(device=device, artifact=art_path)
         self._meta = meta or {}
         self._com_words = int(self.info.get("com_words", 3))
         self._com_layout = self.info.get("com_layout") or {"com_offset": [0, 3]}
         self._has_contact_grad = bool(self.info.get("contact_grad", False))
+        self.nabla_grad_decay = float(nabla_grad_decay)
+        self.nabla_cone_mu = float(nabla_cone_mu)
+        self.nabla_impulse_clip = nabla_impulse_clip
+        if (self.nabla_cone_mu or nabla_impulse_clip is not None) and not self.info.get("contact_surrogate"):
+            raise ValueError("Rebuild with contact_surrogate=True to use cone_mu or impulse_clip")
+        # Static for the life of the graph. Never branch on the sampled GPU lags.
+        delay = any(act.has_delay for act in env.scene["robot"].actuators)
+        if delay and nabla_substep_lag is False:
+            raise ValueError("Disable actuator delay in the environment before setting nabla_substep_lag=False")
+        self.substep_lag = delay if nabla_substep_lag is None else nabla_substep_lag
+        forces = self.info.get("contact_forces") or {}
+        # Legacy last-only builds must still read every physics step.
+        self.split_steps = self.substep_lag or forces.get("mode") != "substeps"
 
         # Verify joint ordering, dimensions, and timestep match live ACP robot
         robot = env.scene["robot"]
@@ -302,15 +276,25 @@ class ACPNablaPhysics:
         # Prepare official PhysicsParams per-world DR packing buffers (matching acp_env_cfg.py 1-to-1)
         self._setup_dr_params(env, meta)
 
-        # Upload exact 3D primitive boxes (including true 3D ladder rungs) + any mesh heightfield tiles
-        ter, n_boxes, n_hfs, n_floats = build_acp_terrain_tiles(env, terrain_resolution, heightmap_cache_dir)
-        torch_ffi.set_terrain(ter, device=device)
+        ter, n_boxes, n_hfs, n_floats = build_acp_terrain_tiles(env)
+        # A finer grid pays off for ray scans in compact, hull-dense rooms.
+        # Keep the default for large scenes and planes represented by huge slabs.
+        cell = 1.0
+        if len(ter.meshes):
+            bounds = ter.element_aabbs()
+            span = bounds[:, 2:].max(0) - bounds[:, :2].min(0)
+            if np.prod(np.maximum(span, 1.0)) < len(ter.meshes):
+                cell = 0.25
+        torch_ffi.set_terrain(ter, device=device, cell=cell)
         dr_keys = [k for k in self._com_layout if k != "com_offset"]
         print(
             f"[INFO] ACP NablaEngine ready: engine={self.info['engine']} nq={self.info['nq']} nv={self.info['nv']} "
             f"nu={self.info['nu']} maxcon={self.info['maxcon']}/{self.info['nefc']} com_words={self._com_words} "
-            f"dr={dr_keys} contact_grad={self._has_contact_grad} | "
-            f"terrain: {n_boxes} 3D boxes + {n_hfs} hfield tiles ({n_floats * 4 / 1e6:.2f} MB)",
+            f"dr={dr_keys} contact_grad={self._has_contact_grad} forces={forces.get('mode')} "
+            f"substep_lag={self.substep_lag} split_steps={self.split_steps} | "
+            f"terrain: {n_boxes} boxes, {len(ter.capsules)} capsules, {len(ter.cylinders)} cylinders, "
+            f"{len(ter.spheres)} spheres, {len(ter.ellipsoids)} ellipsoids, {len(ter.meshes)} convex hulls, cell={cell} m, "
+            f"{n_hfs} native hfields ({n_floats * 4 / 1e6:.2f} MB)",
             flush=True,
         )
 
@@ -413,26 +397,18 @@ class ACPNablaPhysics:
         qd = qvel[:, 6:]
         return p, R, v, w_world, q, qd
 
-    def _world_fz_per_link(self, ct: dict | None, B: int) -> torch.Tensor:
-        """Per-CONTACT_LINK |F_z| in world coordinates (matching real mjwarp ``measured_contact_flags``)."""
-        out = torch.zeros((B, NUM_CONTACT + 1), dtype=torch.float32, device=self.device)
-        if ct is None:
-            return out[:, :NUM_CONTACT]
-        pair = ct["pair"]
-        if "force" in ct:
-            fz = ct["force"][..., 2]
-        elif "force_normal" in ct:
-            fz = ct["force_normal"]
-        else:
-            return out[:, :NUM_CONTACT]
+    def _world_fz_per_link(self, pair, fz):
+        """Sum signed world-Z forces per link before taking the peak over substeps."""
+        B = pair.shape[0]
+        out = fz.new_zeros((B, pair.shape[1], NUM_CONTACT + 1))
         n_pairs = len(self._pair_to_slot)
         valid = (pair >= 0) & (pair < n_pairs)
         safe_pair = pair.clamp(0, n_pairs - 1).long()
         slot = self._pair_to_slot[safe_pair]
         hit = valid & (slot >= 0)
         dst_slot = torch.where(hit, slot, NUM_CONTACT)
-        out = out.scatter_add(1, dst_slot, torch.where(hit, fz, torch.zeros_like(fz)))
-        return out[:, :NUM_CONTACT].abs()
+        out.scatter_add_(2, dst_slot, torch.where(hit, fz, 0.0))
+        return out[..., :NUM_CONTACT].abs().amax(dim=1)
 
     def _fz_to_logits(self, fz_max: torch.Tensor) -> torch.Tensor:
         """Exact binary-equivalent forward logits (±10 matching |F_z| > threshold) with differentiable STE backward."""
@@ -450,6 +426,7 @@ class ACPNablaPhysics:
         a_prev: torch.Tensor,
         xi: torch.Tensor,
         warm: torch.Tensor | None = None,
+        com_full: torch.Tensor | None = None,
     ):
         """Exact differentiable 1-control-step ACP transition with official PhysicsParams DR, exact integer substep
         action delay, and multi-substep world-Z contact force readout (with differentiable STE VJP when available)."""
@@ -459,48 +436,54 @@ class ACPNablaPhysics:
 
         bias = xi[..., XI_BIAS] * self.mdp.act_mask
         ctrl_now = (self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a) - bias).contiguous()
-        ctrl_prev = (self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a_prev) - bias).contiguous()
-        lag = xi[..., XI_LAG]  # (B, 1) integer physics substeps in [0, substeps]
         fric = xi[..., XI_FRIC].squeeze(-1).contiguous()
-        com_full = self._pack_com_and_dr(xi)
+        if com_full is None:
+            com_full = self._pack_com_and_dr(xi)
+        if self.substep_lag:
+            ctrl_prev = self.mdp.default_q + self.mdp.act_scale_j * self.mdp.pad(a_prev) - bias
+            lag = xi[..., XI_LAG]
 
-        use_con_grad = self._has_contact_grad and torch.is_grad_enabled()
-        fz_max = torch.zeros((B, NUM_CONTACT), dtype=torch.float32, device=self.device)
-        qpos_s, qvel_s, warm_s = qpos, qvel, warm
-        for s in range(self.substeps):
-            ctrl_s = torch.where(lag > float(s), ctrl_prev, ctrl_now).contiguous()
-            if use_con_grad:
-                qpos_s, qvel_s, warm_s, con_s = self.torch_ffi.step(
-                    qpos_s,
-                    qvel_s,
-                    warm_s,
-                    ctrl_s,
-                    fric,
-                    com_full,
-                    iterations=self.iterations,
-                    substeps=1,
-                    normal=self.normal,
-                    contacts=True,
+        def advance(q, v, w, ctrl, steps, decay):
+            result = self.torch_ffi.step(
+                q, v, w, ctrl, fric, com_full, iterations=self.iterations, substeps=steps,
+                normal=self.normal, clamp_kv=0, contacts=self._has_contact_grad, grad_decay=decay, cone_mu=self.nabla_cone_mu,
+                impulse_clip=self.nabla_impulse_clip,
+            )
+            # Read the just-launched step's buffer on the same stream. Capture
+            # the reduction itself so replay never consults Python's last step.
+            table = (self.torch_ffi.contact_table(result[3], substeps=steps) if self._has_contact_grad
+                     else self.torch_ffi.last_contacts(self.device))
+            if table is None or "force" not in table:
+                raise RuntimeError("ACP needs a NablaEngine artifact with contact_forces='substeps'")
+            pair = table["pair"].reshape(B, -1, table["pair"].shape[-1])
+            return *result[:3], pair, table["force"][..., 2].reshape_as(pair)
+
+        if not self.split_steps:
+            qpos_s, qvel_s, warm_s, pair, fz = advance(qpos, qvel, warm, ctrl_now, self.substeps, self.nabla_grad_decay)
+            fz_max = self._world_fz_per_link(pair, fz)
+        else:
+            qpos_s, qvel_s, warm_s = qpos, qvel, warm
+            pairs, forces = [], []
+            for s in range(self.substeps):
+                ctrl = torch.where(lag > s, ctrl_prev, ctrl_now) if self.substep_lag else ctrl_now
+                # Decay the incoming state cotangent once per control interval.
+                qpos_s, qvel_s, warm_s, pair, fz = advance(
+                    qpos_s, qvel_s, warm_s, ctrl, 1, self.nabla_grad_decay if s == 0 else 1.0,
                 )
-                ct_s = self.torch_ffi.contact_table(con_s, substeps=1)
-            else:
-                qpos_s, qvel_s, warm_s = self.torch_ffi.step(
-                    qpos_s,
-                    qvel_s,
-                    warm_s,
-                    ctrl_s,
-                    fric,
-                    com_full,
-                    iterations=self.iterations,
-                    substeps=1,
-                    normal=self.normal,
-                )
-                ct_s = self.torch_ffi.last_contacts(self.device)
-            fz_s = self._world_fz_per_link(ct_s, B)
-            fz_max = torch.maximum(fz_max, fz_s)
+                if self._has_contact_grad:
+                    # Preserve the optional STE's tie gradients across equal peaks.
+                    peak = self._world_fz_per_link(pair, fz)
+                    fz_max = peak if s == 0 else torch.maximum(fz_max, peak)
+                else:
+                    # pair is already an int32 copy. Save the strided force channel
+                    # before the next step and reduce all substeps in one scatter.
+                    pairs.append(pair)
+                    forces.append(fz.contiguous())
+            if not self._has_contact_grad:
+                fz_max = self._world_fz_per_link(torch.cat(pairs, 1), torch.cat(forces, 1))
 
         S1 = self.mj_to_state(qpos_s, qvel_s)
-        fk1 = self.kin.forward_all(*S1)
+        fk1 = self.fk_all(S1)
         logits = self._fz_to_logits(fz_max)
         hard = self.mdp.joint_violation(S1[4])[1]
         return qpos_s, qvel_s, S1, fk1, logits, hard, warm_s

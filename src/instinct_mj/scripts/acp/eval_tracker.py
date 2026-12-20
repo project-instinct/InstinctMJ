@@ -49,6 +49,7 @@ def main() -> None:
     parser.add_argument("--noise", type=float, default=None, help="std of the Gaussian action noise (default: 0.1 in robust mode, 0 in paper mode)")
     parser.add_argument("--clip-regex", default=".*", help="only the clips whose name matches")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--contacts", default="task", choices=("task", "reference"), help="reference: the policy reads the reference contact targets (Stage 2 / 3 checkpoints without the planner)")
     parser.add_argument("--dataset", default=None, help="motion dataset folder (default: the dataset of the task)")
     args = parser.parse_args()
     paper = args.mode == "paper"
@@ -78,6 +79,8 @@ def main() -> None:
     runner.load(args.checkpoint)
     runner.setup_training()
     policy = runner.get_inference_policy(device=device)
+    if args.contacts == "reference":
+        policy = lambda x: runner.ac.act_inference(runner.normalizers["policy"](x))  # noqa: E731
     torch.set_grad_enabled(False)
     start = env.curriculum_manager.get_term_cfg("episode_start").func
     start.mode = "start"  # every episode starts at phase 0 of its clip
@@ -97,6 +100,12 @@ def main() -> None:
     final_xy_episodes: list[list[float]] = [[] for _ in range(num_clips)]  # horizontal pelvis error at the end of every finished episode
     onsets: list[list[torch.Tensor]] = [[] for _ in range(num_clips)]
     max_xy_episodes: list[list[float]] = [[] for _ in range(num_clips)]  # per clip: the largest horizontal pelvis error of every finished episode
+    # foot shuffling ("sliding") metrics over the two feet (contact links 3, 4), robot vs reference: horizontal foot speed while the foot stays in contact
+    # (measured contact for the robot, the reference flags for the reference) and the number of foot touch-downs (contact onsets)
+    slip_sum, slip_n, ref_slip_sum, ref_slip_n, onsets_foot, ref_onsets_foot = (torch.zeros(num_clips, device=device) for _ in range(6))
+    # swing of the reference foot (flag 0): the robot foot measured in contact (dragging) and its height deficit to the reference foot (z_ref - z, clamped at 0)
+    drag_n, swing_n, deficit_sum = (torch.zeros(num_clips, device=device) for _ in range(3))
+    FEET = [3, 4]
 
     def reset_cohort(env_ids: torch.Tensor, clip: int) -> None:
         mb._motion_weights[:] = 0.0
@@ -116,6 +125,7 @@ def main() -> None:
             reset_cohort(torch.arange(len(batch) * E, N, device=device), batch[0])  # the idle envs run along and are ignored
         obs, _ = vec.get_observations()
         maxdev, maxxy, prev_c = torch.zeros(N, device=device), torch.zeros(N, device=device), torch.zeros(N, 9, device=device)
+        prev_foot, prev_ref_foot, prev_ref_flag, has_prev = None, None, None, torch.zeros(N, dtype=torch.bool, device=device)
         steps = 0
         while steps < args.max_steps and bool(active.any()):
             S0 = reader.state()
@@ -134,6 +144,27 @@ def main() -> None:
             maxxy = torch.maximum(maxxy, xy)
             err = (mdp.kin.forward(*S1)[0] - (motion.link_p[f1] + origin1.unsqueeze(1))).norm(dim=-1)
             new = (c > 0.5) & (prev_c < 0.5) & active[:, None]
+            foot = mdp.kin.forward(*S1)[0][:, FEET]
+            ref_foot = (motion.link_p[f1] + origin1.unsqueeze(1))[:, FEET]
+            ref_flag = motion.flag(f1, phase1)[:, FEET].bool()
+            sw = (~ref_flag).float() * active.float().unsqueeze(-1)
+            swing_n.index_add_(0, env_clip, sw.sum(-1))
+            drag_n.index_add_(0, env_clip, ((c[:, FEET] > 0.5).float() * sw).sum(-1))
+            deficit_sum.index_add_(0, env_clip, ((ref_foot[..., 2] - foot[..., 2]).clamp(min=0.0) * sw).sum(-1))
+            if prev_foot is not None:
+                ok = (active & has_prev).float().unsqueeze(-1)
+                stick = ((c[:, FEET] > 0.5) & (prev_c[:, FEET] > 0.5)).float() * ok
+                v = (foot - prev_foot)[..., :2].norm(dim=-1) / mdp.dt
+                slip_sum.index_add_(0, env_clip, (v * stick).sum(-1))
+                slip_n.index_add_(0, env_clip, stick.sum(-1))
+                rstick = (ref_flag & prev_ref_flag).float() * ok
+                rv = (ref_foot - prev_ref_foot)[..., :2].norm(dim=-1) / mdp.dt
+                ref_slip_sum.index_add_(0, env_clip, (rv * rstick).sum(-1))
+                ref_slip_n.index_add_(0, env_clip, rstick.sum(-1))
+                onsets_foot.index_add_(0, env_clip, (((c[:, FEET] > 0.5) & (prev_c[:, FEET] < 0.5)).float() * ok).sum(-1))
+                ref_onsets_foot.index_add_(0, env_clip, ((ref_flag & ~prev_ref_flag).float() * ok).sum(-1))
+            prev_foot, prev_ref_foot, prev_ref_flag = foot, ref_foot, ref_flag
+            has_prev = has_prev | active
             live = active.float()
             agree_n.index_add_(0, env_clip, (c == motion.flag(f1, phase1).float()).float().sum(-1) * live)
             agree_d.index_add_(0, env_clip, 9.0 * live)
@@ -169,6 +200,7 @@ def main() -> None:
                 reset_cohort(ids, batch[0])  # (the finished envs run along, ignored)
                 obs, _ = vec.get_observations()
                 maxdev[ids], maxxy[ids], prev_c[ids] = 0.0, 0.0, 0.0
+                has_prev[ids] = False
         if bool(active.any()):  # cohort members that did not finish within the step limit
             unfinished.index_add_(0, env_clip[active], torch.ones(int(active.sum()), device=device))
             count.index_add_(0, env_clip[active], torch.ones(int(active.sum()), device=device))
@@ -183,7 +215,10 @@ def main() -> None:
         row = dict(clip=name, family=families[k], episodes=int(count[k]), unfinished=int(unfinished[k]), survive=float(survive[k] / count[k].clamp(min=1)), success=float(succ[k] / count[k].clamp(min=1)),
                    strict_success=float(strict[k] / count[k].clamp(min=1)), max_xy_median=float(torch.tensor(max_xy_episodes[k]).median()) if max_xy_episodes[k] else float("nan"),
                    label_agreement=float(agree_n[k] / agree_d[k].clamp(min=1)), onset_err_median=float(o.median()) if len(o) else float("nan"),
-                   onset_err_p90=float(torch.quantile(o, 0.9)) if len(o) else float("nan"), onsets=len(o))
+                   onset_err_p90=float(torch.quantile(o, 0.9)) if len(o) else float("nan"), onsets=len(o),
+                   slip=float(slip_sum[k] / slip_n[k].clamp(min=1)), ref_slip=float(ref_slip_sum[k] / ref_slip_n[k].clamp(min=1)),
+                   steps_ratio=float(onsets_foot[k] / ref_onsets_foot[k].clamp(min=1)),
+                   swing_drag=float(drag_n[k] / swing_n[k].clamp(min=1)), swing_deficit_cm=100 * float(deficit_sum[k] / swing_n[k].clamp(min=1)))
         rows.append(row)
         if row["episodes"] > 0:
             for key in ("survive", "success", "strict_success", "label_agreement"):
@@ -194,9 +229,9 @@ def main() -> None:
             fam_onset[row["family"]].append(o)
             fam_cause[row["family"]] += cause[:, k]
     print(f"\nmode {args.mode}, checkpoint {args.checkpoint}")
-    print(f"{'clip':56s} {'n':>3s} {'surv':>5s} {'succ':>5s} {'strict':>6s} {'xy_max':>6s} {'agree':>6s} {'onset med/p90 [m]':>18s}")
+    print(f"{'clip':56s} {'n':>3s} {'surv':>5s} {'succ':>5s} {'strict':>6s} {'xy_max':>6s} {'agree':>6s} {'onset med/p90 [m]':>18s} {'slip/ref [m/s]':>14s} {'steps':>5s} {'drag':>5s} {'dfct':>5s}")
     for r in rows:
-        print(f"{r['clip'][:56]:56s} {r['episodes']:3d} {r['survive']:5.2f} {r['success']:5.2f} {r['strict_success']:6.2f} {r['max_xy_median']:6.2f} {r['label_agreement']:6.3f} {r['onset_err_median']:9.3f}/{r['onset_err_p90']:.3f}")
+        print(f"{r['clip'][:56]:56s} {r['episodes']:3d} {r['survive']:5.2f} {r['success']:5.2f} {r['strict_success']:6.2f} {r['max_xy_median']:6.2f} {r['label_agreement']:6.3f} {r['onset_err_median']:9.3f}/{r['onset_err_p90']:.3f} {r['slip']:6.3f}/{r['ref_slip']:.3f} {r['steps_ratio']:5.2f} {r['swing_drag']:5.2f} {r['swing_deficit_cm']:5.1f}")
     print(f"\n{'family':12s} {'clips':>5s} {'surv':>6s} {'succ':>6s} {'strict':>7s} {'agree':>6s} {'max pelvis xy error [m]: median p90 p99 (episodes)':>52s}")
     summary = {}
     for name, v in sorted(fam.items()):
@@ -210,10 +245,15 @@ def main() -> None:
         print(f"{'':12s} ended by: " + ", ".join(f"{n} {float(c) / len(fam_xy[name]):.2f}" for n, c in zip([*term_names, "nonfinite"], fam_cause[name]) if float(c) > 0))
     valid = [r for r in rows if r["episodes"] > 0]
     overall = {key: sum(r[key] for r in valid) / len(valid) for key in ("survive", "success", "strict_success", "label_agreement")}
+    tot_slip = float(slip_sum.sum() / slip_n.sum().clamp(min=1)); tot_ref = float(ref_slip_sum.sum() / ref_slip_n.sum().clamp(min=1)); tot_steps = float(onsets_foot.sum() / ref_onsets_foot.sum().clamp(min=1))
+    tot_drag = float(drag_n.sum() / swing_n.sum().clamp(min=1)); tot_def = 100 * float(deficit_sum.sum() / swing_n.sum().clamp(min=1))
+    overall_feet = dict(foot_slip=tot_slip, ref_foot_slip=tot_ref, foot_steps_ratio=tot_steps, swing_drag=tot_drag, swing_deficit_cm=tot_def)
+    print(f"feet in reference swing: robot foot in contact (drag) {tot_drag:.3f}, height deficit to the reference {tot_def:.2f} cm")
+    print(f"feet: slip while in contact {tot_slip:.3f} m/s (reference {tot_ref:.3f}), touch-downs robot/reference {tot_steps:.2f}")
     print(f"overall (mean over {len(valid)} clips, {int(count.sum())} episodes, {int(unfinished.sum())} unfinished): survive {overall['survive']:.3f} success {overall['success']:.3f} strict {overall['strict_success']:.3f} label agreement {overall['label_agreement']:.3f}")
     print(f"peak GPU memory allocated by torch: {torch.cuda.max_memory_allocated() / 2**30:.2f} GB")
     if args.out:
-        json.dump(dict(checkpoint=args.checkpoint, task=args.task, mode=args.mode, overall=overall, families=summary, clips=rows, max_xy_episodes={names[k]: v for k, v in enumerate(max_xy_episodes) if v}), open(args.out, "w"), indent=1)
+        json.dump(dict(checkpoint=args.checkpoint, task=args.task, mode=args.mode, overall=overall | overall_feet, families=summary, clips=rows, max_xy_episodes={names[k]: v for k, v in enumerate(max_xy_episodes) if v}), open(args.out, "w"), indent=1)
 
 
 if __name__ == "__main__":

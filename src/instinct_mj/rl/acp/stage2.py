@@ -96,12 +96,16 @@ class Episode:
     tile: int
     num_steps: int
     """Steps of the whole episode (the stored segment holds the first ``min(num_steps, max_steps)``)."""
+    failed: bool = False
+    """The episode ended by a failure termination (or a non-finite state); known only when the runner passes it to ``finish``."""
+    any_start: bool = False
+    """Reference success from ANY start phase (see ``episode_success_reference``)."""
 
     @property
     def success(self) -> bool:
         if self.is_goal:
             return episode_success_goal(self.min_xy_ok)
-        return episode_success_reference(self.start_phase, self.end_phase)
+        return episode_success_reference(self.start_phase, self.end_phase, failed=self.failed, any_start=self.any_start)
 
     @property
     def quality(self) -> float:
@@ -211,17 +215,19 @@ class EpisodeRecorder:
         self.count = c + 1
 
     @torch.no_grad()
-    def finish(self, env_ids: torch.Tensor, only_successful: bool = True) -> list[Episode]:
+    def finish(self, env_ids: torch.Tensor, only_successful: bool = True, failed: torch.Tensor | None = None, any_start: bool = False) -> list[Episode]:
         """Return the episodes of ``env_ids`` that just ended (successful ones only by default, goal segments truncated at the first step
-        within 0.2 m of the goal) and reset those envs' records."""
+        within 0.2 m of the goal) and reset those envs' records. ``failed`` (N,) bool: the envs whose episode ended by a failure; ``any_start``:
+        the reference success criterion accepts every start phase (needs ``failed``)."""
         env_ids = env_ids.to(self.device, torch.long).reshape(-1)
+        failed_l = failed.to(self.device)[env_ids].tolist() if failed is not None else [False] * len(env_ids)
         eps: list[Episode] = []
         if len(env_ids) == 0:
             return eps
         scal = torch.stack([self.is_goal[env_ids].float(), self.start_phase[env_ids], self.max_phase[env_ids], self.min_xy_ok[env_ids],
                             self.near_idx[env_ids].float(), self.init_xy[env_ids], self.work[env_ids], self.terrain_type[env_ids].float(),
                             self.tile[env_ids].float(), self.count[env_ids].float()], dim=1).cpu().tolist()  # fmt: skip
-        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n) in zip(env_ids.tolist(), scal):
+        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n), fl in zip(env_ids.tolist(), scal, failed_l):
             L = min(int(n), self.T)
             if L == 0:
                 continue
@@ -229,7 +235,7 @@ class EpisodeRecorder:
                 proprio=self.proprio[e, :L], goal=self.goal[e, :L], points=self.points[e, :L], contact_force_z=self.force[e, :L],
                 body_pos_w=self.body_pos[e, :L], pelvis_pos_w=self.pelvis[e, :L], pelvis_yaw=self.yaw[e, :L], is_goal=bool(g),
                 start_phase=sp, end_phase=mp, min_xy_ok=mx, near_idx=int(ni), init_xy=ix, work=w, terrain_type=int(tt), tile=int(ti),
-                num_steps=int(n),
+                num_steps=int(n), failed=bool(fl), any_start=any_start and failed is not None,
             )  # fmt: skip
             if only_successful and not ep.success:
                 continue
@@ -247,9 +253,18 @@ class EpisodeRecorder:
 # ----------------------------------------------------------------------------------------------------------------------
 @torch.no_grad()
 def label_episode_samples(ep: Episode, **label_kwargs) -> dict[str, torch.Tensor]:
-    """Hindsight labels of one (already truncated) episode as a replay batch."""
-    target_pos, target_flag = label_episode(ep.contact_force_z, ep.body_pos_w, ep.pelvis_pos_w, ep.pelvis_yaw, **label_kwargs)
-    return dict(proprio=ep.proprio.float(), goal=ep.goal.float(), points=ep.points.float(), target_pos=target_pos, target_flag=target_flag)
+    """Hindsight labels of one (already truncated) episode as a replay batch.
+
+    Reference episodes drop their right-censored steps: a step whose 75-step label window reaches past the recorded end of the episode (the
+    clip end, the time-out, the 500-step recording cap) while some body has no contact onset inside the recorded part. Its "no next contact"
+    label is unknown, not negative (the body would touch down after the recording ends); kept, it taught the planner to predict no contact
+    at the end of every episode, more so with the short any-start episodes. Goal episodes end at the goal on purpose and keep all steps."""
+    target_pos, target_flag, known = label_episode(ep.contact_force_z, ep.body_pos_w, ep.pelvis_pos_w, ep.pelvis_yaw, return_known=True, **label_kwargs)
+    batch = dict(proprio=ep.proprio.float(), goal=ep.goal.float(), points=ep.points.float(), target_pos=target_pos, target_flag=target_flag)
+    if ep.is_goal:
+        return batch
+    keep = known.all(-1)
+    return {k: v[keep] for k, v in batch.items()}
 
 
 def add_episodes(replay: "PartitionedReplay", episodes: list[Episode], **label_kwargs) -> dict[str, float]:
@@ -259,6 +274,8 @@ def add_episodes(replay: "PartitionedReplay", episodes: list[Episode], **label_k
         if not ep.success or ep.proprio.shape[0] == 0:
             continue
         batch = label_episode_samples(ep, **label_kwargs)
+        if batch["proprio"].shape[0] == 0:  # every step right-censored (a short episode): nothing to learn from
+            continue
         if ep.is_goal:
             kept = replay.add_goal(batch, ep.terrain_type, ep.tile, ep.quality)
             stats["goal_episodes"] += int(kept)
@@ -431,14 +448,19 @@ class PlannerTrainer:
         planner: AttentionContactPlanner | None = None,
         updates_per_iter: int = 10,
         batch_size: int = 4096,
-        sub_batches: int = 8,
+        sub_batches: int = 2,
         min_entries: int = 1000,
+        use_bf16: bool = True,
     ):
         if batch_size % sub_batches != 0:
             raise ValueError("batch_size must be a multiple of sub_batches")
         self.device = device
+        self.is_cuda = str(device).startswith("cuda")
+        self.use_bf16 = bool(use_bf16 and self.is_cuda and torch.cuda.is_bf16_supported())
         self.planner = (planner if planner is not None else AttentionContactPlanner()).to(device)
-        self.opt = torch.optim.Adam(self.planner.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+        self.opt = torch.optim.Adam(
+            self.planner.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0, fused=self.is_cuda
+        )
         self.updates_per_iter, self.batch_size, self.sub_batches, self.min_entries = updates_per_iter, batch_size, sub_batches, min_entries
         self.num_updates = 0
 
@@ -452,14 +474,23 @@ class PlannerTrainer:
         for _ in range(self.updates_per_iter):
             batch = replay.sample(self.batch_size)
             self.opt.zero_grad(set_to_none=True)
-            valid_batch = batch["target_flag"].to(self.device).sum()  # Eq. 2 normalizes by the valid targets of the whole batch
+            proprio_all = batch["proprio"].to(self.device, torch.float32, non_blocking=self.is_cuda)
+            goal_all = batch["goal"].to(self.device, torch.float32, non_blocking=self.is_cuda)
+            points_all = batch["points"].to(self.device, torch.float32, non_blocking=self.is_cuda)
+            tpos_all = batch["target_pos"].to(self.device, torch.float32, non_blocking=self.is_cuda)
+            tflag_all = batch["target_flag"].to(self.device, non_blocking=self.is_cuda)
+            valid_batch = tflag_all.sum()  # Eq. 2 normalizes by the valid targets of the whole batch
             for sub in range(self.sub_batches):
-                sl = slice(sub * self.batch_size // self.sub_batches, (sub + 1) * self.batch_size // self.sub_batches)
-                proprio, goal, points = (batch[k][sl].to(self.device, torch.float32) for k in ("proprio", "goal", "points"))
-                tpos, tflag = batch["target_pos"][sl].to(self.device, torch.float32), batch["target_flag"][sl].to(self.device)
+                if self.sub_batches == 1:
+                    proprio, goal, points, tpos, tflag = proprio_all, goal_all, points_all, tpos_all, tflag_all
+                else:
+                    sl = slice(sub * self.batch_size // self.sub_batches, (sub + 1) * self.batch_size // self.sub_batches)
+                    proprio, goal, points, tpos, tflag = proprio_all[sl], goal_all[sl], points_all[sl], tpos_all[sl], tflag_all[sl]
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+                    out = self.planner(proprio, goal, points)
                 loss, parts = planner_loss(
-                    self.planner(proprio, goal, points), points, tpos, tflag, affordance_norm=valid_batch, occupancy_weight=1.0 / self.sub_batches
-                )  # the sub-batch losses sum to the loss of the whole batch
+                    out, points, tpos, tflag, affordance_norm=valid_batch, occupancy_weight=1.0 / self.sub_batches
+                )  # the sub-batch losses sum to the loss of the whole batch; loss stays in fp32
                 loss.backward()
                 for k, v in parts.items():
                     acc[k] = acc.get(k, 0.0) + (v if k == "affordance" else v / self.sub_batches)  # affordance: already a share of the batch

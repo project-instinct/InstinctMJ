@@ -453,9 +453,18 @@ class ACPStage3Runner(ACPRunner):
     def _scale(self, J: torch.Tensor, prev: torch.Tensor, has_prev: torch.Tensor) -> torch.Tensor:
         """Running standard deviation of the regime's discounted return (separate normalization of the two regimes): ``prev`` is the running value (``has_prev``: it exists, else
         the batch's standard deviation starts it)."""
-        std = J.detach().std().clamp(min=1e-3)
+        # finite entries only, without data-dependent shapes (graph-capturable): one non-finite imagined return must not turn the running scale (saved in the
+        # checkpoint) into NaN; with < 2 finite returns the previous value is kept (1 when there is none)
+        J = J.detach()
+        f = torch.isfinite(J)
+        n = f.sum()
+        mean = torch.where(f, J, torch.zeros_like(J)).sum() / n.clamp(min=1)
+        var = torch.where(f, (J - mean) ** 2, torch.zeros_like(J)).sum() / (n - 1).clamp(min=1)
+        std = var.sqrt().clamp(min=1e-3)
+        valid = n >= 2
         m = self.cfg["return_norm_momentum"]
-        return torch.where(has_prev, m * prev + (1 - m) * std, std)
+        prev_ok = has_prev & torch.isfinite(prev)
+        return torch.where(valid, torch.where(prev_ok, m * prev + (1 - m) * std, std), torch.where(prev_ok, prev, torch.ones_like(std)))
 
     # ------------------------------------------------------------------------------------------------
     def _policy_step(self, x: dict, warm: bool, graph: bool = False) -> dict:
@@ -611,7 +620,8 @@ class ACPStage3Runner(ACPRunner):
         self.critic_goal.load_state_dict(ck["critic_goal"]), self.opt_vg.load_state_dict(ck["opt_vg"])
         if "stumble_head" in ck:  # a Stage 3 checkpoint saved before the stumbling head existed: the head starts from scratch
             self.stumble_head.load_state_dict(ck["stumble_head"]), self.opt_stumble.load_state_dict(ck["opt_stumble"])
-        self.ret_std = {k: (v.to(self.device) if v is not None else None) for k, v in ck["ret_std"].items()}
+        # a non-finite saved scale (a checkpoint written before the finite-only scale) restarts from the next batch
+        self.ret_std = {k: (v.to(self.device) if v is not None and bool(torch.isfinite(v).all()) else None) for k, v in ck["ret_std"].items()}
         gt = self.goal_term
         if torch.equal(ck["goal_terrain_type"].to(self.device), gt.terrain_type):  # same env layout: the curriculum continues
             gt.level, gt.success_ema = ck["goal_level"].to(self.device), ck["goal_success_ema"].to(self.device)

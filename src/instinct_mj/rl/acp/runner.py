@@ -168,6 +168,17 @@ def wm_transition_count(cfg: dict) -> int:
     return cfg["wm_window"] - int(cfg.get("wm_official_window", False))
 
 
+def _phase_stamp():
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    return event
+
+
+def phase_totals_ms(rows):
+    """Read stream intervals only after the log window has finished."""
+    return [sum(row[i].elapsed_time(row[i + 1]) for row in rows) for i in range(len(rows[0]) - 1)]
+
+
 class ACPRunner:
     """Trainer / play-time policy holder of the task (registered as the task's ``runner_entry_point``).
 
@@ -277,6 +288,7 @@ class ACPRunner:
         self.resume_path: str | None = None
         self.checkpoint_it = 0
         self.training_ready = False
+        self._collect_events = []
         self.writer = None
         _, _ = env.reset()
 
@@ -337,6 +349,9 @@ class ACPRunner:
         if c["wm_scan"] not in ("wide", "planner"):
             raise ValueError(f"wm_scan must be 'wide' or 'planner', got {c['wm_scan']!r}")
         self.mdp.wide_scan = c["wm_scan"] == "wide"
+        self.mdp.keep_reference_terms = tuple(n for n in c.get("stage2_keep_reference_terms", "").split(",") if n)
+        if unknown := set(self.mdp.keep_reference_terms) - {"track_contact_label", "track_contact_pos_base", "track_contact_pos_global"}:
+            raise ValueError(f"stage2_keep_reference_terms: not a reference-contact term {sorted(unknown)}")
         self.mdp.stopgrad = tuple(n for n in c["bptt_stopgrad_terms"].split(",") if n)
         if unknown := set(self.mdp.stopgrad) - set(self.mdp.w):
             raise ValueError(f"bptt_stopgrad_terms: unknown reward terms {sorted(unknown)}")
@@ -396,11 +411,13 @@ class ACPRunner:
             self.term_head = TerminationHead(self.mdp.critic_dim(), critic_scan).to(device)
             self.opt_term = torch.optim.Adam(self.term_head.parameters(), lr=c["lr"])
         # planner (Stage 2): one module for the trainer, the real collection and the (no-grad) imagination
+        self._planner_bf16 = bool(c.get("planner_bf16", True) and str(device).startswith("cuda") and torch.cuda.is_bf16_supported())
         self.planner_trainer = self.recorder = self.replay = None
         if c["train_planner"]:
             self.planner_trainer = PlannerTrainer(
                 device, lr=c["planner_lr"], planner=self.planner, updates_per_iter=c["planner_updates_per_iter"],
                 batch_size=c["planner_batch"], sub_batches=c["planner_sub_batches"], min_entries=c["planner_min_entries"],
+                use_bf16=self._planner_bf16,
             )  # fmt: skip
             self.recorder = EpisodeRecorder(self.N, device)
             points_sensor = self.unwrapped.scene["acp_contact_points"]
@@ -558,7 +575,21 @@ class ACPRunner:
             return 0.0, 0.0
         if c["contact_source"] == "planner":
             return 1.0, 1.0
-        return eta_schedule(self.it, c["eta_obs_start_iter"], c["eta_ann_iters"]), eta_schedule(self.it, c["eta_rew_start_iter"], c["eta_ann_iters"])
+        u = self.it
+        gate = int(c.get("eta_gate_min_replay", 0))
+        if gate > 0:  # the schedules count from the first iteration at which the planner replay holds ``gate`` samples
+            if getattr(self, "_eta_gate_it", None) is None:
+                n = len(self.replay) if getattr(self, "replay", None) is not None else 0
+                wait = int(c.get("eta_gate_max_wait", 2000))
+                if n < gate and self.it < wait:
+                    return 0.0, 0.0
+                self._eta_gate_it = self.it
+                if n >= gate:
+                    print(f"[eta gate] planner replay {n} >= {gate} samples at it {self.it}: the eta schedules start", flush=True)
+                else:
+                    print(f"[eta gate] WARNING: planner replay holds only {n} < {gate} samples after {wait} iterations: the eta schedules start anyway", flush=True)
+            u = self.it - self._eta_gate_it
+        return eta_schedule(u, c["eta_obs_start_iter"], c["eta_ann_iters"]), eta_schedule(u, c["eta_rew_start_iter"], c["eta_ann_iters"])
 
     @torch.no_grad()
     def plan_contacts(self, obs: torch.Tensor, planner_obs: torch.Tensor, eta_obs: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -572,22 +603,25 @@ class ACPRunner:
         obs[:, self.targets_slice] = mixed
         return obs, use
 
-    def record_episodes(self, done_ids: torch.Tensor, stats: dict) -> None:
-        """Hindsight-label the episodes that just ended (successful ones, paper filter) into the planner replay."""
+    def record_episodes(self, done_ids: torch.Tensor, stats: dict, failed: torch.Tensor | None = None) -> None:
+        """Hindsight-label the episodes that just ended (successful ones, paper filter) into the planner replay. ``failed`` (N,): the envs whose
+        episode ended by a failure (``planner_success_any_start``)."""
         c = self.cfg
-        episodes = self.recorder.finish(done_ids, only_successful=c["planner_success_only"])
+        episodes = self.recorder.finish(done_ids, only_successful=c["planner_success_only"], failed=failed, any_start=c.get("planner_success_any_start", False))
         if c["planner_success_only"]:
             added = add_episodes(self.replay, episodes)
         else:  # test switch: every episode is labeled
             added = dict(ref_episodes=0, goal_episodes=0, samples=0)
             for ep in episodes:
                 batch = label_episode_samples(ep)
+                if batch["proprio"].shape[0] == 0:
+                    continue
                 if ep.is_goal:
                     added["goal_episodes"] += int(self.replay.add_goal(batch, ep.terrain_type, ep.tile, ep.quality))
                 else:
                     self.replay.add_reference(batch, ep.terrain_type, ep.tile)
                     added["ref_episodes"] += 1
-                added["samples"] += ep.proprio.shape[0]
+                added["samples"] += batch["proprio"].shape[0]
         stats["rec_episodes"].append(float(added["ref_episodes"] + added["goal_episodes"])), stats["rec_samples"].append(float(added["samples"]))
 
     def planner_update(self) -> dict | None:
@@ -741,8 +775,7 @@ class ACPRunner:
         pending_norm = []
         for _ in range(n_steps):
             if self.cfg.get("profile_phases", False):
-                torch.cuda.synchronize()
-                t_cs = time.perf_counter()
+                t_cs = _phase_stamp()
             S = reader.state()
             wm_contact0 = reader.contact().clone() if self.wm_contact_feedback else None
             f, phase, origin = self.motion.current_frame()
@@ -752,8 +785,6 @@ class ACPRunner:
             xi_dyn, goal = reader.dynamic_context(), reader.goal(fps)
             odo_drift, odo_delay = reader.odometry()
             ctx = self.step_context()
-            fk = self.kin.forward(*S)
-            lp0 = fk[0]
             eta_obs = self.eta()[0]
             obs_in, planner_obs_in = self.obs, self.planner_obs
             if eta_obs > 0:
@@ -761,7 +792,8 @@ class ACPRunner:
             if self.recorder is not None:  # everything the recorder stores for step t describes the state s_t the action is computed from
                 sensor = self.unwrapped.scene["height_scanner"]  # the estimated pelvis pose of the observation (frame of the contact targets)
                 est_pos, est_yaw = sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w)
-                force_z, contact_pos = self.contact_measurement(lp0, ep_step == 0, fk[1])
+                fk = self.kin.forward(*S)
+                force_z, contact_pos = self.contact_measurement(fk[0], ep_step == 0, fk[1])
             depth_fields = {}
             if self.has_depth:
                 depth_frame = quantize_depth(read_camera_noised_frame(self.camera))
@@ -776,12 +808,10 @@ class ACPRunner:
 
             prof = self.cfg.get("profile_phases", False)
             if prof:
-                torch.cuda.synchronize()
-                t_c0 = time.perf_counter()
+                t_c0 = _phase_stamp()
             obs1, rew, dones, extras1 = env.step(a)
             if prof:
-                torch.cuda.synchronize()
-                t_c1 = time.perf_counter()
+                t_c1 = _phase_stamp()
             # ---- pre-reset data of this transition ----
             a = sent_action
             done = dones.bool()
@@ -832,7 +862,7 @@ class ACPRunner:
             if self.recorder is not None:
                 self.record_step(self.obs, planner_obs_in, est_pos, est_yaw, force_z, contact_pos, f, phase, ctx)
                 if done_ids is not None:
-                    self.record_episodes(done_ids, stats)
+                    self.record_episodes(done_ids, stats, failed=terminated)  # (terminated already includes the non-finite states; a failure on the time-out step is a failure)
             self.before_reset(ctx, done, terminated, contact)
             self.obs, self.planner_obs = obs1, extras1["observations"]["planner"]
             if done_ids is not None:
@@ -858,8 +888,7 @@ class ACPRunner:
                 **({"wm_cmd": wm_cmd} if self.wm_ref_contacts else {}),
             })  # fmt: skip
             if prof:
-                torch.cuda.synchronize()
-                t_c2 = time.perf_counter()
+                t_c2 = _phase_stamp()
             self.sim_steps += self.N
             xi_n = mdp.normalize_xi(xi)
             if self.wm_contact_spec:
@@ -872,12 +901,11 @@ class ACPRunner:
                 self.wm.in_norm.update(wm_in)
             stats["jl_soft"].append(mdp.joint_violation(S1[4])[0])
             if prof:
-                torch.cuda.synchronize()
-                t_c3 = time.perf_counter()
-                self._collect_prof = [a_ + b_ for a_, b_ in zip(getattr(self, "_collect_prof", [0.0] * 4)[:4], (t_c0 - t_cs, t_c1 - t_c0, t_c2 - t_c1, t_c3 - t_c2))]
+                t_c3 = _phase_stamp()
+                self._collect_events.append((t_cs, t_c0, t_c1, t_c2, t_c3))
             if done_ids is not None:
-                stats["ep_len"].append((ep_step[done] + 1).float().mean())
-                stats["term"].append(terminated[done].float().sum())
+                stats["ep_len"].append((ep_step.index_select(0, done_ids) + 1).float().mean())
+                stats["term"].append(terminated.index_select(0, done_ids).float().sum())
                 stats["done"].append(done.float().sum())
         # Keep sequential updates to preserve existing max-count boundary behavior.
         for obs_real, wm_in_real in pending_norm:
@@ -887,7 +915,7 @@ class ACPRunner:
     @torch.no_grad()
     def sync_env_reward(self, obs1: torch.Tensor, planner_obs1: torch.Tensor, S1) -> torch.Tensor:
         """Step reward of the real transitions with the SAME objective as the imagination (``ACPMDP.reward`` with ``eta_rew``): the env's weighted per-term rewards are rescaled by
-        ``weights(eta_rew) / env weight`` (the reference-contact terms and ``track_body_pos_anchor`` fade with ``1 - eta_rew``), the env's own ``track_planned_contact`` (reference
+        ``weights(eta_rew) / env weight`` (the three reference-contact terms fade with ``1 - eta_rew``), the env's own ``track_planned_contact`` (reference
         targets; weight 0 in Stage 2, 1.5 in Stage 3) is replaced by ``1.5 eta_rew`` x the term evaluated with the PLANNER's targets of the end state ``S1`` (planner on the
         pre-reset observation of the step, the estimated pelvis pose of the same state). Replaces the raw env reward in ``r_sim`` (replay, bins)."""
         mdp, eta = self.mdp, self.eta()[1]
@@ -1133,9 +1161,12 @@ class ACPRunner:
             # The planner has no random operations. Keep full-batch point noise before this
             # draw, then omit unused rows only if the reward does not need their targets.
             if observation_only and self.cfg.get("planner_imagination_subset", True) and scan.shape[0] > 1024 and eta_obs < 1:
-                tgt, valid = self.planner.selected_targets(proprio, goal_noisy, pts, use)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
+                    tgt, valid = self.planner.selected_targets(proprio, goal_noisy, pts, use)
             else:
-                tgt, valid = AttentionContactPlanner.decode(self.planner(proprio, goal_noisy, pts), pts)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
+                    out = self.planner(proprio, goal_noisy, pts)
+                tgt, valid = AttentionContactPlanner.decode(out, pts)
         return tgt, valid, use
 
     def _imagine(self, s: dict, h: dict, graph_eta: tuple | None = None) -> dict:
@@ -1472,6 +1503,7 @@ class ACPRunner:
         c = self.cfg
         stats = {"ep_len": [], "term": [], "done": [], "jl_soft": [], "rec_episodes": [], "rec_samples": []}
         self.collect(c["warmup_steps"], stats)  # also refills the (unsaved) replay buffer after a resume
+        self._collect_events.clear()
         t_start = time.time() - self.wall_offset
         t_log = time.time()
         step_acc = 0.0
@@ -1488,12 +1520,10 @@ class ACPRunner:
             n = int(step_acc)
             step_acc -= n
             if c.get("profile_phases", False):
-                torch.cuda.synchronize()
-                t_phase = time.perf_counter()
+                t_phase = _phase_stamp()
             self.collect(n, stats)
             if c.get("profile_phases", False):
-                torch.cuda.synchronize()
-                t_collect = time.perf_counter()
+                t_collect = _phase_stamp()
             m = None
             for _ in range(c["wm_batches"]):
                 m_ = self.wm_update()
@@ -1502,8 +1532,7 @@ class ACPRunner:
                     break
                 m = m_
             if c.get("profile_phases", False):
-                torch.cuda.synchronize()
-                t_wm = time.perf_counter()
+                t_wm = _phase_stamp()
             if m is not None:
                 for k_ in wm_keys:
                     agg[k_].append(m[k_])
@@ -1527,9 +1556,8 @@ class ACPRunner:
                     for k, v in terms.items():
                         terms_acc.setdefault(k, []).append(v)
             if c.get("profile_phases", False):
-                torch.cuda.synchronize()
-                t_policy = time.perf_counter()
-                phase_times.append(((t_collect-t_phase)*1000, (t_wm-t_collect)*1000, (t_policy-t_wm)*1000))
+                t_policy = _phase_stamp()
+                phase_times.append((t_phase, t_collect, t_wm, t_policy))
             self.it += 1
             if self.it % c["log_interval"] == 0:
                 mean = lambda x: float(sum(x) / len(x)) if len(x) else float("nan")  # noqa: E731
@@ -1606,13 +1634,13 @@ class ACPRunner:
                           f"term_learned_mean {row.get('imagination/termination/term_learned_mean', float('nan')):.6f} "
                           f"term_analytic_mean {row.get('imagination/termination/term_analytic_mean', float('nan')):.6f}", flush=True)
                 if phase_times:
-                    values = [sum(v[j] for v in phase_times)/len(phase_times) for j in range(3)]
+                    phase_times[-1][-1].synchronize()
+                    values = [ms / len(phase_times) for ms in phase_totals_ms(phase_times)]
                     print(f"  phases it {self.it} collect_ms {values[0]:.3f} wm_term_ms {values[1]:.3f} policy_critic_ms {values[2]:.3f}" + (f" policy_graph_captures {self._captured_policy.num_captures} mode {self._policy_mode}" if self._captured_policy is not None else ""), flush=True)
-                    cp = getattr(self, "_collect_prof", None)
-                    if cp is not None:  # per-iteration means over the log window: before env.step (obs, policy), env.step, after it (reads, bins, buffer), WM statistics
-                        n_it = len(phase_times)
-                        print(f"  collect it {self.it} pre_ms {1000 * cp[0] / n_it:.1f} env_step_ms {1000 * cp[1] / n_it:.1f} post_ms {1000 * cp[2] / n_it:.1f} wm_stats_ms {1000 * cp[3] / n_it:.1f}", flush=True)
-                        self._collect_prof = [0.0] * 4
+                    if self._collect_events:  # per-iteration means over the log window: before env.step (obs, policy), env.step, after it (reads, bins, buffer), WM statistics
+                        cp = [ms / len(phase_times) for ms in phase_totals_ms(self._collect_events)]
+                        print(f"  collect it {self.it} pre_ms {cp[0]:.1f} env_step_ms {cp[1]:.1f} post_ms {cp[2]:.1f} wm_stats_ms {cp[3]:.1f}", flush=True)
+                        self._collect_events.clear()
                     phase_times.clear()
                 t_log = time.time()
                 stats = {k: [] for k in stats}  # (keeps the per-term keys)
@@ -1639,7 +1667,7 @@ class ACPRunner:
         and the training state (resume)."""
         run_state_dict = {"model_state_dict": self.ac.state_dict(), "optimizer_state_dict": self.opt_pi.state_dict()}
         run_state_dict.update({f"{group}_normalizer_state_dict": n.state_dict() for group, n in self.normalizers.items()})
-        run_state_dict.update({"iter": self.it, "infos": infos, "has_planner": self.planner_trainer is not None})
+        run_state_dict.update({"iter": self.it, "infos": infos, "has_planner": self.planner_trainer is not None, "eta_gate_it": getattr(self, "_eta_gate_it", None)})
         if self.planner is not None:
             run_state_dict["planner_state_dict"] = self.planner.state_dict()  # play needs the planner of a Stage 2 policy
         torch.save(run_state_dict, path)
@@ -1680,12 +1708,17 @@ class ACPRunner:
         # a new stage counts its iterations (lr, eta schedules) from 0: only when the checkpoint is of the previous stage (it has no trained
         # planner; a Stage 2 checkpoint resumes at its own iteration)
         self.it = self.iteration_after_load(self.cfg["restart_iteration"], loaded_dict)
+        self._eta_gate_it = loaded_dict.get("eta_gate_it") if self.it == loaded_dict["iter"] else None  # a same-stage resume keeps the opened gate
+        if self.it == loaded_dict["iter"] and loaded_dict.get("has_planner", False) and "eta_gate_it" not in loaded_dict and self.cfg.get("eta_gate_min_replay", 0) > 0:
+            print("[eta gate] WARNING: resuming a Stage 2 checkpoint saved before the eta gate: the gate opens again once the (empty) planner replay refills,"
+                  " eta drops to 0 until then", flush=True)
         self.resume_path = path
         return loaded_dict["infos"]
 
-    def _load_sidecar(self, path: str) -> None:
-        """Resume the training state from the sidecar of the checkpoint loaded by ``load`` (strict)."""
-        ck = torch.load(self._sidecar(path), map_location=self.device, weights_only=False)
+    def _load_sidecar(self, path: str, ck: dict | None = None) -> None:
+        """Resume the training state from the sidecar of the checkpoint loaded by ``load`` (strict); ``ck`` is an already loaded sidecar."""
+        if ck is None:
+            ck = torch.load(self._sidecar(path), map_location=self.device, weights_only=False)
         if self.wm_contact_spec:
             self.wm.load_compatible(ck["wm"])
             self.wm.load_optimizer(self.opt_wm, ck["opt_wm"])

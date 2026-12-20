@@ -18,11 +18,11 @@ import warp as wp
 
 from instinct_mj.rl.supermimic.networks import RunningNorm
 from instinct_mj.rl.supermimic.render import _VEC6, Worlds
+from instinct_mj.rl.supermimic.rotations import mm, yaw_mat
+from instinct_mj.rl.supermimic.terrain import HeightScanner
 from instinct_mj.tasks.acp.mdp.observations import SCAN_NUM_X as SCAN_NX
 from instinct_mj.tasks.acp.mdp.observations import SCAN_NUM_Y as SCAN_NY
 from instinct_mj.tasks.acp.mdp.observations import fill_scan_misses
-from instinct_mj.rl.supermimic.rotations import mm, yaw_mat
-from instinct_mj.rl.supermimic.terrain import HeightScanner
 
 TERRAIN_GROUP = 0
 
@@ -78,6 +78,10 @@ class ExactHeightScanner(HeightScanner):
         _SCANNERS.append(self)
         self.down = torch.tensor([0.0, 0.0, -1.0], device=device)
         self.device = device
+        self._nabla = None
+        self._lift = torch.tensor([0.0, 0.0, self.ray_offset], device=device)
+        if self.has_meshes:
+            self._retry = torch.tensor([*self.retry_shift, 0.0], device=device)
 
     def ground_height(self, xy: torch.Tensor) -> torch.Tensor:
         if self._heightmap_loader is not None:
@@ -87,6 +91,23 @@ class ExactHeightScanner(HeightScanner):
             self._heightmap_loader = None
         return super().ground_height(xy)
 
+    def use_nabla(self, ffi):
+        """Switch just the intersection backend after uploading the static terrain.
+
+        The existing custom ops still delimit the raw rays for torch.compile.
+        ACP has already rotated the origins by the estimated heading, including
+        odometry drift. Use a single world-aligned pattern (no second yaw).
+        """
+        self._nabla = ffi
+        self._world = torch.eye(3, device=self.device).unsqueeze(0)
+        self._zero = torch.zeros(1, 3, device=self.device)
+
+    def _nabla_cast(self, origins):
+        rays = origins.reshape(-1, 3)
+        hits = self._nabla.raycast(self._zero, self._world, rays, self.down.expand_as(rays),
+                                  alignment="base", max_distance=self.cast_max_distance)
+        return hits["distances"].view(origins.shape[:-1]), hits["normals_w"].view_as(origins)
+
     def _cast(self, origins: torch.Tensor) -> torch.Tensor:
         """Hit distance (B, K) of straight-down rays from ``origins`` (B, K, 3), -1 = no hit within the sensor's ``max_distance``: a custom op, so that the compiled
         graphs around it are not split (``origins`` is detached: the result never carried a gradient)."""
@@ -94,6 +115,8 @@ class ExactHeightScanner(HeightScanner):
 
     @torch.no_grad()
     def _cast_impl(self, origins: torch.Tensor) -> torch.Tensor:
+        if self._nabla is not None:
+            return self._nabla_cast(origins)[0]
         B, K = origins.shape[:2]
         with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.device)), sync_enter=False), wp.ScopedDevice(self.device):
             dist, _, _ = self.worlds.cast(origins.reshape(1, -1, 3).contiguous(), self.down.expand(1, B * K, 3).contiguous())
@@ -102,6 +125,8 @@ class ExactHeightScanner(HeightScanner):
 
     @torch.no_grad()
     def _cast_normal_impl(self, origins: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._nabla is not None:
+            return self._nabla_cast(origins)
         B, K = origins.shape[:2]
         with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(self.device)), sync_enter=False), wp.ScopedDevice(self.device):
             dist, normal, _ = self.worlds.cast(origins.reshape(1, -1, 3).contiguous(), self.down.expand(1, B * K, 3).contiguous())
@@ -111,11 +136,10 @@ class ExactHeightScanner(HeightScanner):
     def ground_below(self, points: torch.Tensor) -> torch.Tensor:
         """Height (B, K) of the terrain directly below the world points (B, K, 3) (straight-down exact ray casts from ``ray_offset`` above each point, the shifted second
         cast for the rays that miss on mesh terrains); -1000 where there is none. No gradient."""
-        origins = points + torch.tensor([0.0, 0.0, self.ray_offset], device=points.device)
+        origins = points + self._lift
         dist = self._cast(origins)
         if self.has_meshes:
-            shift = torch.tensor([*self.retry_shift, 0.0], device=self.device)
-            dist = torch.where(dist < 0, self._cast(origins + shift), dist)
+            dist = torch.where(dist < 0, self._cast(origins + self._retry), dist)
         return torch.where(dist < 0, torch.full_like(dist, -1000.0), origins[..., 2] - dist)
 
     def exact_height(self, p: torch.Tensor, R: torch.Tensor, offsets: torch.Tensor | None = None, shape: tuple[int, int] = (SCAN_NY, SCAN_NX)) -> torch.Tensor:
@@ -126,8 +150,7 @@ class ExactHeightScanner(HeightScanner):
         origins = torch.cat((xy, (p[:, None, 2:3] + self.ray_offset).expand(-1, xy.shape[1], 1)), -1)
         dist = self._cast(origins)
         if self.has_meshes:  # the mesh ray cast misses rays inside narrow bands along mesh edges: cast the missed ones again, shifted
-            shift = torch.tensor([*self.retry_shift, 0.0], device=self.device)
-            dist = torch.where(dist < 0, self._cast(origins + shift), dist)
+            dist = torch.where(dist < 0, self._cast(origins + self._retry), dist)
         saturated = self.cast_max_distance - self.ray_offset
         height = (dist - self.ray_offset).view(-1, *shape)  # p_z - hit_z = ray length - ray_offset
         return fill_scan_misses(height, (dist < 0).view(-1, *shape), saturated).flatten(1)
@@ -139,8 +162,7 @@ class ExactHeightScanner(HeightScanner):
         origins = torch.cat((xy, (p[:, None, 2:3] + self.ray_offset).expand(-1, xy.shape[1], 1)), -1)
         dist, normal = _ray_cast_normal(origins.detach(), self.scanner_id)
         if self.has_meshes:
-            shift = torch.tensor([*self.retry_shift, 0.0], device=self.device)
-            dist2, normal2 = _ray_cast_normal((origins + shift).detach(), self.scanner_id)
+            dist2, normal2 = _ray_cast_normal((origins + self._retry).detach(), self.scanner_id)
             miss = dist < 0
             dist, normal = torch.where(miss, dist2, dist), torch.where(miss.unsqueeze(-1), normal2, normal)
         saturated = self.cast_max_distance - self.ray_offset

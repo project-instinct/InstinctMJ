@@ -182,6 +182,10 @@ def terrain_penetration_depth(
             graph = env._penetration_graph = (sim.forward_graph, capture.graph)
         with wp.ScopedDevice(sim.wp_device):
             wp.capture_launch(graph[1])
+        # Direct Warp launches bypass Simulation.forward(). Invalidate cached
+        # root poses before lifting the newly selected sequential reset state.
+        if hasattr(sim.data, "bump_version"):
+            sim.data.bump_version()
     else:
         sim.forward()
     return reduce_contact_depth(sim.wp_data, robot, terrain, env.num_envs)[0]
@@ -246,7 +250,7 @@ def reset_robot_state_by_reference(
             hand that the reset noise pushed into a box top starts on it instead of inside it. Vertical only: a contact from the side or from
             above (a ladder rung over the hand) is not resolved. Skipped in the reset of the env construction (step counter 0).
         terrain_name: Scene entity whose geoms are the terrain of the penetration check.
-        batched_rejection: Run the ``max_penetration`` rejection as one batched pass (``reset_rejection``): the ``1 + max_resample`` noise candidates of every reset env (and its
+        batched_rejection: Run the ``max_penetration`` rejection in bounded batches (``reset_rejection``): the ``1 + max_resample`` noise candidates of every reset env (and its
             noise-free reference) are measured together on a small private mujoco_warp ``Data``, the first clear candidate in draw order is written once (the same distribution as the
             sequential redraws), and its depth is used for ``lift_out_of_terrain``. Used only if the env model has no randomized collision geometry (checked once, with a one-time
             print otherwise) and, per call, if no pass of the probe overflowed its contact buffer (a call that did is redone sequentially; counted in the probe's ``num_overflow_calls``); the sequential
@@ -294,7 +298,7 @@ def _rejection_probe(env, asset_cfg, terrain_name) -> AuxPenetrationProbe | None
         if probe is None:
             print(f"[reset rejection] batched rejection disabled, using the sequential one: {reason}")
         else:
-            print("[reset rejection] batched rejection: all noise candidates of a reset call in one collision pass on a private model")
+            print(f"[reset rejection] batched rejection: noise candidates on a private model (up to {probe.max_capacity} per pass)")
     return probes[key]
 
 
@@ -305,7 +309,7 @@ def _gather_candidate(x: torch.Tensor, index: torch.Tensor, num: int) -> torch.T
 
 def _reset_batched_rejection(env, probe, asset, env_ids, ref, noise, max_penetration, max_resample, lift) -> bool:
     """``reset_robot_state_by_reference`` with the batched rejection (see ``reset_rejection``): draw ``K = 1 + max_resample`` candidates per env, measure them and the noise-free
-    references in one pass, write the first clear candidate (the reference if none is clear; raised by its depth if ``lift``) and accumulate ``env.reset_penetration_stats``.
+    references in batches, write the first clear candidate (the reference if none is clear; raised by its depth if ``lift``) and accumulate ``env.reset_penetration_stats``.
 
     Returns False, with nothing written and no statistics accumulated, if any pass of the probe overflowed its contact buffer (one host sync per call): the depths are then
     underestimates, of the candidates and of the references the lift reads, and the caller runs the sequential rejection on the env's data for this call."""
@@ -324,7 +328,7 @@ def _reset_batched_rejection(env, probe, asset, env_ids, ref, noise, max_penetra
         chosen = (chosen[0] + torch.stack([torch.zeros_like(chosen_depth), torch.zeros_like(chosen_depth), chosen_depth], dim=-1), *chosen[1:])
     _write_reset_state(asset, env_ids, chosen)
     counts = torch.stack([
-        torch.tensor(float(R), device=depth.device, dtype=torch.float64),
+        depth.new_full((), R, dtype=torch.float64),
         (depth_cand[:, 0] > max_penetration).sum().double(),
         fallback.sum().double(),
         (fallback & (depth_ref > max_penetration)).sum().double(),

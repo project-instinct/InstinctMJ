@@ -105,8 +105,9 @@ class G1AcpStage2RunnerCfg(G1AcpTrackRunnerCfg):
     eta_obs_start_iter: int = 1000
     eta_rew_start_iter: int = 3000
     eta_ann_iters: int = 4000
+    eta_gate_min_replay: int = 100_000  # the iterations above count from the first iteration with >= 100k hindsight samples (planner has data first)
     train_planner: bool = True
-    planner_updates_per_iter: int = 1  # one planner optimizer step per iteration (v1 decision; the ``ACPRunnerCfg`` default is 10, Table S5)
+    planner_updates_per_iter: int = 10  # Table S5: ten planner optimizer steps per iteration (was 1: the curated28 planner plateaued at affordance loss 3.0)
     restart_iteration: bool = True
     wm_only_iters: int = 0  # the world model comes from Stage 1
 
@@ -163,11 +164,16 @@ class G1AcpTrackNablaRunnerCfg(G1AcpTrackRunnerCfg, ACPNablaCfg):
     wm_only_iters: int = 0
     wm_batches: int = 1
     cuda_graph_wm: bool = False
-    cuda_graph_policy: bool = False
+    cuda_graph_policy: bool = True
     pi_batch: int = 1024
     critic_hidden: str = "1024,512"
     imagine_action_noise: float = 0.08
-    bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
+    bptt_stopgrad_terms: str = "contact_acc"
+    # the configuration of the curated28 Stage 1 that works (v4 / v4_polish, eval 0.79): clip-balanced imagination starts. "uniform" (the
+    # ACPRunnerCfg default) silently replaced it in every later run (mix58 Stage 1, all Stage 2 runs): the starts follow the buffer, rare /
+    # short / hard clips get few starts and are forgotten
+    start_sampling: str = "per_motion"
+    resume_actor_freeze_iters: int = 200  # critic-only warm-up after loading a checkpoint (ACPRunnerCfg.resume_actor_freeze_iters)
     run_name: str = field(default_factory=lambda: _default_run_name("nabla_track"))
 
 
@@ -192,11 +198,16 @@ class G1AcpStage2NablaRunnerCfg(G1AcpStage2RunnerCfg, ACPNablaCfg):
     wm_only_iters: int = 0
     wm_batches: int = 1
     cuda_graph_wm: bool = False
-    cuda_graph_policy: bool = False
+    cuda_graph_policy: bool = True
     pi_batch: int = 1024
     critic_hidden: str = "1024,512"
     imagine_action_noise: float = 0.08
-    bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
+    bptt_stopgrad_terms: str = "contact_acc"
+    # the configuration of the curated28 Stage 1 that works (v4 / v4_polish, eval 0.79): clip-balanced imagination starts. "uniform" (the
+    # ACPRunnerCfg default) silently replaced it in every later run (mix58 Stage 1, all Stage 2 runs): the starts follow the buffer, rare /
+    # short / hard clips get few starts and are forgotten
+    start_sampling: str = "per_motion"
+    resume_actor_freeze_iters: int = 200  # critic-only warm-up after loading a checkpoint (ACPRunnerCfg.resume_actor_freeze_iters)
     pods_step_rms: float = 0.015
     pods_step_floor: float = 0.25
     pods_lr: float = 2.5e-4

@@ -105,11 +105,13 @@ class ACPMDP:
         self.wide_scan = False  # the runner sets it from ``wm_scan``
         self.wide_offsets = wide_scan_offsets(device)
         self.geo = None  # GeometricContact (set by the runner with ``geo_contact``)
+        self.contact_ste = None  # Nabla only, the forward value still comes from the measured link forces.
         self.violation_sdf = get_violation_sdf(env)  # exact torso-terrain distance of the contact_violation termination
         self.contact_acc_vel = self.p["contact_acc"].get("mode", "pos2") == "vel1"  # contact_acc from the link velocities: ``lp_hist`` carries the velocities of the states -1 and 0
+        self.keep_reference_terms: tuple[str, ...] = ()  # reference-contact terms that do not fade with eta_rew (runner: ``stage2_keep_reference_terms``)
         self.stopgrad: tuple[str, ...] = ()  # reward terms whose gradient is cut in ``reward`` (the runner sets it from ``bptt_stopgrad_terms``)
         self.soft_softness = 0.05  # softness of the imagined termination sigmoid (the runner sets it from soft_term_softness; official supermimic 0.05)
-        self.tp = {n: tm.get_term_cfg(n).params for n in ("base_pos_too_far", "base_pg_too_far", "base_xy_too_far", "foot_pos_too_far")}  # the v1 failure terminations
+        self.tp = {n: tm.get_term_cfg(n).params for n in ("base_pos_too_far", "base_pg_too_far", "base_xy_too_far", "foot_pos_too_far") if n in tm.active_terms}  # the v1 failure terminations (Stage 2: no foot_pos_too_far)
         self.num_track = motion.track_p.shape[1]  # the SuperMimic tracked bodies (the contact links first); the kinematics evaluate all of them
         # nominal joint data (xi carries the per-env encoder bias)
         self.default_q = robot.data.default_joint_pos[0].to(device)
@@ -393,12 +395,14 @@ class ACPMDP:
 
     def weights(self, eta_rew: torch.Tensor) -> dict[str, torch.Tensor | float]:
         """Reward weights of the env; with the Stage 2 reward schedule the three reference-contact terms of Table 3 are multiplied by
-        ``1 - eta_rew`` and the planned-contact term is ``1.5 * eta_rew``. ``track_body_pos_anchor`` (a body POSITION term, like the
-        reference-contact positions, which the planner replaces) fades with ``1 - eta_rew`` as well; ``track_body_ori`` / ``track_body_lin_vel`` /
-        ``track_body_ang_vel`` keep their weights (the paper keeps all other terms)."""
+        ``1 - eta_rew`` and the planned-contact term is ``1.5 * eta_rew``. Every other term keeps its weight (the paper changes only the three contact
+        terms), including the SuperMimic body terms: ``track_body_pos_anchor`` (previously faded with ``1 - eta_rew``) is the only term that holds the
+        swing feet at the reference height; without it the Stage 2 tracker of the first-order objective dragged its feet (2026-12-18 eval of the
+        curated28 Stage 2 run: walk success 1.00 -> 0.33 with the reference targets, 96 % of the walk failures ``foot_pos_too_far``)."""
         w = dict(self.w)
-        for n in ("track_contact_label", "track_contact_pos_base", "track_contact_pos_global", "track_body_pos_anchor"):
-            w[n] = w[n] * (1 - eta_rew)
+        for n in ("track_contact_label", "track_contact_pos_base", "track_contact_pos_global"):
+            if n not in self.keep_reference_terms:
+                w[n] = w[n] * (1 - eta_rew)
         w["track_planned_contact"] = 1.5 * eta_rew
         return w
 
@@ -409,13 +413,17 @@ class ACPMDP:
         state (``contact_acc`` needs three positions of the episode), ``qd0``: joint velocities at the start of every transition (same layout as ``S``), ``planned``: (world targets (H*B, 9, 3), mask) of the planner (``targets_to_world``; None: the
         reference targets, as the env evaluates the term). ``eta_rew`` None = the env's weights. ``fk``: ``kin.forward_all(*S)`` when the caller has it already."""
         m, P = self.motion, self.p
-        w = self.w if eta_rew is None else self.weights(eta_rew)
-        p, R, v, wv, q, qd = S
+        q, qd = S[4:6]
         full = self.kin.forward_all(*S) if fk is None else fk  # the SuperMimic tracked bodies: the contact links are the first NUM_CONTACT
         bp, bR, bv, bw = tuple(x[:, :NUM_CONTACT] for x in full)
         pel_p, pel_R, pel_v, pel_w = self.base_of((bp, bR, bv, bw))
         if use_geo_contact:  # imagination: the contact probability of the nine links computed from the geometry (instead of the world model's learned head)
             contact = self.geo.contact(bp, bR)
+        elif self.contact_ste is not None:
+            contact = self.contact_ste(contact, bp, bR)
+        # Keep the scheduled weights and the reward reduction together after
+        # the Warp graph break, including when the Stage 2 planner is active.
+        w = self.w if eta_rew is None else self.weights(eta_rew)
         rp, rR, rv, rw = (m.link_p[f][:, PELVIS] + origin, m.link_R[f][:, PELVIS], m.link_v[f][:, PELVIS], m.link_w[f][:, PELVIS])
         ref_links = m.link_p[f] + origin.unsqueeze(1)
         ids = self.act_ids
@@ -439,13 +447,15 @@ class ACPMDP:
         moving = (rv.norm(dim=-1) > c["moving_speed_threshold"]).float()
         t["track_contact_pos_global"] = torch.exp(-moving * ((bp - ref_links) ** 2).sum((-1, -2)) / sq(c["sigma"]))
         # the SuperMimic body terms (supermimic_vibed mdp.py:108-131) over the tracked bodies; anchor = (robot root xy, reference root z), dR = yaw(R rR^T)
-        tp, tR, tv, tw = full
-        trk_p, trk_R, trk_v, trk_w = m.track_p[f], m.track_R[f], m.track_v[f], m.track_w[f]
-        d_R, ref_bp = self.anchored_reference(pel_p, pel_R, rp, rR, f, origin)
-        t["track_body_pos_anchor"] = torch.exp(-((ref_bp - tp) ** 2).sum(-1).mean(-1) / sq(P["track_body_pos_anchor"]["sigma"]))
-        t["track_body_ori"] = torch.exp(-rot_angle_sq(mm(d_R.unsqueeze(1), trk_R), tR).mean(-1) / sq(P["track_body_ori"]["sigma"]))
-        t["track_body_lin_vel"] = torch.exp(-((trk_v - tv) ** 2).sum(-1).mean(-1) / sq(P["track_body_lin_vel"]["sigma"]))
-        t["track_body_ang_vel"] = torch.exp(-((trk_w - tw) ** 2).sum(-1).mean(-1) / sq(P["track_body_ang_vel"]["sigma"]))
+        # (Stages 1 / 3 only: the Stage 2 env has none of them, see ``G1AcpStage2V1EnvCfg``)
+        if "track_body_pos_anchor" in P:
+            tp, tR, tv, tw = full
+            trk_p, trk_R, trk_v, trk_w = m.track_p[f], m.track_R[f], m.track_v[f], m.track_w[f]
+            d_R, ref_bp = self.anchored_reference(pel_p, pel_R, rp, rR, f, origin)
+            t["track_body_pos_anchor"] = torch.exp(-((ref_bp - tp) ** 2).sum(-1).mean(-1) / sq(P["track_body_pos_anchor"]["sigma"]))
+            t["track_body_ori"] = torch.exp(-rot_angle_sq(mm(d_R.unsqueeze(1), trk_R), tR).mean(-1) / sq(P["track_body_ori"]["sigma"]))
+            t["track_body_lin_vel"] = torch.exp(-((trk_v - tv) ** 2).sum(-1).mean(-1) / sq(P["track_body_lin_vel"]["sigma"]))
+            t["track_body_ang_vel"] = torch.exp(-((trk_w - tw) ** 2).sum(-1).mean(-1) / sq(P["track_body_ang_vel"]["sigma"]))
         if planned is None:  # the reference targets in the (true) pelvis frame, as the env evaluates the term
             tgt_b, mask = self.targets(pel_p, pel_R, f, phase, origin)
             err = (mask * ((exec_b - tgt_b) ** 2).sum(-1)).sum(-1)
@@ -507,13 +517,15 @@ class ACPMDP:
         e_pg = self.projected_gravity_error(bR, f)
         e_xy, e_foot = self.tracking_errors(bp, f, origin)
         d_v = self.violation_distance(S)
-        return {
+        out = {
             "contact_violation": torch.where(self.violation_active(f, origin), VIOLATION_D - d_v, torch.full_like(d_v, -1.0)),
             "base_pos_too_far": e_z - self.tp["base_pos_too_far"]["distance_threshold"],
             "base_pg_too_far": e_pg - self.tp["base_pg_too_far"]["projected_gravity_threshold"],
             "base_xy_too_far": e_xy - self.tp["base_xy_too_far"]["distance_threshold"],
-            "foot_pos_too_far": e_foot - self.tp["foot_pos_too_far"]["distance_threshold"],
         }
+        if "foot_pos_too_far" in self.tp:
+            out["foot_pos_too_far"] = e_foot - self.tp["foot_pos_too_far"]["distance_threshold"]
+        return out
 
     def violation_distance(self, S, fk=None) -> torch.Tensor:
         """Smallest terrain distance (B,) of the ``contact_violation`` bodies (the torso) from the exact SDF of their collision primitives (``fk``: ``kin.forward_all``)."""
@@ -559,7 +571,9 @@ class ACPMDP:
         e_xy, e_foot = self.tracking_errors(bp, f, origin)
         tp = self.tp
         worst = torch.maximum(torch.maximum(e_z / tp["base_pos_too_far"]["distance_threshold"], e_pg / tp["base_pg_too_far"]["projected_gravity_threshold"]),
-                              torch.maximum(e_xy / tp["base_xy_too_far"]["distance_threshold"], e_foot / tp["foot_pos_too_far"]["distance_threshold"]))
+                              e_xy / tp["base_xy_too_far"]["distance_threshold"])
+        if "foot_pos_too_far" in tp:
+            worst = torch.maximum(worst, e_foot / tp["foot_pos_too_far"]["distance_threshold"])
         alive = 1 - torch.sigmoid((worst - 1.0) / softness)
         alive = alive * (1 - torch.sigmoid((VIOLATION_D - self.violation_distance(S, fk)) / VIOLATION_TAU) * self.violation_active(f, origin).float())
         return 1 - alive

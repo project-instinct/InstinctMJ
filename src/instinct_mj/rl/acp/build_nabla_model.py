@@ -49,7 +49,10 @@ def export_acp_spec(
 
     from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
     from instinct_mj.rl.acp.planner import CONTACT_LINKS
-    from instinct_mj.tasks.acp.config.g1.acp_tracking_cfg import acp_g1_actuator_cfgs, acp_g1_wrist_actuator_cfgs
+    from instinct_mj.tasks.acp.config.g1.acp_tracking_cfg import (
+        acp_g1_actuator_cfgs,
+        acp_g1_wrist_actuator_cfgs,
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     use_grippers = gripper_width is not None or gripper_model == "arx_x5"
@@ -320,7 +323,8 @@ def build_artifact(
     max_rows: int = 320,
     cap_points: int = 5,
     with_dr: bool = True,
-    contact_grad: bool = True,
+    contact_grad: bool = False,
+    rebuild_meta: Path | None = None,
 ) -> Path:
     """Compile the NablaEngine CUDA megakernel artifact and save pair-to-body & DR metadata next to it."""
     from nablaengine import engines, torch_ffi
@@ -328,10 +332,25 @@ def build_artifact(
     from nablaengine.params import PhysicsParams
     from nablaengine.terrain import TerrainConfig
 
-    params = json.loads(params_json.read_text())
-    tag = params.get("tag") or ("29dof" if params.get("articulated_wrists", False) else "23dof")
-    out_xml = out_dir / f"acp_g1_{tag}_nabla.xml"
-    _, foot_pair_ids, pair_source_bodies = generate_nabla_mjcf(params_json, out_xml)
+    if rebuild_meta is not None:
+        # The deployed 23-DOF directory has just an XML and a pair/body map.
+        # Reuse that exact model, including the original fixed-body ownership.
+        meta_path = rebuild_meta.resolve()
+        previous = json.loads(meta_path.read_text())
+        out_xml = meta_path.parent / previous["xml"]
+        foot_pair_ids = previous["foot_pair_ids"]
+        pair_source_bodies = previous["pair_source_bodies"]
+        joint_names = previous["joint_names"]
+        wrists = previous["articulated_wrists"]
+    else:
+        params = json.loads(params_json.read_text())
+        wrists = bool(params.get("articulated_wrists", False))
+        tag = params.get("tag") or ("29dof" if wrists else "23dof")
+        out_xml = out_dir / f"acp_g1_{tag}_nabla.xml"
+        _, foot_pair_ids, pair_source_bodies = generate_nabla_mjcf(params_json, out_xml)
+        joint_names = [x["name"] for x in params["joints"]]
+        meta_suffix = "_dr" if with_dr else ""
+        meta_path = out_dir / f"acp_g1_{tag}{meta_suffix}_nabla_meta.json"
 
     m = mujoco.MjModel.from_xml_path(str(out_xml))
     engines.prefer_forest(m)
@@ -373,25 +392,26 @@ def build_artifact(
         params=phys_params,
         max_contacts=max_contacts,
         max_rows=max_rows,
-        contact_forces=True,
+        contact_forces="substeps",
+        contact_surrogate=not contact_grad,
         contact_grad=bool(contact_grad),
     )
     art_path = Path(str(art))
     torso_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     leg_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bn) for bn in leg_bodies]
-    meta_suffix = "_dr" if with_dr else ""
-    meta_path = out_dir / f"acp_g1_{tag}{meta_suffix}_nabla_meta.json"
     meta_data = {
         "artifact": str(art_path),
-        "xml": str(out_xml),
-        "articulated_wrists": bool(params.get("articulated_wrists", False)),
+        "xml": str(out_xml.resolve()),
+        "articulated_wrists": wrists,
         "with_dr": bool(with_dr),
         "contact_grad": bool(contact_grad),
+        "contact_forces": "substeps",
+        "contact_surrogate": not contact_grad,
         "timestep": float(m.opt.timestep),
         "nq": int(m.nq),
         "nv": int(m.nv),
         "nu": int(m.nu),
-        "joint_names": [x["name"] for x in params["joints"]],
+        "joint_names": joint_names,
         "foot_pair_ids": foot_pair_ids,
         "pair_source_bodies": pair_source_bodies,
         "leg_bodies": list(leg_bodies),
@@ -402,7 +422,9 @@ def build_artifact(
         "nominal_kp": [float(x) for x in m.actuator_gainprm[:, 0]],
         "nominal_kv": [float(-x) for x in m.actuator_biasprm[:, 2]],
     }
-    meta_path.write_text(json.dumps(meta_data, indent=2))
+    tmp = meta_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta_data, indent=2) + "\n")
+    tmp.replace(meta_path)
     print(f"Built ACP NablaEngine artifact: {art_path}\nSaved metadata: {meta_path}")
     return art_path
 
@@ -411,6 +433,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--export-spec", action="store_true", help="Export ACP G1 simplified MJCF + params JSON.")
     p.add_argument("--build", action="store_true", help="Build NablaEngine MJCF + CUDA artifact.")
+    p.add_argument("--rebuild-meta", type=Path, help="Rebuild an existing metadata file using its XML and body map.")
     p.add_argument("--out-dir", type=Path, default=Path.home() / ".cache/instinct_mj/acp_nabla")
     p.add_argument("--articulated-wrists", action="store_true", default=os.environ.get("ACP_ARTICULATED_WRISTS") == "1")
     p.add_argument("--gripper-model", choices=("panda", "arx_x5"), default="panda")
@@ -419,7 +442,8 @@ def main() -> None:
     p.add_argument("--max-contacts", type=int, default=64)
     p.add_argument("--max-rows", type=int, default=320)
     p.add_argument("--no-with-dr", action="store_true", help="Disable per-world PhysicsParams DR.")
-    p.add_argument("--no-contact-grad", action="store_true", help="Disable differentiable contact forces VJP.")
+    p.add_argument("--contact-grad", action=argparse.BooleanOptionalAction, default=False,
+                   help="Opt in to contact VJPs instead of backward contact surrogates.")
     args = p.parse_args()
     tag = "29dof" if args.articulated_wrists else "23dof"
     if args.gripper_width is not None or args.gripper_model == "arx_x5":
@@ -432,7 +456,7 @@ def main() -> None:
             gripper_model=args.gripper_model,
             gripper_width=args.gripper_width,
         )
-    if args.build:
+    if args.build or args.rebuild_meta:
         build_artifact(
             params_json,
             args.out_dir,
@@ -440,7 +464,8 @@ def main() -> None:
             max_contacts=args.max_contacts,
             max_rows=args.max_rows,
             with_dr=not args.no_with_dr,
-            contact_grad=not args.no_contact_grad,
+            contact_grad=args.contact_grad,
+            rebuild_meta=args.rebuild_meta,
         )
 
 

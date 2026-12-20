@@ -40,12 +40,9 @@ class MultiRewardManager(RewardManager):
         self.scale_rewards_by_dt = scale_by_dt
         super().__init__(cfg, env, scale_by_dt=scale_by_dt)
         # prepare extra info to store individual reward term information
-        self._episode_sums = dict()
-        for group_name in self.__group_term_names.keys():
-            for term_name in self.__group_term_names[group_name]:
-                self._episode_sums["_".join([group_name, term_name])] = torch.zeros(
-                    self.num_envs, dtype=torch.float, device=self.device
-                )
+        keys = [f"{group}_{name}" for group, names in self.__group_term_names.items() for name in names]
+        self._episode_totals = torch.zeros((len(keys), self.num_envs), device=self.device, dtype=torch.float)
+        self._episode_sums = {key: self._episode_totals[i] for i, key in enumerate(keys)}
         self._reward_buf = dict()
         for group_name in self.__group_term_cfgs.keys():
             self._reward_buf[group_name] = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
@@ -112,15 +109,15 @@ class MultiRewardManager(RewardManager):
             env_ids = range(self.num_envs)
         # store information
         extras = {}
-        for key in self._episode_sums.keys():
-            episodic_sum_avg = torch.mean(self._episode_sums[key][env_ids])
-            extras["Episode_Reward/" + key + "/max_episode_len_s"] = episodic_sum_avg / self._env.max_episode_length_s
-            extras["Episode_Reward/" + key + "/sum"] = episodic_sum_avg
-            extras["Episode_Reward/" + key + "/timestep"] = torch.mean(
-                self._episode_sums[key][env_ids] / self._env.episode_length_buf[env_ids]
-            )
-            # reset episodic sum
-            self._episode_sums[key][env_ids] = 0.0
+        totals = self._episode_totals[:, env_ids]
+        averages = totals.mean(dim=1)
+        per_step = (totals / self._env.episode_length_buf[env_ids]).mean(dim=1)
+        per_second = averages / self._env.max_episode_length_s
+        for i, key in enumerate(self._episode_sums):
+            extras["Episode_Reward/" + key + "/max_episode_len_s"] = per_second[i]
+            extras["Episode_Reward/" + key + "/sum"] = averages[i]
+            extras["Episode_Reward/" + key + "/timestep"] = per_step[i]
+        self._episode_totals[:, env_ids] = 0.0
         # reset all the reward terms
         for group_class_term_cfg in self.__group_class_term_cfgs.values():
             for term_cfg in group_class_term_cfg:

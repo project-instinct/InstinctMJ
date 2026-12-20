@@ -64,13 +64,14 @@ class G1AcpStage3NablaRunnerCfg(G1AcpStage3RunnerCfg, ACPNablaCfg):
     wm_only_iters: int = 0
     wm_batches: int = 1
     cuda_graph_wm: bool = False
-    cuda_graph_policy: bool = False
+    cuda_graph_policy: bool = True
     pi_batch: int = 1024
     critic_hidden: str = "1024,512"
     nabla_utd: float = 0.25  # 4 real control steps per update (4x real episodes & Vfs warmup = 40s ~= 2.7 full goal episodes)
     action_noise: float = 0.04  # lightweight real exploration so Stage 3 discovers new climbing/getup contacts for planner replay
     imagine_action_noise: float = 0.08
-    bptt_stopgrad_terms: str = "contact_acc,track_contact_label"
+    bptt_stopgrad_terms: str = "contact_acc"
+    resume_actor_freeze_iters: int = 200  # critic-only warm-up after loading a checkpoint (ACPRunnerCfg.resume_actor_freeze_iters)
     goal_soft_tau_dist: float = 0.12
     goal_soft_tau_speed: float = 0.08
     goal_soft_tau_height: float = 0.08

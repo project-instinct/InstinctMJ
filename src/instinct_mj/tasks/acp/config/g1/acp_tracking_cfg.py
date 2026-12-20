@@ -299,6 +299,16 @@ class G1AcpStage2V1EnvCfg(G1AcpTrackV1EnvCfg):
     episode_length_s: float = 20.0
     run_name: str = "g1AcpStage2V1"
 
+    def __post_init__(self):
+        super().__post_init__()
+        # Paper Table 3 (user decision 2026-12-19): Stage 2 keeps the pelvis and joint tracking terms and anneals the contact terms (runner); the
+        # SuperMimic body terms (our addition, track_body_pos_anchor pulls the feet to the reference footsteps) and foot_pos_too_far (ours,
+        # ACP-unspecified) contradict the planner's footsteps: 12 of the 23 curated28 planner-mode failures of fix5b_cont model_12000 were
+        # foot_pos_too_far, without it the same policy walked all walk clips. The pelvis terminations and the torso contact stay.
+        for name in ("track_body_pos_anchor", "track_body_ori", "track_body_lin_vel", "track_body_ang_vel"):
+            self.rewards["rewards"].pop(name, None)  # (idempotent: --env.* overrides re-run __post_init__)
+        self.terminations.pop("foot_pos_too_far", None)
+
 
 @dataclass(kw_only=True)
 class G1AcpTrackV1EnvCfg_PLAY(G1AcpTrackV1EnvCfg):

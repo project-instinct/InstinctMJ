@@ -406,20 +406,17 @@ class MotionReferenceData:
     def reset(self, env_ids: Sequence[int] | torch.Tensor) -> None:
         """Reset the motion reference data for the given env_ids. Zeros tensors and marks as invalid."""
         env_ids = torch.as_tensor(env_ids, device=self.validity.device)
+        env_ids = env_ids.nonzero().flatten() if env_ids.dtype == torch.bool else env_ids.long()
         for field in fields(self):
             tensor = getattr(self, field.name)
             if not isinstance(tensor, torch.Tensor) or tensor.shape[0] != self.validity.shape[0]:
                 continue
-            if field.name == "validity":
-                tensor[env_ids] = False
-            elif field.name == "time_to_target_frame":
-                tensor[env_ids] = -1.0
-            elif field.name.endswith("_mask"):
-                tensor[env_ids] = True
-            else:
-                tensor[env_ids] = 0
-                if "quat" in field.name:
-                    tensor[env_ids, ..., 0] = 1.0
+            # index_fill_ takes a scalar directly, avoiding a CPU scalar tensor
+            # transfer for each advanced-index assignment at every reset.
+            value = -1 if field.name == "time_to_target_frame" else int(field.name.endswith("_mask"))
+            tensor.index_fill_(0, env_ids, value)
+            if "quat" in field.name and not field.name.endswith("_mask"):
+                tensor[..., 0].index_fill_(0, env_ids, 1)
 
 
 @dataclass

@@ -815,6 +815,17 @@ def _add_collision_coacd(
 
     collision_z = float(cfg.collision_coacd_z_offset) + auto_align_z
 
+    return _add_coacd_parts(cfg, spec, terrain_idx, parts_arrays, (0.0, 0.0, collision_z))
+
+
+def _add_coacd_parts(
+    cfg: mesh_terrains_cfg.MotionMatchedTerrainCfg,
+    spec: mujoco.MjSpec,
+    terrain_idx: int,
+    parts_arrays: list[tuple[np.ndarray, np.ndarray]],
+    position: tuple[float, float, float],
+) -> list[TerrainGeometry]:
+    """Install convex parts from a runtime decomposition or a portable dataset."""
     use_default_hull_appearance = bool(cfg.collision_coacd_visualize_collision_hulls)
     if use_default_hull_appearance:
         hull_geom_group = 2
@@ -841,7 +852,7 @@ def _add_collision_coacd(
         hull_geom = spec.body("terrain").add_geom(
             type=mujoco.mjtGeom.mjGEOM_MESH,
             meshname=hull_mesh_name,
-            pos=(0.0, 0.0, collision_z),
+            pos=position,
         )
         hull_geom.group = hull_geom_group
         if hull_geom_rgba is not None:
@@ -1638,7 +1649,9 @@ def motion_matched_terrain(
 
     if cfg.collision_coacd:
         # Precompute missing CoACD caches once to better utilize multi-core CPU (terrains given as primitive geoms need none).
-        _prewarm_coacd_disk_cache(cfg, [t for t in terrains if "terrain_geoms" not in t])
+        _prewarm_coacd_disk_cache(
+            cfg, [t for t in terrains if "terrain_geoms" not in t and "terrain_coacd_parts" not in t]
+        )
 
     terrain_idx = int(np.clip(difficulty * len(terrains), 0, len(terrains) - 1))
     selected_terrain = terrains[terrain_idx]
@@ -1649,6 +1662,20 @@ def motion_matched_terrain(
             raise ValueError("Primitive terrain geoms are placed in the input frame: set use_input_origin_frame=True.")
         geometries = _add_primitive_terrain_geoms(cfg, spec, os.path.join(cfg.path, selected_terrain["terrain_geoms"]))
         return TerrainOutput(origin=np.array([cfg.size[0] / 2, cfg.size[1] / 2, 0.0]), geometries=geometries)
+
+    if "terrain_coacd_parts" in selected_terrain:
+        # These parts are in the motion frame and already aligned to the labels.
+        # Avoid a second decomposition or automatic vertical realignment.
+        if not (cfg.collision_coacd and cfg.use_input_origin_frame and cfg.collision_coacd_visualize_collision_hulls):
+            raise ValueError("Precomputed terrain_coacd_parts require visible CoACD hulls in the input frame.")
+        path = os.path.join(cfg.path, selected_terrain["terrain_coacd_parts"])
+        parts = _load_coacd_parts_from_disk(path)
+        valid = _sanitize_coacd_parts(parts, terrain_tag=path)
+        if len(valid) != len(parts):
+            raise ValueError(f"Degenerate hull in {path}")
+        origin = (cfg.size[0] / 2, cfg.size[1] / 2, 0.0)
+        geometries = _add_coacd_parts(cfg, spec, terrain_idx, valid, origin)
+        return TerrainOutput(origin=np.array(origin), geometries=geometries)
 
     terrain_file = selected_terrain["terrain_file"]
     terrain_abspath = os.path.join(cfg.path, terrain_file)

@@ -16,7 +16,8 @@ def label_episode(
     min_segment: int = 10,
     horizon: int = 75,
     footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_known: bool = False,
+):
     """contact_force_z (T, 9), body_pos_w (T, 9, 3), base_pos_w (T, 3), base_yaw (T,), all at 50 Hz. ``contact_force_z`` is the vertical contact force [N] (paper: |F_z| > 1 N).
 
     Returns target_pos (T, 9, 3) in the gravity-aligned, yaw-rotated, base-centered frame of each step and
@@ -42,12 +43,23 @@ def label_episode(
     p_b = torch.stack([c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1], d[..., 2]], dim=-1)
     (x0, x1), (y0, y1) = footprint
     flag = exists & (p_b[..., 0] >= x0) & (p_b[..., 0] <= x1) & (p_b[..., 1] >= y0) & (p_b[..., 1] <= y1)
+    if return_known:  # (T, 9): the label is known (an onset was recorded, or the whole window lies inside the recording); else right-censored
+        # an onset inside the window needs ``min_segment`` frames of contact to be kept: a window that ends within min_segment - 1 frames of the recording end is
+        # unknown too (a contact starting there may be cut short by the end of the recording and dropped)
+        return p_b * flag[..., None], flag, (nxt < T) | (idx + horizon + min_segment - 1 < T)
     return p_b * flag[..., None], flag
 
 
-def episode_success_reference(start_phase: float, end_phase: float) -> bool:
-    """Reference-tracking episode is kept if it starts at the beginning and reaches the end of the motion."""
-    return start_phase <= 0.1 and end_phase >= 0.9
+def episode_success_reference(start_phase: float, end_phase: float, failed: bool = False, any_start: bool = False) -> bool:
+    """Reference-tracking episode is kept if it starts at the beginning and reaches the end of the motion. ``any_start`` (ACP-unspecified, the paper
+    says only "successful episodes"): from ANY start phase, the episode reached 90 % of the clip and did not end by a failure. With the reset-bin
+    starts of Stage 2 (mostly mid-clip) the start <= 0.1 rule kept almost no episodes: the curated28 Stage 2 replay stopped growing at ~107k samples
+    (it 6000 of 10000) and the planner was trained on the first ~200 episodes only."""
+    if failed:  # a failure termination is never a success (independent of the start rule)
+        return False
+    if any_start:
+        return end_phase >= 0.9 - 1e-4
+    return start_phase <= 0.1 and end_phase >= 0.9 - 1e-4
 
 
 def episode_success_goal(min_xy_dist_while_z_ok: float) -> bool:

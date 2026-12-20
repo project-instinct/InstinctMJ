@@ -3,9 +3,9 @@
 The sequential rejection (redraw the reset noise of the penetrating envs, up to ``max_resample`` times, then fall back to the noise-free reference) measures the penetration with a
 full kinematics + collision pass over ALL worlds of the env's data after every round, each with a host sync. The draws of one env are independent and the penetration of a state
 is a function of the state alone, so the sequential rule is equivalent to: draw ``K = 1 + max_resample`` candidates at once, take the first one that does not penetrate by more
-than ``max_penetration`` (the noise-free reference if none does). All candidates (and the references) of the reset envs are then evaluated in ONE kinematics + collision pass on a
-small private mujoco_warp ``Data`` (``AuxPenetrationProbe``: ``nworld`` = a power of two >= the number of states, a CUDA graph per capacity) and the chosen state is written to
-the real sim once. The probe uses a private copy of the nominal model (as ``rl/acp/rays.py``): it is only valid if no event changed the collision / kinematic fields of the env
+than ``max_penetration`` (the noise-free reference if none does). All candidates (and the references) of the reset envs are then evaluated in bounded batches on a
+small private mujoco_warp ``Data`` (``AuxPenetrationProbe``: ``nworld`` = a power of two per batch, a CUDA graph per capacity) and the chosen state is written to
+the real sim once. The probe uses a private model with the simulator's shared broadphase bounds. It is valid if no event changed the collision / kinematic fields of the env
 model (``AuxPenetrationProbe.build`` checks that and returns the reason otherwise; the caller then uses the sequential rejection).
 
 Contact-buffer overflow: the contacts beyond the probe's contact buffer are not seen, so the depths of a pass that overflowed are underestimates (of the candidates AND of the
@@ -78,13 +78,16 @@ def select_first_passing(depth: torch.Tensor, max_penetration: float) -> tuple[t
 class AuxPenetrationProbe:
     """Robot-vs-terrain penetration depth of arbitrary robot states on a private small ``Data`` (see the module docstring)."""
 
+    # Warp allocates EPA scratch proportional to capacity * nconmax *
+    # ccd_iterations. A 2048-world probe can need several GiB per array.
+    DEFAULT_MAX_CAPACITY = 256
     MIN_CAPACITY = 128
     CONTACT_BUFFER_SCALE = 2
     """The aux contact buffer holds this many times the env's contacts per world (a call with a pass that still overflows is redone sequentially by the caller, see :meth:`depth`)."""
     PAD_HEIGHT = 1000.0
     """Height [m] added to the root of the unused (padding) worlds of a pass: far above any terrain, so they produce no robot-vs-terrain contacts."""
 
-    def __init__(self, env: ManagerBasedEnv, asset_cfg, terrain_name: str, max_capacity: int = 2048):
+    def __init__(self, env: ManagerBasedEnv, asset_cfg, terrain_name: str, max_capacity: int = DEFAULT_MAX_CAPACITY):
         sim = env.sim
         self.device, self.wp_device, self.use_graph = env.device, sim.wp_device, sim.use_cuda_graph
         self.max_capacity = max_capacity
@@ -106,7 +109,7 @@ class AuxPenetrationProbe:
         self.num_overflow_calls = 0  # calls with an overflowed pass (their batched result was discarded: sequential fallback); set by :meth:`note_overflow`
 
     @classmethod
-    def build(cls, env: ManagerBasedEnv, asset_cfg, terrain_name: str, max_capacity: int = 2048) -> tuple[AuxPenetrationProbe | None, str]:
+    def build(cls, env: ManagerBasedEnv, asset_cfg, terrain_name: str, max_capacity: int = DEFAULT_MAX_CAPACITY) -> tuple[AuxPenetrationProbe | None, str]:
         """``(probe, "")`` or ``(None, reason)`` when the nominal model differs from the model the env simulates (collision / kinematic randomization), the terrain moves, or the
         robot has no free joint."""
         sim = env.sim
@@ -125,6 +128,12 @@ class AuxPenetrationProbe:
             if env_arr is None or aux_arr is None or env_arr.size == 0:
                 continue
             a, b = wp.to_torch(env_arr), wp.to_torch(aux_arr)
+            # set_const can recompute these bounds in FP32 after inertial DR.
+            # Share the exact read-only arrays only for a single broadcast world.
+            # Candidate rows have no fixed mapping to the real world indices.
+            if name in ("geom_aabb", "geom_rbound") and a.shape == b.shape and a.shape[0] == 1 and env_arr.dtype == aux_arr.dtype:
+                setattr(probe.model, name, env_arr)
+                continue
             if a.shape != b.shape:
                 if a.shape[1:] != b.shape[1:]:
                     changed.append(name)

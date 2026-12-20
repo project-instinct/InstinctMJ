@@ -41,7 +41,9 @@ FORWARD_HEADING_RANGE = 0.5
 TERRAIN_TYPES = (
     "platform", "stairs_up", "stairs_down", "walled_stairs_up", "walled_stairs_down", "walkup_platform", "gap", "beam", "pallets",
     "double_stones", "discrete_platforms", "box_ascent", "box_descent", "uneven_climb", "ladder", "vault", "getup",
+    "course_0", "course_1", "course_2", "course_3", "course_4", "course_5",
 )  # fmt: skip
+"""The paper's terrain types plus the composed courses ``course_<k>`` (ACP-unspecified, see ``build_course``)."""
 NUM_TYPES = len(TERRAIN_TYPES)
 STAIR_TYPES = ("stairs_up", "stairs_down", "walled_stairs_up", "walled_stairs_down")
 
@@ -321,6 +323,173 @@ def build_box_descent(d: float, rng: np.random.Generator) -> GoalTile:
     return reverse(build_box_ascent(d, rng))
 
 
+# ----------------------------------------------------------------------------------------------------------------------------------
+# composed courses: several obstacles connected along x on one tile (not in the paper, ACP-unspecified)
+# ----------------------------------------------------------------------------------------------------------------------------------
+# The paper's tiles hold one obstacle each, so a policy never has to chain skills (land from a gap onto stairs, climb a box right after
+# stepping stones, ...). A course tile is a random sequence of segments, each a compact version of a paper terrain, joined by short
+# flat landings with a continuous walking height: the segment ``(x0, z, d, rng) -> (boxes, x1, z1, flags)`` starts on the surface at
+# height z at x0 and ends on the surface at height z1 at x1. The goal is at the end of the course (one goal per episode, as the paper).
+COURSE_X0, COURSE_X1 = -5.0, 5.4
+"""Course extent on the tile (x): spawn before, goal patch after."""
+COURSE_SEGMENTS = (
+    "step_up", "step_down", "stairs_up", "stairs_down", "gap", "beam", "stones", "pallets", "box_climb", "vault", "ramp_up",
+)  # fmt: skip
+
+
+def _seg_step(x0: float, z: float, d: float, rng: np.random.Generator, up: bool):
+    h = lerp(0.06, 0.30, d) * rng.uniform(0.8, 1.0)
+    z1 = z + h if up else z - h
+    return [slab(x0 + 0.8, x0 + 1.8, z1)], x0 + 1.8, z1, dict(stairs=False, hands=False, z=[z1])
+
+
+def _seg_stairs(x0: float, z: float, d: float, rng: np.random.Generator, up: bool):
+    n, tread, rise = int(rng.integers(3, 6)), rng.uniform(0.28, 0.34), lerp(0.05, 0.18, d)
+    boxes, zk = [], z
+    for k in range(n):
+        zk = z + (k + 1) * rise * (1 if up else -1)
+        boxes.append(slab(x0 + 0.6 + k * tread, x0 + 0.6 + (k + 1) * tread, zk))
+    x1 = x0 + 0.6 + n * tread
+    return boxes, x1, zk, dict(stairs=True, hands=False, z=[zk])
+
+
+def _seg_gap(x0: float, z: float, d: float, rng: np.random.Generator):
+    w = lerp(0.10, 0.60, d) * rng.uniform(0.85, 1.0)
+    return [], x0 + 0.8 + w, z, dict(stairs=False, hands=False, z=[z], pit=(x0 + 0.8, x0 + 0.8 + w))
+
+
+def _seg_beam(x0: float, z: float, d: float, rng: np.random.Generator):
+    b, length = lerp(0.60, 0.25, d), rng.uniform(1.6, 2.4)
+    xs = x0 + 0.6
+    return [block(xs, xs + length, -b / 2, b / 2, z - 0.4, z)], xs + length, z, dict(stairs=False, hands=False, z=[z], pit=(xs, xs + length))
+
+
+def _seg_stones(x0: float, z: float, d: float, rng: np.random.Generator):
+    pitch, n = lerp(0.40, 0.62, d), int(rng.integers(3, 6))
+    boxes, xs = [], x0 + 0.6
+    for k in range(n):
+        x = xs + 0.15 + k * pitch
+        for s in (-0.2, 0.2):
+            dz = rng.uniform(-0.04, 0.04) * d
+            boxes.append(block(x - 0.15, x + 0.15, s - 0.15, s + 0.15, z + dz - 0.4, z + dz))
+    x1 = xs + 0.3 + (n - 1) * pitch + lerp(0.15, 0.35, d)
+    return boxes, x1, z, dict(stairs=False, hands=False, z=[z], pit=(xs, x1))
+
+
+def _seg_pallets(x0: float, z: float, d: float, rng: np.random.Generator):
+    sx, gap = 0.14, lerp(0.05, 0.30, d)
+    n = int(rng.integers(5, 9))
+    xs = x0 + 0.6
+    boxes = [block(xs + k * (sx + gap), xs + k * (sx + gap) + sx, -0.7, 0.7, z - 0.1, z) for k in range(n)]
+    x1 = xs + n * (sx + gap)
+    return boxes, x1, z, dict(stairs=False, hands=False, z=[z], pit=(xs, x1))
+
+
+def _seg_box_climb(x0: float, z: float, d: float, rng: np.random.Generator):
+    h, top = lerp(0.20, 0.65, d), rng.uniform(0.8, 1.6)
+    return [block(x0 + 0.9, x0 + 0.9 + top, -1.2, 1.2, z, z + h)], x0 + 0.9 + top + 0.9, z, dict(stairs=False, hands=h > 0.4, z=[z, z + h])
+
+
+def _seg_vault(x0: float, z: float, d: float, rng: np.random.Generator):
+    thick, width, h = rng.uniform(0.16, 0.22), rng.uniform(1.2, 2.0), lerp(0.20, 0.50, d)
+    xc = x0 + 1.2
+    boxes = [block(xc - thick / 2, xc + thick / 2, -width / 2, width / 2, z, z + h),
+             block(xc - thick / 2, xc + thick / 2, width / 2, HY, z, z + 1.2), block(xc - thick / 2, xc + thick / 2, -HY, -width / 2, z, z + 1.2)]  # fmt: skip
+    return boxes, xc + 1.2, z, dict(stairs=False, hands=h > 0.3, z=[z])
+
+
+def _seg_ramp_up(x0: float, z: float, d: float, rng: np.random.Generator):
+    alpha = math.radians(lerp(6.0, 18.0, d))
+    run = rng.uniform(1.2, 2.0)
+    h = run * math.tan(alpha)
+    length, thick = run / math.cos(alpha), 0.3
+    nrm = np.array([-math.sin(alpha), math.cos(alpha)])
+    mid = np.array([x0 + 0.5 + run / 2, z + h / 2]) - 0.5 * thick * nrm
+    ramp = Box(np.array([mid[0], 0.0, mid[1]]), np.array([length / 2, HY, thick / 2]), pitch_quat(-alpha))
+    return [ramp, block(x0 + 0.5, x0 + 0.5 + run, -HY, HY, z - 1.0, z)], x0 + 0.5 + run, z + h, dict(stairs=False, hands=False, z=[z + h])
+
+
+COURSE_BUILDERS = {
+    "step_up": lambda x0, z, d, rng: _seg_step(x0, z, d, rng, up=True),
+    "step_down": lambda x0, z, d, rng: _seg_step(x0, z, d, rng, up=False),
+    "stairs_up": lambda x0, z, d, rng: _seg_stairs(x0, z, d, rng, up=True),
+    "stairs_down": lambda x0, z, d, rng: _seg_stairs(x0, z, d, rng, up=False),
+    "gap": _seg_gap, "beam": _seg_beam, "stones": _seg_stones, "pallets": _seg_pallets, "box_climb": _seg_box_climb, "vault": _seg_vault,
+    "ramp_up": _seg_ramp_up,
+}  # fmt: skip
+assert tuple(COURSE_BUILDERS) == COURSE_SEGMENTS
+_COURSE_OPPOSITE = {"step_up": "step_down", "step_down": "step_up", "stairs_up": "stairs_down", "stairs_down": "stairs_up", "ramp_up": "step_down"}
+COURSE_Z_RANGE = (-0.35, 0.75)
+"""Walking height range of a course: a segment that would leave it is replaced by its opposite (step / stairs / ramp)."""
+
+
+def build_course(d: float, rng: np.random.Generator) -> GoalTile:
+    """2 - 4 random segments connected by flat landings (0.6 - 1.2 m) between ``COURSE_X0`` and ``COURSE_X1``; segment difficulty d plus
+    a small per-segment jitter. The walking surface is a sequence of slabs at the running height; gaps, beams, stones and pallets cut a pit
+    across the full tile width."""
+    for _attempt in range(64):
+        x, z, boxes, pits, zs, flags = COURSE_X0, 0.0, [], [], [0.0], dict(stairs=False, hands=False)
+        surf: list[tuple[float, float, float]] = []  # (x0, x1, z) of the flat walking surface pieces
+        names: list[str] = []
+        n_seg = int(rng.integers(2, 5))
+        ok = True
+        for _ in range(n_seg):
+            name = COURSE_SEGMENTS[int(rng.integers(len(COURSE_SEGMENTS)))]
+            dz_sign = {"step_up": 1, "stairs_up": 1, "ramp_up": 1, "step_down": -1, "stairs_down": -1}.get(name, 0)
+            if dz_sign > 0 and z > COURSE_Z_RANGE[1] - 0.3:
+                name = name.replace("up", "down") if name != "ramp_up" else "step_down"
+            elif dz_sign < 0 and z < COURSE_Z_RANGE[0] + 0.3:
+                name = name.replace("down", "up")
+            dseg = float(np.clip(d + rng.uniform(-0.1, 0.1), 0.0, 1.0))
+            seg_boxes, x1, z1, f = COURSE_BUILDERS[name](x, z, dseg, rng)
+            if not COURSE_Z_RANGE[0] <= z1 <= COURSE_Z_RANGE[1]:  # the realized height leaves the range: the same segment in the opposite sense
+                name = _COURSE_OPPOSITE[name]
+                seg_boxes, x1, z1, f = COURSE_BUILDERS[name](x, z, dseg, rng)
+                if not COURSE_Z_RANGE[0] <= z1 <= COURSE_Z_RANGE[1]:
+                    ok = False
+                    break
+            landing = rng.uniform(0.6, 1.2)
+            if x1 + landing > COURSE_X1:
+                ok = len(names) >= 2
+                break
+            # the surface from the segment start to its first own box: the ground at height z (segments start 0.5 - 1.2 m after x0)
+            pit = f.get("pit")
+            if pit is not None:
+                pits.append(pit)
+                surf.append((x, pit[0], z))
+                surf.append((pit[1], x1 + landing, z1))
+            elif name in ("step_up", "step_down"):
+                surf.append((x, x + 0.8, z))
+                surf.append((x + 1.8, x1 + landing, z1))  # the step slab itself is in seg_boxes up to x1; extend with the landing
+            elif name in ("stairs_up", "stairs_down", "ramp_up"):
+                surf.append((x, x + (0.5 if name == "ramp_up" else 0.6), z))
+                surf.append((x1, x1 + landing, z1))
+            else:  # box climb / vault: the ground runs under the obstacle
+                surf.append((x, x1 + landing, z1))
+            boxes += seg_boxes
+            zs += f["z"]
+            flags["stairs"] |= f["stairs"]
+            flags["hands"] |= f["hands"]
+            names.append(name)
+            x, z = x1 + landing, z1
+        if ok and len(names) >= 2:
+            break
+    surf.insert(0, (-HX, COURSE_X0, 0.0))
+    surf.append((x, HX, z))
+    boxes += [slab(a, b, zt) for a, b, zt in surf if b > a + 1e-6]
+    if pits:
+        boxes.append(pit_floor())
+    goal_x = min(x + 0.8, HX - 0.6)
+    tile = GoalTile(boxes, [Patch((COURSE_X0 - 0.6, 0.0, 0.0), (0.4, 0.8))], [Patch((goal_x, 0.0, z), (0.3, 0.6))],
+                    z_low=min(min(zs), 0.0), foot=not flags["hands"], stumble=not flags["hands"], slip=True, heading_any=False,
+                    v_max=0.8 if flags["stairs"] else 2.0, params=dict(difficulty=d, segments=names, end_height=z))  # fmt: skip
+    return tile
+
+
+NUM_COURSE_TYPES = 6
+"""Course rows of the arena (``course_0`` .. ``course_5``): every (row, level) tile is an independent random course."""
+
+
 BUILDERS = {
     "platform": build_platform,
     "stairs_up": lambda d, rng: build_stairs(d, rng, walled=False, down=False),
@@ -339,6 +508,7 @@ BUILDERS = {
     "ladder": build_ladder,
     "vault": build_vault,
     "getup": build_getup,
+    **{f"course_{k}": build_course for k in range(NUM_COURSE_TYPES)},
 }
 assert tuple(BUILDERS) == TERRAIN_TYPES
 
