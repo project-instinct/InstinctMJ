@@ -87,7 +87,8 @@ def render_stage3_free(
     m2u_q = np.argsort(u2m_q)
     m2u_v = np.argsort(u2m_v)
 
-    ref_cid = ds.clip_names.index("push_right_729")
+    ref_name = "push_right_729" if "push_right_729" in ds.clip_names else "open_go_729"
+    ref_cid = ds.clip_names.index(ref_name)
     q_template = ds.qpos[int(ds.clip_starts[ref_cid].item())].cpu().numpy().copy()
     out_dir.mkdir(parents=True, exist_ok=True)
     step_stride = max(1, int(round(50 / fps)))
