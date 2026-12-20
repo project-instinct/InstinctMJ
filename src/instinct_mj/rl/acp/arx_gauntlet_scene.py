@@ -24,6 +24,7 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
 )
 
 DOORS = (48.0, 45.3, 42.6)
+DOOR_HAS_HANDLE = (True, False, True)  # True = locked handle door, False = handle-free push door
 PARK = ((46.55, 2.1, 0.23), (43.85, 2.1, 0.23))
 CRATE = (0.21, 0.30, 0.23)
 CACHE = Path.home() / ".cache/instinct_mj/arx_gauntlet"
@@ -55,7 +56,7 @@ def terrain():
     )
 
 
-def scene_xml(real=False, with_handles=False):
+def scene_xml(real=False, door_handles=DOOR_HAS_HANDLE):
     """Keep the first door and the two free joint names for the demonstration loader."""
     root = ET.fromstring(
         build_arx_dynamic_spec(
@@ -65,12 +66,8 @@ def scene_xml(real=False, with_handles=False):
     world = root.find("worldbody")
     actuators = root.find("actuator")
     door = world.find("body[@name='door']")
-    if not with_handles:
-        handle = door.find("body[@name='handle']")
-        if handle is not None:
-            for geom in list(handle.findall("geom")):
-                handle.remove(geom)
     latch = actuators.find("*[@name='door_latch']")
+    doors_el = [door]
     for x, s in zip(DOORS[1:], SUFFIX[1:], strict=True):
         extra = copy.deepcopy(door)
         extra.set("pos", f"{x} 0 0")
@@ -78,10 +75,17 @@ def scene_xml(real=False, with_handles=False):
             if node.get("name"):
                 node.set("name", node.get("name") + s)
         world.append(extra)
+        doors_el.append(extra)
         motor = copy.deepcopy(latch)
         motor.set("name", "door_latch" + s)
         motor.set("joint", "door_hinge" + s)
         actuators.append(motor)
+    for d_el, s, has_handle in zip(doors_el, SUFFIX, door_handles, strict=True):
+        if not has_handle:
+            h_el = d_el.find(f"body[@name='handle{s}']")
+            if h_el is not None:
+                for geom in list(h_el.findall("geom")):
+                    h_el.remove(geom)
     for name, pos in zip(("block", "bridge"), PARK, strict=True):
         body = world.find(f"body[@name='{name}']")
         body.set("pos", " ".join(map(str, pos)))

@@ -125,8 +125,8 @@ def evaluate(args):
             d.qpos[:] = q.cpu().numpy()[0, mq]
             mujoco.mj_forward(m, d)
             v = q.new_zeros(1, m.nv)
-            locks = torch.zeros(1, 3, dtype=torch.bool, device=q.device)
-            unlocked = np.ones(3, bool)
+            locks = torch.tensor(scene.DOOR_HAS_HANDLE, dtype=torch.bool, device=q.device).unsqueeze(0)
+            unlocked = ~np.asarray(scene.DOOR_HAS_HANDLE, dtype=bool)
             hist, down, front = c.histories(
                 q, v, q.new_zeros(1, ACT_DIM), q.new_zeros(1, 29)
             )

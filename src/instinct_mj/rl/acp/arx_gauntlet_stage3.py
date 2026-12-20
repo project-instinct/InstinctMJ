@@ -65,8 +65,8 @@ class Config(Stage3Config):
     verify: bool = False
     log_interval: int = 10
     crate_probability: float = 0.5
-    locked_probability: float = 0.0
-    interaction_start: float = 0.0  # Free worlds starting from standing poses (push doors, no locks).
+    locked_probability: float = 1.0  # Doors with handles (DOOR_HAS_HANDLE) are locked; handle-free doors are always unlocked push doors.
+    interaction_start: float = 0.15  # Free worlds starting at the first handle.
 
 
 class DepthRays(SceneRays):
@@ -243,7 +243,8 @@ class Course:
         v = q.new_zeros(n, self.meta["nv"])
         q[:, 0] = 48.7 + rand(n) * 0.68
         q[:, 1] = -0.99 + rand(n) * 0.56
-        locked = rand(n, 3) < self.cfg.locked_probability
+        has_handle = torch.tensor(scene.DOOR_HAS_HANDLE, dtype=torch.bool, device="cuda").unsqueeze(0)
+        locked = has_handle & (rand(n, 3) < self.cfg.locked_probability)
         q[:, self.angles] = (~locked).float() * (0.04 * rand(n, 3))
         q[:, self.handles] = 0
         if self.cfg.interaction_start:
