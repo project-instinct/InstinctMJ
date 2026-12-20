@@ -406,13 +406,17 @@ def build_or_load_arx_dynamic_nabla(
     dt: float = 0.005,
     max_contacts: int = 64,
     max_rows: int = 448,
+    islands: bool = True,
+    sleeping: bool = False,
 ) -> tuple[Path, dict]:
-    """Compile (or reuse cached) NablaEngine CUDA megakernel artifact for the unified 4-tree ARX scene."""
+    """Build or reuse the four-tree ARX model. Keep sleeping off because the hinge has
+    friction loss and gravity loads both parked free bodies, keeping all trees awake.
+    """
+    from nablaengine import torch_ffi
     from nablaengine.envs.convert import to_engine
     from nablaengine.model import capability
     from nablaengine.params import PhysicsParams
     from nablaengine.terrain import TERRAIN_ABI, TerrainConfig
-    from nablaengine import torch_ffi
 
     out_dir = Path(os.path.expanduser(str(out_dir)))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -420,13 +424,17 @@ def build_or_load_arx_dynamic_nabla(
     meta_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}_meta.json"
     xml_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}.xml"
 
+    settings = {"islands": islands, "sleeping": sleeping, "max_contacts": max_contacts, "max_rows": max_rows}
     if meta_path.exists() and xml_path.exists():
         meta = json.loads(meta_path.read_text())
         art_file = Path(meta.get("artifact", ""))
-        if art_file.is_file():
+        if art_file.is_file() and meta.get("timestep") == dt and all(meta.get(k) == v for k, v in settings.items()):
             art_info = json.loads(art_file.read_text())
             art_abi = art_info.get("terrain_abi")
-            if art_abi == TERRAIN_ABI and art_info.get("arch") == arch:
+            if (
+                art_abi == TERRAIN_ABI and art_info.get("arch") == arch
+                and art_info.get("islands") == islands and art_info.get("sleeping") == sleeping
+            ):
                 return meta_path, meta
 
     spec = build_arx_dynamic_spec(include_static_boxes=False, include_visuals=False, dt=dt)
@@ -470,9 +478,10 @@ def build_or_load_arx_dynamic_nabla(
                 elif other == "plank":
                     p.set("friction", "1.2 1.2 0.005 0.0001 0.0001")
                 keep = True
-        elif (g1 in robot_geoms and g2 in obj_main) or (g2 in robot_geoms and g1 in obj_main):
-            keep = True
-        elif (g1 in hand_arm_geoms and g2 in obj_handle) or (g2 in hand_arm_geoms and g1 in obj_handle):
+        elif (
+            (g1 in robot_geoms and g2 in obj_main) or (g2 in robot_geoms and g1 in obj_main)
+            or (g1 in hand_arm_geoms and g2 in obj_handle) or (g2 in hand_arm_geoms and g1 in obj_handle)
+        ):
             keep = True
         if keep:
             if p.get("condim") == "4":
@@ -516,6 +525,8 @@ def build_or_load_arx_dynamic_nabla(
         maxcon=max_contacts,
     )
     t0 = time.time()
+    # Large CCD translation units can exhaust RAM with the engine CPU-count default.
+    os.environ.setdefault("DK_BUILD_JOBS", "2")
     art = torch_ffi.build(
         arch,
         model=mp,
@@ -524,8 +535,7 @@ def build_or_load_arx_dynamic_nabla(
         terrain=tcfg,
         com_body="torso_link",
         params=pp,
-        max_contacts=max_contacts,
-        max_rows=max_rows,
+        **settings,
         contact_forces=True,
         contact_grad=False,
     )
@@ -546,6 +556,7 @@ def build_or_load_arx_dynamic_nabla(
 
     art_info = json.loads(Path(str(art)).read_text()) if Path(str(art)).is_file() else {}
     meta = {
+        **settings,
         "artifact": str(art),
         "xml": str(xml_path),
         "terrain_abi": int(art_info.get("terrain_abi", TERRAIN_ABI)),
@@ -654,7 +665,7 @@ class StaticHeightMapGPU:
         # Only consider surfaces below pelvis_z + 1.5 (ignore lintel overhead at z=2.14!)
         below = self.btop.view(1, 1, -1) <= (pelvis_pos[:, 2:3].unsqueeze(-1) + 0.9)
         valid = inside & below
-        z_cand = torch.where(valid, self.btop.view(1, 1, -1), torch.tensor(-1.5, device=pelvis_pos.device))
+        z_cand = torch.where(valid, self.btop.view(1, 1, -1), -1.5)
         ground_z = z_cand.max(dim=-1).values
         return (pelvis_pos[:, 2:3] - ground_z - 0.5).clamp(-1.0, 1.0)
 

@@ -22,6 +22,7 @@ Hardware-faithful Dual RealSense D435i setup on Unitree G1 + motorized ARX X5:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
@@ -33,15 +34,14 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from instinct_mj.rl.acp.arx_depth_stage2 import (
     DEPTH_HIST_LEN,
     DEPTH_HIST_TAPS,
     DEPTH_MAX,
     DEPTH_MIN,
-    OBJ_GOAL_DIM,
     OBJ_STATE_DIM,
     TASK_GOAL_DIM,
 )
@@ -73,13 +73,14 @@ from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     _heading,
 )
 from instinct_mj.rl.acp.kinematics import ACPKinematics
+from instinct_mj.rl.acp.optim import CapturedUpdate
 from instinct_mj.rl.acp.runner import lambda_return_targets
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
 from instinct_mj.rl.supermimic.rotations import mm, mv, quat_to_mat, yaw_mat
 
 _NABLA_RUNTIME = "/home/duanxin/Xyk/Project-Instinct/nabla_runtime"
 if _NABLA_RUNTIME not in sys.path and Path(_NABLA_RUNTIME).exists():
-    sys.path.insert(0, _NABLA_RUNTIME)
+    sys.path.append(_NABLA_RUNTIME)
 
 # Camera 1: Downward Tracker Depth Camera (48 deg down, 24x32 -> 6x8 = 48 tokens)
 DOWN_H, DOWN_W = 24, 32
@@ -118,8 +119,9 @@ class DualDepthCameraGPU:
     def __init__(self, meta: dict, ds: ArxDynamicDataset, device: torch.device | str = "cuda"):
         if Path("/usr/local/cuda-12.6/bin").exists() and "/usr/local/cuda-12.6/bin" not in os.environ.get("PATH", ""):
             os.environ["PATH"] = "/usr/local/cuda-12.6/bin:" + os.environ.get("PATH", "")
-        from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
         from nablaengine.sensors.torch_rays import SceneRays
+
+        from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
 
         self.device = torch.device(device)
         self.sr = SceneRays(device=str(self.device), terrain=make_nabla_terrain(), cell=1.0)
@@ -329,18 +331,35 @@ class DualCamTrackerAC(nn.Module):
         nn.init.orthogonal_(self.critic[-1].weight, gain=0.1)
         nn.init.zeros_(self.critic[-1].bias)
 
+    use_bf16 = False
+
     def encode_down(self, down_stack: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.down_enc(down_stack)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            z, scan = self.down_enc(down_stack)
+        return z.float(), scan.float()
 
     def act_with_latent(self, vec_obs: torch.Tensor, z_down: torch.Tensor) -> torch.Tensor:
-        return self.actor(torch.cat([self.vec_norm(vec_obs), z_down], dim=-1))
+        x = torch.cat([self.vec_norm(vec_obs), z_down], dim=-1)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            return self.actor(x).float()
 
     def act(self, vec_obs: torch.Tensor, down_stack: torch.Tensor) -> torch.Tensor:
-        z_down, _ = self.down_enc(down_stack)
+        z_down, _ = self.encode_down(down_stack)
         return self.act_with_latent(vec_obs, z_down)
 
     def value(self, cobs: torch.Tensor) -> torch.Tensor:
-        return self.critic(self.critic_norm(cobs)).squeeze(-1)
+        x = self.critic_norm(cobs)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            return self.critic(x).squeeze(-1).float()
+
+
+def configure_arx_networks(ac, ac_ema, planner, cfg):
+    """Compile in place so state_dict, EMA and optimizer parameter identities stay unchanged."""
+    ac.use_bf16 = ac_ema.use_bf16 = planner.use_bf16 = cfg.use_bf16
+    if cfg.use_compile:
+        # The outer rollout owns graph capture. Keep Inductor's graph trees off.
+        for module in (ac.down_enc, ac.actor, ac.critic, ac_ema.down_enc, ac_ema.actor, planner):
+            module.compile(dynamic=False, options={"triton.cudagraphs": False})
 
 
 class DualCamAttentionContactPlanner(nn.Module):
@@ -426,7 +445,14 @@ class DualCamAttentionContactPlanner(nn.Module):
             nn.Linear(256, OBJ_STATE_DIM),
         )
 
-    def forward(
+    use_bf16 = True
+
+    def forward(self, proprio, task_goal, fwd_stack, fwd_pts, down_stack, down_pts):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16 and proprio.is_cuda):
+            out = self._predict(proprio, task_goal, fwd_stack, fwd_pts, down_stack, down_pts)
+        return {k: v.float() for k, v in out.items()}
+
+    def _predict(
         self,
         proprio: torch.Tensor,
         task_goal: torch.Tensor,
@@ -504,7 +530,7 @@ class DualCamAttentionContactPlanner(nn.Module):
 def compute_dualcam_planner_loss(
     out: dict[str, torch.Tensor],
     tgt_pos_b, tgt_valid, tgt_active, tgt_dt, tgt_grip, tgt_obj_state,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     v = tgt_valid.float()
     v_cnt = v.sum().clamp(min=1.0)
     pts = out["pts_348"]
@@ -520,11 +546,11 @@ def compute_dualcam_planner_loss(
     loss_obj = F.smooth_l1_loss(out["pred_obj_state"], tgt_obj_state, beta=0.10)
     loss = 0.20 * loss_aff + 15.0 * loss_pos + 1.0 * loss_act + 1.0 * loss_val + 1.0 * loss_dt + 3.0 * loss_grip + 5.0 * loss_obj
     return loss, {
-        "loss": float(loss.item()),
-        "pos_cm": float(((pos_err * v).sum() / v_cnt).item() * 100.0),
-        "act_acc": float((((out["active_logit"] > 0) == (tgt_active > 0.5)).float().mean().item()) * 100.0),
-        "grip_mm": float((out["grip_cmd"] - tgt_grip).abs().mean().item() * 1000.0),
-        "obj_l1": float((out["pred_obj_state"] - tgt_obj_state).abs().mean().item()),
+        "loss": loss.detach(),
+        "pos_cm": (pos_err.detach() * v).sum() / v_cnt * 100.0,
+        "act_acc": ((out["active_logit"] > 0) == (tgt_active > 0.5)).float().mean() * 100.0,
+        "grip_mm": (out["grip_cmd"].detach() - tgt_grip).abs().mean() * 1000.0,
+        "obj_l1": (out["pred_obj_state"].detach() - tgt_obj_state).abs().mean(),
     }
 
 
@@ -630,7 +656,7 @@ def assemble_dualcam_obs(
         qpos, frame_idx, noise_scale=noise_scale
     )
 
-    need_fwd = render_forward or (planner is not None and (eta_obs > 0.0 or use_planner_mask is not None))
+    need_fwd = render_forward or (planner is not None and (use_planner_mask is not None or eta_obs > 0.0))
     if need_fwd:
         d_dn, p_dn, d_fw, p_fw = cam.render_both(qpos.detach(), noise_scale=noise_scale)
         fwd_stack = torch.stack([d_fw, fwd_hist[:, DEPTH_HIST_TAPS[1]], fwd_hist[:, DEPTH_HIST_TAPS[2]]], dim=1)
@@ -643,8 +669,8 @@ def assemble_dualcam_obs(
     cond_in, obj_in = ref_cond, obj_obs_gt
     plan_pos_w = None
     plan_valid = None
-    if planner is not None and (eta_obs > 0.0 or use_planner_mask is not None):
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=qpos.is_cuda):
+    if planner is not None and (use_planner_mask is not None or eta_obs > 0.0):
+        with torch.no_grad():
             p_out = planner(p_flat.detach(), task_goal.detach(), fwd_stack, p_fw, down_stack, p_dn)
             plan_cond, pred_obj_obs = planner.pack_outputs(p_out, obj_goal.detach())
         plan_cond = plan_cond.float()
@@ -725,6 +751,10 @@ class DualCamConfig:
     run_name: str = "arx_dualcam_s1s2_v1"
     log_root: str = "logs/instinct_rl/g1AcpArxDualCamV1"
     arch: str = "sm_86"
+    islands: bool = True
+    use_compile: bool = True
+    use_cuda_graph: bool = True
+    use_bf16: bool = True
     stage: int = 1
     auto_stage2: bool = True
     load_stage1: str = ""
@@ -899,14 +929,15 @@ def evaluate_real_mujoco_dualcam(
 
 
 def run_dualcam_training(cfg: DualCamConfig) -> None:
-    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
     from nablaengine import torch_ffi
+
+    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     device = torch.device("cuda")
 
-    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True)
+    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True, islands=cfg.islands)
     info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
     torch_ffi.set_terrain(make_nabla_terrain(), device="cuda")
 
@@ -922,8 +953,20 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         p.requires_grad_(False)
 
     planner = DualCamAttentionContactPlanner().to(device)
-    opt_planner = torch.optim.AdamW(planner.parameters(), lr=cfg.planner_lr, weight_decay=1e-4)
-    scaler = torch.amp.GradScaler("cuda", enabled=True)
+    configure_arx_networks(ac, ac_ema, planner, cfg)
+    opt_planner = torch.optim.AdamW(planner.parameters(), lr=cfg.planner_lr, weight_decay=1e-4, fused=True)
+
+    def update_planner(plan_buf):
+        # One complete minibatch per AdamW step, with FP32 targets, loss and optimizer state.
+        pr, tg, fs, fp, dsk, dp, *targets = plan_buf.sample(cfg.planner_batch)
+        out = planner(pr, tg, fs, fp, dsk, dp)
+        loss, metrics = compute_dualcam_planner_loss(out, *targets)
+        opt_planner.zero_grad(set_to_none=True)
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(planner.parameters(), 1.0)
+        if torch.isfinite(norm):
+            opt_planner.step()
+        return metrics
 
     if cfg.load_stage1:
         ck = torch.load(cfg.load_stage1, map_location=device, weights_only=False)
@@ -1034,8 +1077,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
         # Actor optimizer includes BOTH Camera 1 encoder (down_enc) AND actor MLP!
         actor_params = list(ac.down_enc.parameters()) + list(ac.actor.parameters())
-        opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr * (0.5 if phase_stage == 2 else 1.0))
-        opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr)
+        opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr * (0.5 if phase_stage == 2 else 1.0), fused=True)
+        opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr, fused=True)
         best_pct = -1.0
         best_path = log_dir / f"best_stage{phase_stage}.pt"
 
@@ -1045,7 +1088,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             plan_buf = DualCamPlannerBuffer(capacity=cfg.planner_buffer_cap, device=device)
             buf_ptr = 0
             buf_len = 0
-            print(f"\n========== STAGE 2: PRE-TRAINING DUAL-CAMERA (60x80 FWD + 24x32 DOWN) PLANNER ==========", flush=True)
+            print("\n========== STAGE 2: PRE-TRAINING DUAL-CAMERA (60x80 FWD + 24x32 DOWN) PLANNER ==========", flush=True)
             reset_envs(torch.arange(N, device=device), with_fwd=True)
             with torch.no_grad():
                 for _ in range(cfg.s2_pretrain_collect_steps):
@@ -1092,16 +1135,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             planner.train()
             t_p0 = time.time()
             for ps in range(1, cfg.s2_pretrain_steps + 1):
-                pr, tg, fs, fp, dsk, dp, tpos, tval, tact, tdt, tgrp, tobj = plan_buf.sample(cfg.planner_batch)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    out_p = planner(pr, tg, fs, fp, dsk, dp)
-                    loss_pl, pmet = compute_dualcam_planner_loss(out_p, tpos, tval, tact, tdt, tgrp, tobj)
-                opt_planner.zero_grad(set_to_none=True)
-                scaler.scale(loss_pl).backward()
-                scaler.unscale_(opt_planner)
-                torch.nn.utils.clip_grad_norm_(planner.parameters(), 1.0)
-                scaler.step(opt_planner)
-                scaler.update()
+                pmet = update_planner(plan_buf)
                 if ps % 200 == 0 or ps == 1:
                     print(
                         f"[DUALCAM-PLANNER PRETRAIN] step={ps:4d}/{cfg.s2_pretrain_steps} ({time.time()-t_p0:.1f}s) | "
@@ -1126,12 +1160,116 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 return floor
             return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it_now / total_iters))
 
+        B, HZ = cfg.bptt_batch, cfg.horizon
+        active_planner = planner if phase_stage == 2 else None
+
+        def imagine(batch):
+            q_b, v_b, lk_b = batch["q"], batch["v"], batch["locked"]
+            hist_b, dhist_b, fhist_b = batch["hist"], batch["down"], batch.get("forward")
+            a_prev_b, a_prev2_b = batch["prev"], batch["prev2"]
+            f_b, clip_end_b = batch["frame"], batch["end"]
+            pw_b, fric_b, bias_b = batch["params"], batch["friction"], batch["bias"]
+            w_b = torch.zeros_like(v_b)
+            use_plan_b = batch.get("plan")
+            bv_prev_b = None
+            delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
+            vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
+            met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
+                       "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
+            cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0}
+
+            for t in range(HZ):
+                vec_t, dstack_t, cobs_t, pack_t = assemble_dualcam_obs(
+                    helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
+                    noise_scale=cfg.obs_noise_scale, planner=active_planner,
+                    fwd_hist=fhist_b, use_planner_mask=use_plan_b,
+                )
+                dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
+                if fhist_b is not None and pack_t["d_fw"] is not None:
+                    fhist_b = torch.cat([fhist_b[:, 1:], pack_t["d_fw"].unsqueeze(1)], dim=1)
+
+                with torch.no_grad():
+                    z_dn_t, _ = ac.encode_down(dstack_t)
+                a_pi_t = ac.act_with_latent(vec_t, z_dn_t)
+                a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t) if cfg.imagine_action_noise > 0 else a_pi_t
+                a_t = a_exec_t + delta[t]
+
+                vec_list.append(vec_t.detach())
+                dstack_list.append(dstack_t.detach().half())
+                scan_list.append(pack_t["scan_gt"])
+                cobs_list.append(cobs_t.detach())
+                a_pi_list.append(a_pi_t.detach())
+
+                with torch.no_grad():
+                    lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b)
+                pw_step = pw_b.clone()
+                pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
+                pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
+
+                u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
+                q_b, v_b, w_b = torch_ffi.step(
+                    q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
+                )
+                f_next = torch.minimum(f_b + 1, clip_end_b)
+                rew_t, dsoft_t, _, met_t = helper.compute_reward_and_done(
+                    q_b, v_b, lk_b, a_t, a_prev_b, f_next,
+                    term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
+                    a_prev2=a_prev2_b, bv_prev=bv_prev_b,
+                    planned_targets_w=pack_t["plan_pos_w"], planned_mask=pack_t["plan_valid"],
+                    eta_rew=batch.get("eta", 0.0),
+                    action_scale=cfg.action_scale,
+                )
+                bv_prev_b = met_t["bv_live"]
+                rew_list.append(rew_t)
+                dsoft_list.append(dsoft_t)
+                a_prev2_b = a_prev_b
+                a_prev_b = a_t
+                hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
+                f_b = f_next
+
+                with torch.no_grad():
+                    for key in ("r_robot", "r_obj", "r_grip", "da_rms", "e_pelvis_mm"):
+                        met_acc[key] += met_t[key].mean()
+                    for kind in cnt_acc:
+                        mask = met_t["m_" + kind]
+                        cnt_acc[kind] += mask.sum()
+                        keys = ("e_door_deg", "e_handle_deg") if kind == "door" else (f"e_{kind}_cm",)
+                        for key in keys:
+                            met_acc[key] += (met_t[key] * mask).sum()
+
+            _, _, cobs_H, _ = assemble_dualcam_obs(
+                helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
+                noise_scale=0.0, planner=active_planner, fwd_hist=fhist_b,
+                use_planner_mask=use_plan_b,
+            )
+            r_mat = torch.stack(rew_list, dim=0)
+            d_mat = torch.stack(dsoft_list, dim=0)
+            # cumprod backward synchronizes with the host to check for zeros.
+            alive = torch.stack(list(itertools.accumulate((1.0 - d_mat).unbind(), torch.mul)))
+            c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
+            cT = alive[-1]
+            disc = (cfg.gamma ** torch.arange(HZ, device=device, dtype=torch.float32)).unsqueeze(-1)
+            v_H = _value_bound(ac.value(cobs_H))
+            J = (disc * c_t * r_mat).sum(dim=0) + (cfg.gamma ** HZ) * cT * v_H
+            loss = -J.mean()
+
+            grad_a = torch.autograd.grad(loss, delta)[0]
+            return {
+                "grad": grad_a, "J": J.detach(), "survival": cT.detach(), "alive": c_t.detach(),
+                "reward": r_mat.detach(), "done": d_mat.detach(), "metrics": met_acc,
+                "vec": torch.stack(vec_list), "depth": torch.stack(dstack_list),
+                "scan": torch.stack(scan_list).detach(), "actions": torch.stack(a_pi_list),
+                "critic": torch.stack([*cobs_list, cobs_H.detach()]),
+                "counts": cnt_acc,
+            }
+
+        rollout = CapturedUpdate(imagine) if cfg.use_cuda_graph else imagine
+
         for it in range(1, total_iters + 1):
             if phase_stage == 1:
                 eta_obs = 0.0
             else:
                 eta_obs = min(1.0, cfg.s2_eta_start + (1.0 - cfg.s2_eta_start) * float(it) / max(1.0, float(cfg.s2_eta_warmup_iters)))
-            active_planner = planner if phase_stage == 2 else None
 
             # 1. Collection
             with torch.no_grad():
@@ -1211,138 +1349,36 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             if phase_stage == 2 and plan_buf is not None and plan_buf.size >= cfg.planner_batch:
                 planner.train()
                 for _ in range(cfg.planner_updates_per_iter):
-                    pr, tg, fs, fp, dsk, dp, tpos, tval, tact, tdt, tgrp, tobj = plan_buf.sample(cfg.planner_batch)
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        out_p = planner(pr, tg, fs, fp, dsk, dp)
-                        loss_pl, pmet = compute_dualcam_planner_loss(out_p, tpos, tval, tact, tdt, tgrp, tobj)
-                    opt_planner.zero_grad(set_to_none=True)
-                    scaler.scale(loss_pl).backward()
-                    scaler.unscale_(opt_planner)
-                    torch.nn.utils.clip_grad_norm_(planner.parameters(), 1.0)
-                    scaler.step(opt_planner)
-                    scaler.update()
+                    pmet = update_planner(plan_buf)
                 planner.eval()
 
             # 3. Official NablaMimic Closed-Loop PODS BPTT
-            B = cfg.bptt_batch
-            HZ = cfg.horizon
             s_t = torch.randint(0, buf_len, (B,), device=device)
             s_e = torch.randint(0, N, (B,), device=device)
-            q_b = buf_q[s_t, s_e].clone()
-            v_b = buf_v[s_t, s_e].clone()
-            w_b = torch.zeros_like(v_b)
-            lk_b = buf_lk[s_t, s_e].clone()
-            hist_b = buf_hist[s_t, s_e].clone()
-            dhist_b = buf_dhist[s_t, s_e].float().clone()
-            fhist_b = buf_fhist[s_t, s_e].float().clone() if (phase_stage == 2 and buf_fhist is not None) else None
-            a_prev_b = buf_ap[s_t, s_e].clone()
-            a_prev2_b = buf_ap2[s_t, s_e].clone()
-            bv_prev_b = None
-            f_b = buf_f[s_t, s_e].clone()
-            pw_b = buf_pw[s_t, s_e].clone()
-            fric_b = buf_fr[s_t, s_e].clone()
-            bias_b = buf_bs[s_t, s_e].clone()
-            cid_b = ds.frame_clip_id[f_b]
-            clip_end_b = ds.clip_starts[cid_b] + ds.clip_lengths[cid_b] - 1
-            use_plan_b = (torch.rand((B,), device=device) < eta_obs) if phase_stage == 2 else None
+            frames = buf_f[s_t, s_e]
+            cid = ds.frame_clip_id[frames]
+            batch = {
+                "q": buf_q[s_t, s_e], "v": buf_v[s_t, s_e], "locked": buf_lk[s_t, s_e],
+                "hist": buf_hist[s_t, s_e], "down": buf_dhist[s_t, s_e].float(),
+                "prev": buf_ap[s_t, s_e], "prev2": buf_ap2[s_t, s_e],
+                "frame": frames, "end": ds.clip_starts[cid] + ds.clip_lengths[cid] - 1,
+                "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e],
+            }
+            if phase_stage == 2:
+                # Both the policy mask and reward curriculum must change after graph capture.
+                batch["forward"] = buf_fhist[s_t, s_e].float()
+                batch["plan"] = torch.rand((B,), device=device) < eta_obs
+                batch["eta"] = torch.full((), eta_obs, device=device)
 
-            for p_ in ac.parameters():
-                p_.requires_grad_(False)
-            delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
-            vec_list, dstack_list, scan_gt_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
-            met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
-                       "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
-            cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0}
-
-            for t in range(HZ):
-                vec_t, dstack_t, cobs_t, pack_t = assemble_dualcam_obs(
-                    helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
-                    noise_scale=cfg.obs_noise_scale, planner=active_planner,
-                    fwd_hist=fhist_b, eta_obs=eta_obs, use_planner_mask=use_plan_b,
-                )
-                dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
-                if fhist_b is not None and pack_t["d_fw"] is not None:
-                    fhist_b = torch.cat([fhist_b[:, 1:], pack_t["d_fw"].unsqueeze(1)], dim=1)
-
-                with torch.no_grad():
-                    z_dn_t, _ = ac.encode_down(dstack_t)
-                a_pi_t = ac.act_with_latent(vec_t, z_dn_t)
-                a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t) if cfg.imagine_action_noise > 0 else a_pi_t
-                a_t = a_exec_t + delta[t]
-
-                vec_list.append(vec_t.detach())
-                dstack_list.append(dstack_t.detach().half())
-                scan_gt_list.append(pack_t["scan_gt"])
-                cobs_list.append(cobs_t.detach())
-                a_pi_list.append(a_pi_t.detach())
-
-                with torch.no_grad():
-                    lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b)
-                pw_step = pw_b.clone()
-                pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
-                pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
-
-                u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
-                q_b, v_b, w_b = torch_ffi.step(
-                    q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
-                )
-                f_next = torch.minimum(f_b + 1, clip_end_b)
-                rew_t, dsoft_t, _, met_t = helper.compute_reward_and_done(
-                    q_b, v_b, lk_b, a_t, a_prev_b, f_next,
-                    term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
-                    a_prev2=a_prev2_b, bv_prev=bv_prev_b,
-                    planned_targets_w=pack_t["plan_pos_w"], planned_mask=pack_t["plan_valid"],
-                    eta_rew=eta_obs if phase_stage == 2 else 0.0,
-                    action_scale=cfg.action_scale,
-                )
-                bv_prev_b = met_t["bv_live"]
-                rew_list.append(rew_t)
-                dsoft_list.append(dsoft_t)
-                a_prev2_b = a_prev_b
-                a_prev_b = a_t
-                hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
-                f_b = f_next
-
-                with torch.no_grad():
-                    met_acc["r_robot"] += float(met_t["r_robot"].mean().item())
-                    met_acc["r_obj"] += float(met_t["r_obj"].mean().item())
-                    met_acc["r_grip"] += float(met_t["r_grip"].mean().item())
-                    met_acc["da_rms"] += float(met_t["da_rms"].mean().item())
-                    met_acc["e_pelvis_mm"] += float(met_t["e_pelvis_mm"].mean().item())
-                    if met_t["m_blk"].sum() > 0:
-                        met_acc["e_blk_cm"] += float((met_t["e_blk_cm"] * met_t["m_blk"]).sum().item())
-                        cnt_acc["blk"] += float(met_t["m_blk"].sum().item())
-                    if met_t["m_brg"].sum() > 0:
-                        met_acc["e_brg_cm"] += float((met_t["e_brg_cm"] * met_t["m_brg"]).sum().item())
-                        cnt_acc["brg"] += float(met_t["m_brg"].sum().item())
-                    if met_t["m_door"].sum() > 0:
-                        met_acc["e_door_deg"] += float((met_t["e_door_deg"] * met_t["m_door"]).sum().item())
-                        met_acc["e_handle_deg"] += float((met_t["e_handle_deg"] * met_t["m_door"]).sum().item())
-                        cnt_acc["door"] += float(met_t["m_door"].sum().item())
-
-            _, _, cobs_H, _ = assemble_dualcam_obs(
-                helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
-                noise_scale=0.0, planner=active_planner, fwd_hist=fhist_b,
-                eta_obs=eta_obs, use_planner_mask=use_plan_b,
-            )
-            r_mat = torch.stack(rew_list, dim=0)
-            d_mat = torch.stack(dsoft_list, dim=0)
-            alive = torch.cumprod(1.0 - d_mat, dim=0)
-            c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
-            cT = alive[-1]
-            disc = (cfg.gamma ** torch.arange(HZ, device=device, dtype=torch.float32)).unsqueeze(-1)
-            v_H = _value_bound(ac.value(cobs_H))
-            J = (disc * c_t * r_mat).sum(dim=0) + (cfg.gamma ** HZ) * cT * v_H
-            loss = -J.mean()
-
-            grad_a = torch.autograd.grad(loss, delta, retain_graph=False)[0]
-            for p_ in ac.parameters():
-                p_.requires_grad_(True)
-
-            vec_all = torch.stack(vec_list, dim=0)
-            dstack_all = torch.stack(dstack_list, dim=0)
-            scan_gt_all = torch.stack(scan_gt_list, dim=0)
-            a_pi_all = torch.stack(a_pi_list, dim=0)
+            ac.requires_grad_(False)
+            try:
+                out = rollout(batch)
+            finally:
+                ac.requires_grad_(True)
+            grad_a, J, cT, c_t = out["grad"], out["J"], out["survival"], out["alive"]
+            r_mat, d_mat, met_acc = out["reward"], out["done"], out["metrics"]
+            vec_all, dstack_all, a_pi_all = out["vec"], out["depth"], out["actions"]
+            scan_gt_all, cnt_acc = out["scan"], out["counts"]
             step_rms = cfg.pods_step_rms * (0.65 if phase_stage == 2 else 1.0) * _cos(it, cfg.pods_step_floor)
             lr_now = cfg.pods_lr * (0.5 if phase_stage == 2 else 1.0) * _cos(it, 0.1)
             for pg in opt_pods.param_groups:
@@ -1377,7 +1413,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
             # Critic update
             with torch.no_grad():
-                cobs_seq = torch.cat([torch.stack(cobs_list, dim=0), cobs_H.detach().unsqueeze(0)], dim=0)
+                cobs_seq = out["critic"]
                 V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, CRITIC_OBS_DIM))).view(HZ + 1, B)
                 targets = lambda_return_targets(r_mat.detach(), d_mat.detach(), V_seq, cfg.gamma, cfg.lam).clamp(-cfg.v_max, cfg.v_max)
                 Xf = cobs_seq[:-1].reshape(-1, CRITIC_OBS_DIM)
@@ -1398,7 +1434,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     gn_v = torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), 1.0)
                     if torch.isfinite(gn_v):
                         opt_critic.step()
-                    v_loss_val = float(loss_v.item())
+                    v_loss_val = loss_v.detach()
 
             with torch.no_grad():
                 ema_tau = 1.0 if (phase_stage == 1 and it <= 50) else cfg.actor_ema
@@ -1515,10 +1551,16 @@ def main() -> None:
     p.add_argument("--save-interval", type=int, default=500)
     p.add_argument("--log-interval", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
+    for flag in ("islands", "use-compile", "use-cuda-graph", "use-bf16"):
+        p.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction, default=True)
     args = p.parse_args()
 
     cfg = DualCamConfig(
         dataset=args.dataset,
+        islands=args.islands,
+        use_compile=args.use_compile,
+        use_cuda_graph=args.use_cuda_graph,
+        use_bf16=args.use_bf16,
         run_name=args.run_name,
         log_root=args.log_root,
         stage=args.stage,

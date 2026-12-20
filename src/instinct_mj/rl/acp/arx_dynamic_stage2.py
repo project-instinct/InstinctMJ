@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -36,8 +35,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from instinct_mj.rl.acp.arx_dynamic_scene import (
     DOOR_RELOCK_RAD,
@@ -57,11 +56,18 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
 from instinct_mj.rl.acp.kinematics import ACPKinematics
 from instinct_mj.rl.acp.runner import lambda_return_targets
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
-from instinct_mj.rl.supermimic.rotations import mat_to_6d, mm, mv, quat_to_mat, rot_angle_sq, yaw_mat
+from instinct_mj.rl.supermimic.rotations import (
+    mat_to_6d,
+    mm,
+    mv,
+    quat_to_mat,
+    rot_angle_sq,
+    yaw_mat,
+)
 
 _NABLA_RUNTIME = "/home/duanxin/Xyk/Project-Instinct/nabla_runtime"
 if _NABLA_RUNTIME not in sys.path and Path(_NABLA_RUNTIME).exists():
-    sys.path.insert(0, _NABLA_RUNTIME)
+    sys.path.append(_NABLA_RUNTIME)  # Prefer an installed NablaEngine.
 
 ACT_ROBOT_DIM = 29
 ACT_GRIP_DIM = 2
@@ -157,7 +163,7 @@ class PlannerHeightMapGPU:
             & (wy.unsqueeze(-1) <= self.bmax[:, 1])
         )
         below = self.btop.view(1, 1, -1) <= (pelvis_pos[:, 2:3].unsqueeze(-1) + 0.9)
-        z_cand = torch.where(inside & below, self.btop.view(1, 1, -1), torch.tensor(-1.5, device=pelvis_pos.device))
+        z_cand = torch.where(inside & below, self.btop.view(1, 1, -1), -1.5)
         ground_z = z_cand.max(dim=-1).values
         dz = (ground_z - pelvis_pos[:, 2:3]).clamp(-1.5, 0.5)
         B = pelvis_pos.shape[0]
@@ -502,7 +508,6 @@ class GenericArxEnvHelper:
     def extract_generic_object_state(self, qpos: torch.Tensor, qvel: torch.Tensor, kind: torch.Tensor):
         """Compute differentiable generic object state (COM pos, rot, lin_vel, ang_vel, BOTH front & back handles)."""
         B = qpos.shape[0]
-        dev = qpos.device
 
         # Block (kind 0)
         p_blk = qpos[:, self.block_qadr : self.block_qadr + 3]
@@ -614,11 +619,9 @@ class GenericArxEnvHelper:
         """Build 46-D generic object observation + 16 live 3D object surface/handle tokens in pelvis yaw frame."""
         ds = self.ds
         B = qpos.shape[0]
-        dev = qpos.device
 
         p = qpos[:, 0:3]
         R = quat_to_mat(qpos[:, 3:7])
-        yaw = _heading(R)
         RyT = yaw_mat(R).transpose(-1, -2)
 
         kind = ds.frame_obj_kind[frame_idx]
@@ -846,7 +849,7 @@ class GenericArxEnvHelper:
         bv_prev: torch.Tensor | None = None,
         planned_targets_w: torch.Tensor | None = None,
         planned_mask: torch.Tensor | None = None,
-        eta_rew: float = 0.0,
+        eta_rew: float | torch.Tensor = 0.0,
         action_scale: float = 0.25,
     ):
         ds = self.ds
@@ -854,7 +857,7 @@ class GenericArxEnvHelper:
         v_ref = ds.qvel[frame_idx]
         kind = ds.frame_obj_kind[frame_idx]
 
-        p, R, v, w_b, q_j, qd_j, bp, bR, bv, bw = self.extract_robot_fk(qpos, qvel)
+        p, R, _v, _w_b, q_j, qd_j, bp, bR, bv, _bw = self.extract_robot_fk(qpos, qvel)
         p_ref = q_ref[:, 0:3]
         R_ref = quat_to_mat(q_ref[:, 3:7])
         q_j_ref = q_ref[:, self.robot_q_idx]
@@ -956,7 +959,7 @@ class GenericArxEnvHelper:
         else:
             r_contact_acc = torch.zeros_like(r_act_rate)
 
-        if planned_targets_w is not None and planned_mask is not None and eta_rew > 0.0:
+        if planned_targets_w is not None and planned_mask is not None and (isinstance(eta_rew, torch.Tensor) or eta_rew > 0.0):
             m9 = planned_mask * rf_now[:, :9].float()
             has_m9 = (m9.sum(-1) > 0.5).float()
             e_plan = (((bp - planned_targets_w) ** 2).sum(-1) * m9).sum(-1)
@@ -1244,8 +1247,9 @@ def evaluate_real_mujoco_generic(
 
 
 def run_training(cfg: Stage2Config) -> None:
-    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
     from nablaengine import torch_ffi
+
+    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -1371,7 +1375,7 @@ def run_training(cfg: Stage2Config) -> None:
 
         # If starting Stage 2: seed planner replay buffer by rolling out the Stage 1 tracker & pre-train planner!
         if phase_stage == 2:
-            print(f"\n========== STAGE 2: COLLECTING & PRE-TRAINING DYNAMIC ATTENTION PLANNER ==========", flush=True)
+            print("\n========== STAGE 2: COLLECTING & PRE-TRAINING DYNAMIC ATTENTION PLANNER ==========", flush=True)
             reset_envs(torch.arange(N, device=device))
             with torch.no_grad():
                 for step_c in range(60):

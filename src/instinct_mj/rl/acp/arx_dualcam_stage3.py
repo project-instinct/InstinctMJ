@@ -12,6 +12,7 @@ Zero reference trajectory at deployment:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import time
@@ -35,6 +36,7 @@ from instinct_mj.rl.acp.arx_dualcam_acp import (
     DualCamTrackerAC,
     DualDepthCameraGPU,
     assemble_dualcam_obs,
+    configure_arx_networks,
 )
 from instinct_mj.rl.acp.arx_dynamic_scene import (
     DOOR_RELOCK_RAD,
@@ -42,7 +44,6 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
     HANDLE_UNLOCK_RAD,
     LATCH_KP,
     LATCH_KV,
-    TILE_ORIGINS,
     ArxDynamicDataset,
     build_or_load_arx_dynamic_nabla,
     load_arx_dynamic_dataset,
@@ -59,6 +60,7 @@ from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     GenericArxEnvHelper,
     _heading,
 )
+from instinct_mj.rl.acp.optim import CapturedUpdate
 from instinct_mj.rl.acp.runner import lambda_return_targets
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
 from instinct_mj.rl.supermimic.rotations import mv, quat_to_mat, yaw_mat
@@ -119,6 +121,7 @@ def assemble_stage3_free_obs(
     goal_yaw: torch.Tensor,   # (B,)
     noise_scale: float = 0.0,
     lookahead: float = 0.75,
+    obj_goal: torch.Tensor | None = None,
 ):
     """Build 100% reference-free Dual-Camera obs `(vec_611, down_stack, critic_720, pack)` for Stage 3 Pure RL."""
     B = qpos.shape[0]
@@ -142,14 +145,16 @@ def assemble_stage3_free_obs(
     if noise_scale > 0.0:
         g_cmd = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.04 * noise_scale)
 
-    obj_goal = torch.tensor(FREE_OBJ_GOAL, dtype=torch.float32, device=dev).unsqueeze(0).expand(B, -1)
+    if obj_goal is None:
+        obj_goal = torch.tensor(FREE_OBJ_GOAL, dtype=torch.float32, device=dev)
+    obj_goal = obj_goal.expand(B, -1)
     task_goal = torch.cat([g_cmd, obj_goal], dim=-1)
 
     d_dn, p_dn, d_fw, p_fw = cam.render_both(qpos.detach(), noise_scale=noise_scale)
     down_stack = torch.stack([d_dn, down_hist[:, DEPTH_HIST_TAPS[1]], down_hist[:, DEPTH_HIST_TAPS[2]]], dim=1)
     fwd_stack = torch.stack([d_fw, fwd_hist[:, DEPTH_HIST_TAPS[1]], fwd_hist[:, DEPTH_HIST_TAPS[2]]], dim=1)
 
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=qpos.is_cuda):
+    with torch.no_grad():
         p_out = planner(p_flat.detach(), task_goal.detach(), fwd_stack, p_fw, down_stack, p_dn)
         plan_cond, pred_obj_obs = planner.pack_outputs(p_out, obj_goal.detach())
     plan_cond = plan_cond.float()
@@ -207,7 +212,7 @@ def compute_stage3_free_reward_and_done(
     soft_term_softness: float = 0.05,
 ):
     """Pure goal-directed RL reward for unlocking/opening the door and walking forward (ZERO reference motion!)."""
-    p, R, v, _, q_j, qd_j, bp, bR, bv, _ = helper.extract_robot_fk(qpos, qvel)
+    p, R, _v, _, q_j, qd_j, bp, bR, bv, _ = helper.extract_robot_fk(qpos, qvel)
     yaw = _heading(R)
     p_hdl, d_q, h_q = _extract_door_front_handle_w(helper, qpos)
 
@@ -322,6 +327,10 @@ class Stage3Config:
     run_name: str = "arx_dualcam_stage3_door_v1"
     log_root: str = "logs/instinct_rl/g1AcpArxDualCamS3V1"
     arch: str = "sm_86"
+    islands: bool = True
+    use_compile: bool = True
+    use_cuda_graph: bool = True
+    use_bf16: bool = True
     num_envs: int = 1024
     bptt_batch: int = 1024
     free_frac: float = 0.85          # 85% pure free-goal RL + 15% door-demo gait regularization
@@ -354,6 +363,12 @@ class Stage3Config:
     save_interval: int = 250
     log_interval: int = 25
     seed: int = 42
+
+
+def _opening_clips(ds: ArxDynamicDataset) -> list[int]:
+    """Use the two opening sequences in either ARX dataset, excluding closing demos."""
+    prefix = "push_right" if "push_right_729" in ds.clip_names else "open_go"
+    return [ds.clip_names.index(f"{task}_{seed}") for task in ("ajar_walk", prefix) for seed in (729, 2268)]
 
 
 @torch.no_grad()
@@ -391,8 +406,8 @@ def evaluate_real_mujoco_stage3_free(
     m2u_q = np.argsort(u2m_q)
     m2u_v = np.argsort(u2m_v)
 
-    # Standing base template from push_right_729 start frame
-    ref_cid = ds.clip_names.index("push_right_729")
+    # Same standing pose template as training.
+    ref_cid = _opening_clips(ds)[2]
     q_template = ds.qpos[int(ds.clip_starts[ref_cid].item())].cpu().numpy().copy()
 
     results = {}
@@ -494,7 +509,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
     np.random.seed(cfg.seed)
     device = torch.device("cuda")
 
-    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True)
+    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True, islands=cfg.islands)
     info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
     torch_ffi.set_terrain(make_nabla_terrain(), device="cuda")
 
@@ -505,6 +520,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
     ac = DualCamTrackerAC().to(device)
     ac_ema = DualCamTrackerAC().to(device)
     planner = DualCamAttentionContactPlanner().to(device)
+    configure_arx_networks(ac, ac_ema, planner, cfg)
 
     ck = torch.load(cfg.load_stage2, map_location=device, weights_only=False)
     state_key = "ac_ema" if ("ac_ema" in ck and "best_tag" not in ck) else "ac"
@@ -537,16 +553,14 @@ def run_stage3_training(cfg: Stage3Config) -> None:
         flush=True,
     )
 
-    # Door clip frame pools (4 forward door-opening clips: ajar_walk_729/2268, push_right_729/2268)
-    door_clip_names = ["ajar_walk_729", "ajar_walk_2268", "push_right_729", "push_right_2268"]
-    door_cids = [ds.clip_names.index(nm) for nm in door_clip_names]
+    door_cids = _opening_clips(ds)
     door_ref_frames = torch.cat(
         [torch.arange(int(ds.clip_starts[c]), int(ds.clip_starts[c] + ds.clip_lengths[c] - 20), device=device) for c in door_cids]
     )
     door_mid_frames = torch.cat(
         [torch.arange(int(ds.clip_starts[c]) + 15, int(ds.clip_starts[c] + min(220, int(ds.clip_lengths[c]) - 25)), device=device) for c in door_cids]
     )
-    q_stand_template = ds.qpos[int(ds.clip_starts[ds.clip_names.index("push_right_729")])].clone()
+    q_stand_template = ds.qpos[int(ds.clip_starts[door_cids[2]])].clone()
 
     com_words = int(info["com_words"])
     lay = info["com_layout"]
@@ -559,7 +573,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
     scale_vec[29:31] = 1.0
 
     N = cfg.num_envs
-    N_free = int(round(N * cfg.free_frac))
+    N_free = round(N * cfg.free_frac)
     is_free_env = torch.zeros((N,), dtype=torch.bool, device=device)
     is_free_env[:N_free] = True
 
@@ -699,8 +713,8 @@ def run_stage3_training(cfg: Stage3Config) -> None:
     buf_len = 0
 
     actor_params = list(ac.down_enc.parameters()) + list(ac.actor.parameters())
-    opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr)
-    opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr)
+    opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr, fused=True)
+    opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr, fused=True)
 
     def _value_bound(v: torch.Tensor) -> torch.Tensor:
         return cfg.v_max * torch.tanh(v / cfg.v_max)
@@ -710,7 +724,9 @@ def run_stage3_training(cfg: Stage3Config) -> None:
             return floor
         return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it_now / cfg.iters))
 
-    def _obs_mixed(q_in, v_in, lk_in, hist_in, dh_in, fh_in, f_in, gw_in, gy_in, free_mask, noise_scale: float):
+    free_goal = torch.tensor(FREE_OBJ_GOAL, dtype=torch.float32, device=device)
+
+    def _obs_mixed(q_in, v_in, lk_in, hist_in, dh_in, fh_in, f_in, gw_in, gy_in, num_free, noise_scale: float):
         """Assemble obs cleanly for a mixed batch of Free-Goal RL (85%) and Ref-Demo Reg (15%) envs."""
         B_m = q_in.shape[0]
         vec_out = torch.empty((B_m, TRACKER_VEC_DIM), dtype=torch.float32, device=device)
@@ -722,14 +738,13 @@ def run_stage3_training(cfg: Stage3Config) -> None:
         ppw_out = torch.zeros((B_m, 9, 3), dtype=torch.float32, device=device)
         pval_out = torch.zeros((B_m, 9), dtype=torch.float32, device=device)
 
-        f_idx_m = free_mask.nonzero(as_tuple=False).squeeze(-1)
-        r_idx_m = (~free_mask).nonzero(as_tuple=False).squeeze(-1)
-        if len(f_idx_m) > 0:
+        f_idx_m, r_idx_m = slice(None, num_free), slice(num_free, None)
+        if num_free:
             vf, dsf, cf, pf = assemble_stage3_free_obs(
                 helper, cam, planner,
                 q_in[f_idx_m], v_in[f_idx_m], lk_in[f_idx_m],
                 hist_in[f_idx_m], dh_in[f_idx_m], fh_in[f_idx_m],
-                gw_in[f_idx_m], gy_in[f_idx_m], noise_scale=noise_scale,
+                gw_in[f_idx_m], gy_in[f_idx_m], noise_scale=noise_scale, obj_goal=free_goal,
             )
             vec_out[f_idx_m] = vf
             ds_out[f_idx_m] = dsf
@@ -739,7 +754,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
             scan_out[f_idx_m] = pf["scan_gt"]
             ppw_out[f_idx_m] = pf["plan_pos_w"]
             pval_out[f_idx_m] = pf["plan_valid"]
-        if len(r_idx_m) > 0:
+        if num_free < B_m:
             vr, dsr, cr, pr = assemble_dualcam_obs(
                 helper, cam,
                 q_in[r_idx_m], v_in[r_idx_m], lk_in[r_idx_m],
@@ -774,6 +789,118 @@ def run_stage3_training(cfg: Stage3Config) -> None:
     free_passed_hist: list[float] = []
     free_unlk_hist: list[float] = []
 
+    B, HZ = cfg.bptt_batch, cfg.horizon
+    # Stratify by the collection mix. Both groups sample with replacement, but
+    # contiguous, fixed-size slices avoid host synchronization inside capture.
+    n_free = round(B * N_free / N)
+    f_idx_b, r_idx_b = slice(None, n_free), slice(n_free, None)
+
+    def imagine(batch, *, backward=True):
+        q_b, v_b, lk_b = batch["q"], batch["v"], batch["locked"]
+        hist_b, dhist_b, fhist_b = batch["hist"], batch["down"], batch.get("forward")
+        a_prev_b, a_prev2_b = batch["prev"], batch["prev2"]
+        f_b, clip_end_b = batch["frame"], batch["end"]
+        pw_b, fric_b, bias_b = batch["params"], batch["friction"], batch["bias"]
+        w_b = torch.zeros_like(v_b)
+        gw_b, gy_b = batch["goal"], batch["yaw"]
+        bv_prev_free = bv_prev_ref = None
+        delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=backward)
+        vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
+        met_acc = {"da_rms": 0.0, "door_deg": 0.0, "hdl_deg": 0.0, "unlocked": 0.0, "passed": 0.0, "p_x": 0.0}
+
+        for t in range(HZ):
+            vec_t, dstack_t, cobs_t, pack_t = _obs_mixed(
+                q_b, v_b, lk_b, hist_b, dhist_b, fhist_b, f_b, gw_b, gy_b, n_free, noise_scale=cfg.obs_noise_scale
+            )
+            dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
+            fhist_b = torch.cat([fhist_b[:, 1:], pack_t["d_fw"].unsqueeze(1)], dim=1)
+
+            with torch.no_grad():
+                z_dn_t, _ = ac.encode_down(dstack_t)
+            a_pi_t = ac.act_with_latent(vec_t, z_dn_t)
+            a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t) if cfg.imagine_action_noise > 0 else a_pi_t
+            a_t = a_exec_t + delta[t]
+
+            vec_list.append(vec_t.detach())
+            dstack_list.append(dstack_t.detach().half())
+            scan_list.append(pack_t["scan_gt"])
+            cobs_list.append(cobs_t.detach())
+            a_pi_list.append(a_pi_t.detach())
+
+            with torch.no_grad():
+                lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b)
+            pw_step = pw_b.clone()
+            pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
+            pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
+
+            prev_dist_b = torch.linalg.norm(gw_b[:, :2] - q_b[:, :2], dim=-1)
+            u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
+            q_b, v_b, w_b = torch_ffi.step(
+                q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
+            )
+            f_next = torch.minimum(f_b + 1, clip_end_b)
+
+            rew_t = torch.empty((B,), dtype=torch.float32, device=device)
+            dsoft_t = torch.empty((B,), dtype=torch.float32, device=device)
+            if n_free:
+                rf_t, df_t, _, mf_t = compute_stage3_free_reward_and_done(
+                    helper, q_b[f_idx_b], v_b[f_idx_b], lk_b[f_idx_b],
+                    a_t[f_idx_b], a_prev_b[f_idx_b], a_prev2_b[f_idx_b], bv_prev_free,
+                    prev_dist_b[f_idx_b], gw_b[f_idx_b], gy_b[f_idx_b],
+                    pack_t["plan_pos_w"][f_idx_b], pack_t["plan_valid"][f_idx_b],
+                    action_scale=cfg.action_scale, term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
+                )
+                rew_t[f_idx_b] = rf_t
+                dsoft_t[f_idx_b] = df_t
+                bv_prev_free = mf_t["bv_live"]
+                with torch.no_grad():
+                    for key in met_acc:
+                        met_acc[key] += mf_t[key].mean()
+            if n_free < B:
+                rr_t, dr_t, _, mr_t = helper.compute_reward_and_done(
+                    q_b[r_idx_b], v_b[r_idx_b], lk_b[r_idx_b],
+                    a_t[r_idx_b], a_prev_b[r_idx_b], f_next[r_idx_b],
+                    term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
+                    a_prev2=a_prev2_b[r_idx_b], bv_prev=bv_prev_ref,
+                    planned_targets_w=pack_t["plan_pos_w"][r_idx_b], planned_mask=pack_t["plan_valid"][r_idx_b],
+                    eta_rew=1.0, action_scale=cfg.action_scale,
+                )
+                rew_t[r_idx_b] = rr_t
+                dsoft_t[r_idx_b] = dr_t
+                bv_prev_ref = mr_t["bv_live"]
+
+            rew_list.append(rew_t)
+            dsoft_list.append(dsoft_t)
+            a_prev2_b = a_prev_b
+            a_prev_b = a_t
+            hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
+            f_b = f_next
+
+        _, _, cobs_H, _ = _obs_mixed(
+            q_b, v_b, lk_b, hist_b, dhist_b, fhist_b, f_b, gw_b, gy_b, n_free, noise_scale=0.0
+        )
+        r_mat = torch.stack(rew_list, dim=0)
+        d_mat = torch.stack(dsoft_list, dim=0)
+        # cumprod backward synchronizes with the host to check for zeros.
+        alive = torch.stack(list(itertools.accumulate((1.0 - d_mat).unbind(), torch.mul)))
+        c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
+        cT = alive[-1]
+        disc = (cfg.gamma ** torch.arange(HZ, device=device, dtype=torch.float32)).unsqueeze(-1)
+        v_H = _value_bound(ac.value(cobs_H))
+        J = (disc * c_t * r_mat).sum(dim=0) + (cfg.gamma ** HZ) * cT * v_H
+        loss = -J.mean()
+
+        grad_a = torch.autograd.grad(loss, delta)[0] if backward else None
+        return {
+            "grad": grad_a, "J": J.detach(), "survival": cT.detach(), "alive": c_t.detach(),
+            "reward": r_mat.detach(), "done": d_mat.detach(), "metrics": met_acc,
+            "vec": torch.stack(vec_list), "depth": torch.stack(dstack_list),
+            "scan": torch.stack(scan_list).detach(), "actions": torch.stack(a_pi_list),
+            "critic": torch.stack([*cobs_list, cobs_H.detach()]),
+        }
+
+    rollout = CapturedUpdate(imagine) if cfg.use_cuda_graph else imagine
+
     for it in range(1, cfg.iters + 1):
         # 1. Collection step
         with torch.no_grad():
@@ -795,7 +922,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
             buf_len = min(buf_len + 1, buf_cap)
 
             vec_c, dstack_c, cobs_c, pack_c = _obs_mixed(
-                q_env, v_env, lk_env, hist_env, dhist_env, fhist_env, frame_env, goal_w_env, goal_yaw_env, is_free_env,
+                q_env, v_env, lk_env, hist_env, dhist_env, fhist_env, frame_env, goal_w_env, goal_yaw_env, N_free,
                 noise_scale=cfg.obs_noise_scale,
             )
             ac.critic_norm.update(cobs_c)
@@ -817,7 +944,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
             # Check dones separately for free-goal envs vs ref-reg envs
             done = torch.zeros((N,), dtype=torch.bool, device=device)
             if N_free > 0:
-                _, _, f_fail, f_met = compute_stage3_free_reward_and_done(
+                _, _, f_fail, _f_met = compute_stage3_free_reward_and_done(
                     helper, q_env[:N_free], v_env[:N_free], lk_env[:N_free],
                     a_exec[:N_free], a_prev_env[:N_free], a_prev2_env[:N_free], None,
                     prev_dist_c[:N_free], goal_w_env[:N_free], goal_yaw_env[:N_free], None, None,
@@ -854,138 +981,33 @@ def run_stage3_training(cfg: Stage3Config) -> None:
                 reset_envs(done.nonzero(as_tuple=False).squeeze(-1))
 
         # 2. Differentiable Physics Closed-Loop PODS BPTT (85% Free-Goal RL + 15% Ref Reg)
-        B = cfg.bptt_batch
-        HZ = cfg.horizon
         s_t = torch.randint(0, buf_len, (B,), device=device)
-        s_e = torch.randint(0, N, (B,), device=device)
-        free_b = is_free_env[s_e]
-        q_b = buf_q[s_t, s_e].clone()
-        v_b = buf_v[s_t, s_e].clone()
-        w_b = torch.zeros_like(v_b)
-        lk_b = buf_lk[s_t, s_e].clone()
-        hist_b = buf_hist[s_t, s_e].clone()
-        dhist_b = buf_dhist[s_t, s_e].float().clone()
-        fhist_b = buf_fhist[s_t, s_e].float().clone()
-        a_prev_b = buf_ap[s_t, s_e].clone()
-        a_prev2_b = buf_ap2[s_t, s_e].clone()
-        bv_prev_free = None
-        bv_prev_ref = None
-        f_b = buf_f[s_t, s_e].clone()
-        gw_b = buf_gw[s_t, s_e].clone()
-        gy_b = buf_gy[s_t, s_e].clone()
-        pw_b = buf_pw[s_t, s_e].clone()
-        fric_b = buf_fr[s_t, s_e].clone()
-        bias_b = buf_bs[s_t, s_e].clone()
-        cid_b = ds.frame_clip_id[f_b]
-        clip_end_b = ds.clip_starts[cid_b] + ds.clip_lengths[cid_b] - 1
+        s_e = torch.cat([
+            torch.randint(0, max(1, N_free), (n_free,), device=device),
+            N_free + torch.randint(0, max(1, N - N_free), (B - n_free,), device=device),
+        ])
+        frames = buf_f[s_t, s_e]
+        cid = ds.frame_clip_id[frames]
+        batch = {
+            "q": buf_q[s_t, s_e], "v": buf_v[s_t, s_e], "locked": buf_lk[s_t, s_e],
+            "hist": buf_hist[s_t, s_e], "down": buf_dhist[s_t, s_e].float(),
+            "prev": buf_ap[s_t, s_e], "prev2": buf_ap2[s_t, s_e],
+            "frame": frames, "end": ds.clip_starts[cid] + ds.clip_lengths[cid] - 1,
+            "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e],
+            "forward": buf_fhist[s_t, s_e].float(), "goal": buf_gw[s_t, s_e], "yaw": buf_gy[s_t, s_e],
+        }
 
-        f_idx_b = free_b.nonzero(as_tuple=False).squeeze(-1)
-        r_idx_b = (~free_b).nonzero(as_tuple=False).squeeze(-1)
-
-        for p_ in ac.parameters():
-            p_.requires_grad_(False)
-        delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
-        vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
-        met_acc = {"da_rms": 0.0, "door_deg": 0.0, "hdl_deg": 0.0, "unlocked": 0.0, "passed": 0.0, "p_x": 0.0}
-
-        for t in range(HZ):
-            vec_t, dstack_t, cobs_t, pack_t = _obs_mixed(
-                q_b, v_b, lk_b, hist_b, dhist_b, fhist_b, f_b, gw_b, gy_b, free_b, noise_scale=cfg.obs_noise_scale
-            )
-            dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
-            fhist_b = torch.cat([fhist_b[:, 1:], pack_t["d_fw"].unsqueeze(1)], dim=1)
-
-            with torch.no_grad():
-                z_dn_t, _ = ac.encode_down(dstack_t)
-            a_pi_t = ac.act_with_latent(vec_t, z_dn_t)
-            a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t) if cfg.imagine_action_noise > 0 else a_pi_t
-            a_t = a_exec_t + delta[t]
-
-            vec_list.append(vec_t.detach())
-            dstack_list.append(dstack_t.detach().half())
-            scan_list.append(pack_t["scan_gt"])
-            cobs_list.append(cobs_t.detach())
-            a_pi_list.append(a_pi_t.detach())
-
-            with torch.no_grad():
-                lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b)
-            pw_step = pw_b.clone()
-            pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
-            pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
-
-            prev_dist_b = torch.linalg.norm(gw_b[:, :2] - q_b[:, :2], dim=-1)
-            u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
-            q_b, v_b, w_b = torch_ffi.step(
-                q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
-            )
-            f_next = torch.minimum(f_b + 1, clip_end_b)
-
-            rew_t = torch.empty((B,), dtype=torch.float32, device=device)
-            dsoft_t = torch.empty((B,), dtype=torch.float32, device=device)
-            if len(f_idx_b) > 0:
-                rf_t, df_t, _, mf_t = compute_stage3_free_reward_and_done(
-                    helper, q_b[f_idx_b], v_b[f_idx_b], lk_b[f_idx_b],
-                    a_t[f_idx_b], a_prev_b[f_idx_b], a_prev2_b[f_idx_b], bv_prev_free,
-                    prev_dist_b[f_idx_b], gw_b[f_idx_b], gy_b[f_idx_b],
-                    pack_t["plan_pos_w"][f_idx_b], pack_t["plan_valid"][f_idx_b],
-                    action_scale=cfg.action_scale, term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
-                )
-                rew_t[f_idx_b] = rf_t
-                dsoft_t[f_idx_b] = df_t
-                bv_prev_free = mf_t["bv_live"]
-                with torch.no_grad():
-                    met_acc["da_rms"] += float(mf_t["da_rms"].mean().item())
-                    met_acc["door_deg"] += float(mf_t["door_deg"].mean().item())
-                    met_acc["hdl_deg"] += float(mf_t["hdl_deg"].mean().item())
-                    met_acc["unlocked"] += float(mf_t["unlocked"].mean().item())
-                    met_acc["passed"] += float(mf_t["passed"].mean().item())
-                    met_acc["p_x"] += float(mf_t["p_x"].mean().item())
-            if len(r_idx_b) > 0:
-                rr_t, dr_t, _, mr_t = helper.compute_reward_and_done(
-                    q_b[r_idx_b], v_b[r_idx_b], lk_b[r_idx_b],
-                    a_t[r_idx_b], a_prev_b[r_idx_b], f_next[r_idx_b],
-                    term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
-                    a_prev2=a_prev2_b[r_idx_b], bv_prev=bv_prev_ref,
-                    planned_targets_w=pack_t["plan_pos_w"][r_idx_b], planned_mask=pack_t["plan_valid"][r_idx_b],
-                    eta_rew=1.0, action_scale=cfg.action_scale,
-                )
-                rew_t[r_idx_b] = rr_t
-                dsoft_t[r_idx_b] = dr_t
-                bv_prev_ref = mr_t["bv_live"]
-
-            rew_list.append(rew_t)
-            dsoft_list.append(dsoft_t)
-            a_prev2_b = a_prev_b
-            a_prev_b = a_t
-            hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
-            f_b = f_next
-
-        _, _, cobs_H, _ = _obs_mixed(
-            q_b, v_b, lk_b, hist_b, dhist_b, fhist_b, f_b, gw_b, gy_b, free_b, noise_scale=0.0
-        )
-        r_mat = torch.stack(rew_list, dim=0)
-        d_mat = torch.stack(dsoft_list, dim=0)
-        alive = torch.cumprod(1.0 - d_mat, dim=0)
-        c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
-        cT = alive[-1]
-        disc = (cfg.gamma ** torch.arange(HZ, device=device, dtype=torch.float32)).unsqueeze(-1)
-        v_H = _value_bound(ac.value(cobs_H))
-        J = (disc * c_t * r_mat).sum(dim=0) + (cfg.gamma ** HZ) * cT * v_H
-        loss = -J.mean()
-
-        if it > cfg.critic_warmup_steps:
-            grad_a = torch.autograd.grad(loss, delta, retain_graph=False)[0]
-        else:
-            grad_a = None
-        for p_ in ac.parameters():
-            p_.requires_grad_(True)
-
+        ac.requires_grad_(False)
+        try:
+            out = rollout(batch) if it > cfg.critic_warmup_steps else imagine(batch, backward=False)
+        finally:
+            ac.requires_grad_(True)
+        grad_a, J, cT, c_t = out["grad"], out["J"], out["survival"], out["alive"]
+        r_mat, d_mat, met_acc = out["reward"], out["done"], out["metrics"]
+        vec_all, dstack_all, a_pi_all = out["vec"], out["depth"], out["actions"]
+        scan_all = out["scan"]
         # Actor PODS update (after Critic warmup so terminal value gradients are calibrated!)
         if grad_a is not None:
-            vec_all = torch.stack(vec_list, dim=0)
-            dstack_all = torch.stack(dstack_list, dim=0)
-            scan_all = torch.stack(scan_list, dim=0)
-            a_pi_all = torch.stack(a_pi_list, dim=0)
             step_rms = cfg.pods_step_rms * _cos(it, cfg.pods_step_floor)
             lr_now = cfg.pods_lr * _cos(it, 0.15)
             for pg in opt_pods.param_groups:
@@ -1020,7 +1042,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
 
         # Critic update
         with torch.no_grad():
-            cobs_seq = torch.cat([torch.stack(cobs_list, dim=0), cobs_H.detach().unsqueeze(0)], dim=0)
+            cobs_seq = out["critic"]
             V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, CRITIC_OBS_DIM))).view(HZ + 1, B)
             targets = lambda_return_targets(r_mat.detach(), d_mat.detach(), V_seq, cfg.gamma, cfg.lam).clamp(-cfg.v_max, cfg.v_max)
             Xf = cobs_seq[:-1].reshape(-1, CRITIC_OBS_DIM)
@@ -1041,7 +1063,7 @@ def run_stage3_training(cfg: Stage3Config) -> None:
                 gn_v = torch.nn.utils.clip_grad_norm_(ac.critic.parameters(), 1.0)
                 if torch.isfinite(gn_v):
                     opt_critic.step()
-                v_loss_val = float(loss_v.item())
+                v_loss_val = loss_v.detach()
 
         if it > cfg.critic_warmup_steps:
             with torch.no_grad():
@@ -1144,10 +1166,16 @@ def main() -> None:
     p.add_argument("--save-interval", type=int, default=250)
     p.add_argument("--log-interval", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
+    for flag in ("islands", "use-compile", "use-cuda-graph", "use-bf16"):
+        p.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction, default=True)
     args = p.parse_args()
 
     cfg = Stage3Config(
         dataset=args.dataset,
+        islands=args.islands,
+        use_compile=args.use_compile,
+        use_cuda_graph=args.use_cuda_graph,
+        use_bf16=args.use_bf16,
         load_stage2=args.load_stage2,
         run_name=args.run_name,
         log_root=args.log_root,
