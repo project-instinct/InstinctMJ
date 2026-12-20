@@ -52,8 +52,23 @@ def check_latches(tr):
 def physics(tr):
     c, s = tr.course, tr.state
     q, v = s["q"].clone(), s["v"].clone()
-    assert (s["locked"][: tr.nfree] == c.has_handle).all()
-    assert (q[:, c.angles[1]] == 0).all()
+    free = q[: tr.nfree]
+    stage = scene.course_stage(free[:, 0], c.hinges)
+    counts = stage.bincount(minlength=4)
+    print("free starts", counts.tolist())
+    assert (counts - q.new_tensor(c.cfg.stage_fractions) * tr.nfree).abs().max() <= 1
+    assert torch.equal(s["locked"][: tr.nfree, 0], stage == 0)
+    assert s["locked"][: tr.nfree, 2].all()
+    assert (free[stage >= 1, c.angles[0]] == 1.5).all()
+    assert (free[stage < 3, c.angles[1]] == 0).all()
+    assert (free[stage == 3, c.angles[1]] == 1.5).all()
+    assert scene.bridge_ready(free[stage >= 2, c.plank]).all()
+    idx = scene.door_index(free[:, 0], c.hinges)
+    token = c.object_goal(free, idx, c.commands(free)[3])
+    assert torch.equal(token[:, 5] > 0, (stage == 0) | (stage == 3))
+    assert (token[stage == 1, 2] < 0).any()
+    assert torch.equal(token[stage == 2, :5], c.token[:5].expand(int(counts[2]), -1))
+    assert not s["passed"].any()
     assert not s["locked"][:, 1].any()
     ref = s["frame"][tr.nfree :]
     assert (c.ds.frame_obj_kind[ref] == 1).any()
@@ -64,17 +79,20 @@ def physics(tr):
         "/",
         len(ref),
     )
-    f = c.door_demo[torch.linspace(0, len(c.door_demo) - 1, 180, device="cuda").long()]
+    assert (c.ds.frame_obj_kind[ref] == 3).any()
     locked = s["locked"].clone()
     for i in range(3):
+        src = 0 if scene.DOOR_HAS_HANDLE[i] else 1
+        pool = c.door_demo[c.ds.frame_obj_kind[c.door_demo] == 2 + src]
+        f = pool[torch.linspace(0, len(pool) - 1, 180, device="cuda").long()]
         sl = slice(i * 180, (i + 1) * 180)
         q[sl] = c.ds.qpos[f]
         v[sl] = c.ds.qvel[f]
-        q[sl, 0] += scene.DOORS[i] - scene.DOORS[0]
+        q[sl, 0] += scene.DOORS[i] - scene.DOORS[src]
         q[sl, c.angles[0] :] = 0
         v[sl, c.vel[0] :] = 0
-        q[sl, c.angles[i]] = c.ds.qpos[f, c.angles[0]]
-        v[sl, c.vel[i]] = c.ds.qvel[f, c.vel[0]]
+        q[sl, c.angles[i]] = c.ds.qpos[f, c.angles[src]]
+        v[sl, c.vel[i]] = c.ds.qvel[f, c.vel[src]]
         if scene.DOOR_HAS_HANDLE[i]:
             h = scene.HANDLE_DOORS.index(i)
             q[sl, c.handles[h]] = c.ds.qpos[f, c.handles[0]]
@@ -91,6 +109,16 @@ def physics(tr):
     assert not scene.missed_bridge(edge[:-1], edge[1:], edge[1:, c.plank]).any()
     assert scene.missed_bridge(edge[:1], edge[-1:], edge[:1, c.plank]).item()
     assert (c.fall_ratio(edge) <= 1).all()
+    # Inspect the actual planner token during the recorded clockwise turn
+    # and after seating, before the robot has landed on the far bank.
+    token = c.object_goal(
+        edge, scene.door_index(edge[:, 0], c.hinges), c.commands(edge)[3]
+    )
+    assert token[240, 3] < 0
+    seated = scene.bridge_ready(edge[:, c.plank]) & (edge[:, 0] >= scene.GAP[0])
+    assert seated.any()
+    assert (token[seated, 3] == 0).all() and (token[seated, 4] == 1).all()
+    assert (token[seated, 2] < 0).all()
     # Compare gravity on the rack, on the sills and inside the gap. The
     # sideways plank fits through the gap and must not hit a phantom floor.
     q[-3:] = c.stand
@@ -366,11 +394,15 @@ def main():
     opt = parser.add_mutually_exclusive_group(required=True)
     opt.add_argument("--save-dense", type=Path)
     opt.add_argument("--compare", type=Path)
+    parser.add_argument("--load-stage2", default=Config.load_stage2)
     args = parser.parse_args()
     torch.manual_seed(123)
     tr = Trainer(
         Config(
-            use_compile=False, use_cuda_graph=False, islands=args.compare is not None
+            load_stage2=args.load_stage2,
+            use_compile=False,
+            use_cuda_graph=False,
+            islands=args.compare is not None,
         )
     )
     check_latches(tr)

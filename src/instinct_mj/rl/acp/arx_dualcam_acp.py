@@ -51,8 +51,8 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
     HANDLE_UNLOCK_RAD,
     LATCH_KP,
     LATCH_KV,
-    TILE_ORIGINS,
     ArxDynamicDataset,
+    arx_variant,
     build_or_load_arx_dynamic_nabla,
     load_arx_dynamic_dataset,
     make_eval_mj_model,
@@ -119,7 +119,7 @@ class DualDepthCameraGPU:
     def __init__(self, meta: dict, ds: ArxDynamicDataset, device: torch.device | str = "cuda"):
         if Path("/usr/local/cuda-12.6/bin").exists() and "/usr/local/cuda-12.6/bin" not in os.environ.get("PATH", ""):
             os.environ["PATH"] = "/usr/local/cuda-12.6/bin:" + os.environ.get("PATH", "")
-        from nablaengine.sensors.torch_rays import SceneRays
+        from nablaengine.sensors.torch_rays import BodyScene, SceneRays
 
         from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
 
@@ -136,89 +136,94 @@ class DualDepthCameraGPU:
         self.robot_q_idx = torch.tensor(meta["robot_q_idx"], dtype=torch.long, device=self.device)
         self.block_qadr = int(meta["block_qadr"])
         self.bridge_qadr = int(meta["bridge_qadr"])
-        self.door_qadr = int(meta["door_qadr"])
-        self.handle_qadr = int(meta["handle_qadr"])
 
         self.down_off_torso = torch.tensor(DOWN_CAM_OFFSET, dtype=torch.float32, device=self.device)
         self.fwd_off_torso = torch.tensor(FWD_CAM_OFFSET, dtype=torch.float32, device=self.device)
-        self.tile3_origin = torch.tensor(TILE_ORIGINS[3], dtype=torch.float32, device=self.device)
-        self.door_leaf_local = torch.tensor([0.0, -0.507, 1.05], dtype=torch.float32, device=self.device)
-        self.stem_local = torch.tensor([0.0, -0.9, 0.98], dtype=torch.float32, device=self.device)
-
         self.down_dirs = _make_pinhole_dirs(DOWN_H, DOWN_W, DOWN_FOVX_DEG, DOWN_FOVY_DEG, DOWN_PITCH_DEG, self.device)
         self.down_ray_off = torch.zeros((DOWN_H * DOWN_W, 3), dtype=torch.float32, device=self.device)
         self.fwd_dirs = _make_pinhole_dirs(FWD_H, FWD_W, FWD_FOVX_DEG, FWD_FOVY_DEG, FWD_PITCH_DEG, self.device)
         self.fwd_ray_off = torch.zeros((FWD_H * FWD_W, 3), dtype=torch.float32, device=self.device)
 
-        self.sz_wood = torch.tensor([0.26, 0.35, 0.11], dtype=torch.float32, device=self.device)
-        self.sz_plank = torch.tensor([0.27, 0.16, 0.026], dtype=torch.float32, device=self.device)
-        self.sz_leaf = torch.tensor([0.019, 0.507, 1.04], dtype=torch.float32, device=self.device)
-        self.sz_stem = torch.tensor([0.105, 0.019, 0.019], dtype=torch.float32, device=self.device)
-        self.sz_lever = torch.tensor([0.017, 0.085, 0.017], dtype=torch.float32, device=self.device)
+        # Use the compiled MJCF dimensions and local frames, including the
+        # three true handle capsules. Passive leaves have no lever child.
+        m = mujoco.MjModel.from_xml_path(meta["xml"])
+        self.bridge = m.body("bridge").id
+        self.block = None
+        self.doors, self.levers = [], {}
+        for b in range(1, m.nbody):
+            name = m.body(b).name
+            if name == "block":
+                self.block = b
+            elif name == "push_door" or name.startswith("door"):
+                self.doors.append(b)
+            elif name.startswith("handle"):
+                self.levers[self.doors.index(int(m.body_parentid[b]))] = b
+        ids = {self.bridge, *self.doors, *self.levers.values()}
+        if self.block is not None:
+            ids.add(self.block)
+        # pybind enum membership is asymmetric for NumPy integer scalars.
+        # Give BodyScene typed mjtGeom values for the capsule dispatch.
+        from types import SimpleNamespace
+
+        view = SimpleNamespace(
+            nbody=m.nbody,
+            geom_bodyid=m.geom_bodyid,
+            geom_size=m.geom_size,
+            geom_quat=m.geom_quat,
+            geom_pos=m.geom_pos,
+            geom_type=list(map(mujoco.mjtGeom, m.geom_type)),
+        )
+        self.dyn = BodyScene(
+            view, device=str(self.device), geom_ids=[i for i, b in enumerate(m.geom_bodyid) if b in ids]
+        )
+        self.hinges = torch.tensor(m.body_pos[self.doors, 0], dtype=torch.float32, device=self.device)
+
+        def addresses(bodies):
+            return torch.tensor([int(m.jnt_qposadr[m.body_jntadr[b]]) for b in bodies], device=self.device)
+
+        self.angles = addresses(self.doors)
+        self.handles = addresses(self.levers.values())
+
+    def slots(self, q):
+        pos = q.new_zeros(len(q), self.dyn.nbody, 3)
+        quat = q.new_zeros(len(q), self.dyn.nbody, 4)
+        a = self.bridge_qadr
+        pos[:, self.bridge] = q[:, a : a + 3]
+        quat[:, self.bridge] = q[:, a + 3 : a + 7]
+        if self.block is not None:
+            b = self.block_qadr
+            pos[:, self.block] = q[:, b : b + 3]
+            quat[:, self.block] = q[:, b + 3 : b + 7]
+        d = q[:, self.angles]
+        real = q[:, self.handles]
+        h = torch.zeros_like(d)
+        for k, j in enumerate(self.levers):
+            h[:, j] = real[:, k]
+        cd, sd, ch, sh = (
+            torch.cos(d / 2),
+            -torch.sin(d / 2),
+            torch.cos(h / 2),
+            -torch.sin(h / 2),
+        )
+        z = torch.zeros_like(d)
+        qd = torch.stack((cd, z, z, sd), -1)
+        qh = torch.stack((cd * ch, cd * sh, sd * sh, sd * ch), -1)
+        for j, door in enumerate(self.doors):
+            pos[:, door, 0] = self.hinges[j]
+            quat[:, door] = qd[:, j]
+        for j, handle in self.levers.items():
+            pos[:, handle, 0] = self.hinges[j] - 0.9 * torch.sin(d[:, j])
+            pos[:, handle, 1] = -0.9 * torch.cos(d[:, j])
+            pos[:, handle, 2] = 0.98
+            quat[:, handle] = qh[:, j]
+        return self.dyn.slots(pos, quat)
 
     @torch.no_grad()
-    def _torso_and_objs(self, qpos: torch.Tensor):
-        B = qpos.shape[0]
-        dev = qpos.device
-        p_pelv = qpos[:, 0:3]
-        R_pelv = quat_to_mat(qpos[:, 3:7])
-        q_j = qpos[:, self.robot_q_idx]
-        z_v = torch.zeros((B, 3), dtype=torch.float32, device=dev)
-        z_qd = torch.zeros_like(q_j)
-        bp, bR, _, _ = self.torso_kin.forward_all(p_pelv, R_pelv, z_v, z_v, q_j, z_qd)
-        p_torso, R_torso = bp[:, 0], bR[:, 0]
-
-        objs = torch.empty((B, 6, 15), dtype=torch.float32, device=dev)
-        objs[:, 0, 0:3] = qpos[:, self.block_qadr : self.block_qadr + 3]
-        objs[:, 0, 3:12] = quat_to_mat(qpos[:, self.block_qadr + 3 : self.block_qadr + 7]).reshape(B, 9)
-        objs[:, 0, 12:15] = self.sz_wood
-
-        objs[:, 1, 0:3] = qpos[:, self.bridge_qadr : self.bridge_qadr + 3]
-        objs[:, 1, 3:12] = quat_to_mat(qpos[:, self.bridge_qadr + 3 : self.bridge_qadr + 7]).reshape(B, 9)
-        objs[:, 1, 12:15] = self.sz_plank
-
-        d_q = qpos[:, self.door_qadr]
-        h_q = qpos[:, self.handle_qadr]
-        c, s = torch.cos(d_q), torch.sin(d_q)
-        z0, o1 = torch.zeros_like(c), torch.ones_like(c)
-        R_door = torch.stack(
-            [
-                torch.stack([c, s, z0], dim=-1),
-                torch.stack([-s, c, z0], dim=-1),
-                torch.stack([z0, z0, o1], dim=-1),
-            ],
-            dim=-2,
-        )
-        R_door_flat = R_door.reshape(B, 9)
-        t3 = self.tile3_origin.unsqueeze(0)
-        objs[:, 2, 0:3] = t3 + mv(R_door, self.door_leaf_local.unsqueeze(0).expand(B, -1))
-        objs[:, 2, 3:12] = R_door_flat
-        objs[:, 2, 12:15] = self.sz_leaf
-        objs[:, 3, 0:3] = t3 + mv(R_door, self.stem_local.unsqueeze(0).expand(B, -1))
-        objs[:, 3, 3:12] = R_door_flat
-        objs[:, 3, 12:15] = self.sz_stem
-
-        ch, sh = torch.cos(h_q), torch.sin(h_q)
-        R_hx = torch.stack(
-            [
-                torch.stack([o1, z0, z0], dim=-1),
-                torch.stack([z0, ch, sh], dim=-1),
-                torch.stack([z0, -sh, ch], dim=-1),
-            ],
-            dim=-2,
-        )
-        R_hdl_flat = mm(R_door, R_hx).reshape(B, 9)
-        hl_y = -0.9 + 0.085 * ch
-        hl_z = 0.98 - 0.085 * sh
-        hl_f = torch.stack([torch.full_like(c, 0.105), hl_y, hl_z], dim=-1)
-        hl_b = torch.stack([torch.full_like(c, -0.105), hl_y, hl_z], dim=-1)
-        objs[:, 4, 0:3] = t3 + mv(R_door, hl_f)
-        objs[:, 4, 3:12] = R_hdl_flat
-        objs[:, 4, 12:15] = self.sz_lever
-        objs[:, 5, 0:3] = t3 + mv(R_door, hl_b)
-        objs[:, 5, 3:12] = R_hdl_flat
-        objs[:, 5, 12:15] = self.sz_lever
-        return p_pelv, R_pelv, p_torso, R_torso, objs
+    def _torso_and_objs(self, q):
+        p, R, j = q[:, :3], quat_to_mat(q[:, 3:7]), q[:, self.robot_q_idx]
+        z = torch.zeros_like(p)
+        bp, br, _, _ = self.torso_kin.forward_all(p, R, z, z, j, torch.zeros_like(j))
+        return p, R, bp[:, 0], br[:, 0], self.slots(q)
 
     @torch.no_grad()
     def _cast_one(self, p_pelv, R_pelv, p_torso, R_torso, objs, off_torso, dirs, ray_off, H, W, noise_scale: float):
@@ -226,7 +231,7 @@ class DualDepthCameraGPU:
         cam_pos = (p_torso + mv(R_torso, off_torso.unsqueeze(0).expand(B, -1))).contiguous()
         cam_rot9 = R_torso.reshape(B, 9).contiguous()
         dist, _ = self.sr.cast(cam_pos, cam_rot9, ray_off, dirs, DEPTH_MAX, objects=objs)
-        dist = dist.clamp(DEPTH_MIN, DEPTH_MAX)
+        dist = torch.where(dist < 0, DEPTH_MAX, dist).clamp(DEPTH_MIN, DEPTH_MAX)
         if noise_scale > 0.0:
             sigma = (0.004 + 0.006 * (dist / DEPTH_MAX) ** 2) * noise_scale
             dist = (dist + torch.randn_like(dist) * sigma).clamp(DEPTH_MIN, DEPTH_MAX)
@@ -747,7 +752,7 @@ def assemble_dualcam_obs(
 
 @dataclass
 class DualCamConfig:
-    dataset: str = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts"
+    dataset: str = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts_stride"
     run_name: str = "arx_dualcam_s1s2_v1"
     log_root: str = "logs/instinct_rl/g1AcpArxDualCamV1"
     arch: str = "sm_86"
@@ -756,6 +761,7 @@ class DualCamConfig:
     use_cuda_graph: bool = True
     use_bf16: bool = True
     stage: int = 1
+    verify: bool = False
     auto_stage2: bool = True
     load_stage1: str = ""
     num_envs: int = 1024
@@ -831,8 +837,6 @@ def evaluate_real_mujoco_dualcam(
         nv_j = 6 if m_uni.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE else 1
         u2m_q[qa : qa + nq_j] = np.arange(mqa, mqa + nq_j)
         u2m_v[va : va + nv_j] = np.arange(mva, mva + nv_j)
-    m2u_q = np.argsort(u2m_q)
-    m2u_v = np.argsort(u2m_v)
 
     results = {}
     for cid in range(ds.num_clips):
@@ -880,7 +884,7 @@ def evaluate_real_mujoco_dualcam(
             d_v = float(d.qvel[m_j_vadr["door_hinge"]])
             if h_q > HANDLE_UNLOCK_RAD:
                 locked = False
-            elif (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
+            elif kind == 2 and (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
                 locked = True
             kp_l = LATCH_KP if locked else 0.0
             kv_l = LATCH_KV if locked else 0.0
@@ -892,8 +896,8 @@ def evaluate_real_mujoco_dualcam(
             for _ in range(4):
                 mujoco.mj_step(m, d)
 
-            q_t = torch.tensor(d.qpos[m2u_q], dtype=torch.float32, device=dev).unsqueeze(0)
-            v_t = torch.tensor(d.qvel[m2u_v], dtype=torch.float32, device=dev).unsqueeze(0)
+            q_t = torch.tensor(d.qpos[u2m_q], dtype=torch.float32, device=dev).unsqueeze(0)
+            v_t = torch.tensor(d.qvel[u2m_v], dtype=torch.float32, device=dev).unsqueeze(0)
             f_next = torch.tensor([s0 + step + 1], dtype=torch.long, device=dev)
             lk_t2 = torch.tensor([locked], dtype=torch.bool, device=dev)
             _, _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
@@ -919,7 +923,7 @@ def evaluate_real_mujoco_dualcam(
             "total": L - 1,
             "pelvis_mm": float(np.mean(pelvis_errs)) if pelvis_errs else 999.0,
             "obj_err": float(np.mean(obj_errs)) if obj_errs else 999.0,
-            "obj_unit": "deg" if kind == 2 else "cm",
+            "obj_unit": "deg" if kind >= 2 else "cm",
             "handle_deg": float(np.mean(handle_errs)) if handle_errs else 0.0,
         }
     ac.train()
@@ -937,8 +941,9 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     np.random.seed(cfg.seed)
     device = torch.device("cuda")
 
-    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True, islands=cfg.islands)
-    info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
+    meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True, islands=cfg.islands, dualcam=True)
+    with arx_variant():
+        info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
     torch_ffi.set_terrain(make_nabla_terrain(), device="cuda")
 
     ds = load_arx_dynamic_dataset(cfg.dataset, meta, device=device)
@@ -1112,7 +1117,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     a_pi = ac_ema.act(vec_c, dstack_c)
                     a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
                     u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
-                    lk_env = helper.update_latch(q_env, v_env, lk_env)
+                    lk_env = helper.update_latch(q_env, v_env, lk_env) & (ds.frame_obj_kind[frame_env] == 2)
                     pw_env[:, kp0 + latch_id] = torch.where(lk_env, LATCH_KP, 0.0)
                     pw_env[:, kv0 + latch_id] = torch.where(lk_env, LATCH_KV, 0.0)
                     q_env, v_env, w_env = torch_ffi.step(
@@ -1144,12 +1149,13 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                         flush=True,
                     )
 
-            res0 = evaluate_real_mujoco_dualcam(ac_ema, helper, cam, ds, meta, cfg.action_scale, planner=planner, eta_obs=1.0)
-            pct0 = float(np.mean([r["pct"] for r in res0.values()]))
-            print(f"=== S2 ZERO-SHOT DUAL-CAM AUTONOMOUS EVAL (eta=1.0 BEFORE annealing): {pct0:.1f}% ===", flush=True)
-            for cname, r in res0.items():
-                extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" else ""
-                print(f"  {cname:20s}: {r['pct']:5.1f}% ({r['steps']:4d}/{r['total']:4d}) | pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}", flush=True)
+            if cfg.eval_interval:
+                res0 = evaluate_real_mujoco_dualcam(ac_ema, helper, cam, ds, meta, cfg.action_scale, planner=planner, eta_obs=1.0)
+                pct0 = float(np.mean([r["pct"] for r in res0.values()]))
+                print(f"=== S2 ZERO-SHOT DUAL-CAM AUTONOMOUS EVAL (eta=1.0 BEFORE annealing): {pct0:.1f}% ===", flush=True)
+                for cname, r in res0.items():
+                    extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" and not cname.startswith("ajar_walk_") else ""
+                    print(f"  {cname:20s}: {r['pct']:5.1f}% ({r['steps']:4d}/{r['total']:4d}) | pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}", flush=True)
 
         ep_lens_hist: list[float] = []
         ep_fail_hist: list[float] = []
@@ -1176,7 +1182,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
             met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
                        "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
-            cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0}
+            cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0, "handle": 0.0}
 
             for t in range(HZ):
                 vec_t, dstack_t, cobs_t, pack_t = assemble_dualcam_obs(
@@ -1192,6 +1198,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     z_dn_t, _ = ac.encode_down(dstack_t)
                 a_pi_t = ac.act_with_latent(vec_t, z_dn_t)
                 a_exec_t = a_pi_t + cfg.imagine_action_noise * torch.randn_like(a_pi_t) if cfg.imagine_action_noise > 0 else a_pi_t
+                if cfg.verify and t == 0:
+                    noise = (a_exec_t - a_pi_t).detach()
                 a_t = a_exec_t + delta[t]
 
                 vec_list.append(vec_t.detach())
@@ -1201,7 +1209,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 a_pi_list.append(a_pi_t.detach())
 
                 with torch.no_grad():
-                    lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b)
+                    lk_b = helper.update_latch(q_b.detach(), v_b.detach(), lk_b) & (ds.frame_obj_kind[f_b] == 2)
                 pw_step = pw_b.clone()
                 pw_step[:, kp0 + latch_id] = torch.where(lk_b, LATCH_KP, 0.0)
                 pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
@@ -1233,9 +1241,9 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     for kind in cnt_acc:
                         mask = met_t["m_" + kind]
                         cnt_acc[kind] += mask.sum()
-                        keys = ("e_door_deg", "e_handle_deg") if kind == "door" else (f"e_{kind}_cm",)
-                        for key in keys:
-                            met_acc[key] += (met_t[key] * mask).sum()
+                        unit = "deg" if kind in ("door", "handle") else "cm"
+                        key = f"e_{kind}_{unit}"
+                        met_acc[key] += (met_t[key] * mask).sum()
 
             _, _, cobs_H, _ = assemble_dualcam_obs(
                 helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
@@ -1261,11 +1269,15 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 "scan": torch.stack(scan_list).detach(), "actions": torch.stack(a_pi_list),
                 "critic": torch.stack([*cobs_list, cobs_H.detach()]),
                 "counts": cnt_acc,
+                **({"noise": noise} if cfg.verify else {}),
             }
 
         rollout = CapturedUpdate(imagine) if cfg.use_cuda_graph else imagine
 
+        checked = False
+        timings = []
         for it in range(1, total_iters + 1):
+            start = time.perf_counter()
             if phase_stage == 1:
                 eta_obs = 0.0
             else:
@@ -1315,7 +1327,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 a_pi = ac.act(vec_c, dstack_c)
                 a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
                 u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
-                lk_env = helper.update_latch(q_env, v_env, lk_env)
+                lk_env = helper.update_latch(q_env, v_env, lk_env) & (ds.frame_obj_kind[frame_env] == 2)
                 pw_env[:, kp0 + latch_id] = torch.where(lk_env, LATCH_KP, 0.0)
                 pw_env[:, kv0 + latch_id] = torch.where(lk_env, LATCH_KV, 0.0)
                 q_env, v_env, w_env = torch_ffi.step(
@@ -1372,6 +1384,21 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
             ac.requires_grad_(False)
             try:
+                if cfg.verify and cfg.use_cuda_graph and rollout.graph is not None and not checked:
+                    state = torch.cuda.get_rng_state()
+                    eager = imagine(batch)
+                    torch.cuda.set_rng_state(state)
+                    graph = rollout(batch)
+                    error = (graph["grad"] - eager["grad"]).abs().max().item()
+                    assert error < 1e-5 and graph["grad"].norm() > 0, error
+                    keys = ("noise", "vec", "depth")
+                    before = [graph[k].clone() for k in keys]
+                    replay = rollout(batch)
+                    changes = [float((replay[k] - x).float().std()) for k, x in zip(keys, before, strict=True)]
+                    assert min(changes) > 0
+                    print("graph gradient max error", error, "noise deltas", changes, flush=True)
+                    del eager, before
+                    checked = True
                 out = rollout(batch)
             finally:
                 ac.requires_grad_(True)
@@ -1443,6 +1470,12 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 for bt, bs in zip(ac_ema.buffers(), ac.buffers()):
                     bt.copy_(bs)
 
+            if cfg.verify:
+                values = [x for x in out.values() if torch.is_tensor(x)]
+                values.extend([q_env, v_env, loss_v, gn, gn_v])
+                assert torch.stack([x.isfinite().all() for x in values]).all()
+                if it > 5:
+                    timings.append(time.perf_counter() - start)
             if it % cfg.log_interval == 0 or it == 1:
                 its = it / max(time.time() - t_start, 1e-3)
                 ep_l = float(np.mean(ep_lens_hist)) if ep_lens_hist else 0.0
@@ -1450,7 +1483,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 blk_cm = met_acc["e_blk_cm"] / max(cnt_acc["blk"], 1.0)
                 brg_cm = met_acc["e_brg_cm"] / max(cnt_acc["brg"], 1.0)
                 door_deg = met_acc["e_door_deg"] / max(cnt_acc["door"], 1.0)
-                hdl_deg = met_acc["e_handle_deg"] / max(cnt_acc["door"], 1.0)
+                hdl_deg = met_acc["e_handle_deg"] / max(cnt_acc["handle"], 1.0)
                 pstr = f" | eta={eta_obs:.2f} pl_pos={pmet['pos_cm']:.1f}cm pl_obj={pmet['obj_l1']:.3f}" if pmet else ""
                 print(
                     f"[DUAL-S{phase_stage}] it={it:5d}/{total_iters} ({its:.2f} it/s) | "
@@ -1476,7 +1509,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 )
                 print(f"[SAVE] {ck_p}", flush=True)
 
-            if it % cfg.eval_interval == 0 or it == total_iters:
+            if cfg.eval_interval and (it % cfg.eval_interval == 0 or it == total_iters):
                 eval_eta = 0.0 if phase_stage == 1 else 1.0
                 eval_pl = planner if phase_stage == 2 else None
                 res_raw = evaluate_real_mujoco_dualcam(ac, helper, cam, ds, meta, cfg.action_scale, planner=eval_pl, eta_obs=eval_eta)
@@ -1493,7 +1526,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     flush=True,
                 )
                 for cname, r in res.items():
-                    extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" else ""
+                    extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" and not cname.startswith("ajar_walk_") else ""
                     print(
                         f"  {cname:20s}: {r['pct']:5.1f}% ({r['steps']:4d}/{r['total']:4d}) | "
                         f"pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}",
@@ -1518,7 +1551,11 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     )
                     print(f"[BEST DUAL-S{phase_stage}] {best_path} ({tag} {best_pct:.1f}%)", flush=True)
 
-        return best_path
+        if cfg.verify:
+            assert checked or not cfg.use_cuda_graph
+            if timings:
+                print(f"steady {1/np.mean(timings):.3f} it/s, peak {torch.cuda.max_memory_allocated()/2**30:.2f} GiB")
+        return best_path if cfg.eval_interval else ck_p
 
     if cfg.stage == 1:
         best_s1 = _run_phase(1, cfg.s1_iters)
@@ -1533,16 +1570,18 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dataset", default="/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts")
+    p.add_argument("--dataset", default=DualCamConfig.dataset)
     p.add_argument("--run-name", default="arx_dualcam_s1s2_v1")
     p.add_argument("--log-root", default="logs/instinct_rl/g1AcpArxDualCamV1")
     p.add_argument("--stage", type=int, choices=(1, 2), default=1)
+    p.add_argument("--verify", action="store_true")
     p.add_argument("--no-auto-stage2", action="store_true")
     p.add_argument("--load-stage1", default="")
     p.add_argument("--num-envs", type=int, default=1024)
     p.add_argument("--bptt-batch", type=int, default=1024)
     p.add_argument("--s1-iters", type=int, default=4000)
     p.add_argument("--s2-pretrain-collect-steps", type=int, default=40)
+    p.add_argument("--planner-buffer-cap", type=int, default=DualCamConfig.planner_buffer_cap)
     p.add_argument("--s2-pretrain-steps", type=int, default=1500)
     p.add_argument("--s2-iters", type=int, default=4000)
     p.add_argument("--s2-eta-start", type=float, default=0.0)
@@ -1565,6 +1604,7 @@ def main() -> None:
         log_root=args.log_root,
         stage=args.stage,
         auto_stage2=not args.no_auto_stage2,
+        verify=args.verify,
         load_stage1=args.load_stage1,
         num_envs=args.num_envs,
         bptt_batch=args.bptt_batch,
@@ -1572,6 +1612,7 @@ def main() -> None:
         s2_pretrain_collect_steps=args.s2_pretrain_collect_steps,
         s2_pretrain_steps=args.s2_pretrain_steps,
         s2_iters=args.s2_iters,
+        planner_buffer_cap=args.planner_buffer_cap,
         s2_eta_start=args.s2_eta_start,
         s2_eta_warmup_iters=args.s2_eta_warmup_iters,
         eval_interval=args.eval_interval,

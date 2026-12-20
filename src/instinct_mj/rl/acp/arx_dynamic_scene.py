@@ -1,13 +1,13 @@
-"""Unified 4-tree dynamic interactive scene + dataset loader for G1 29-DOF + motorized ARX X5
+"""Unified 5-tree dynamic interactive scene + dataset loader for G1 29-DOF + motorized ARX X5
 parallel grippers (`g1_arx_contacts`).
 
 Scene topology (single source of truth for BOTH NablaEngine differentiable physics AND real MuJoCo eval/rendering):
-  * Static terrain: 4 spatial tiles spaced 16 m apart along X (15 pure boxes total):
+  * Static terrain: 5 spatial tiles spaced 16 m apart along X:
       - Tile 0 (x=0):  `push_long`, `push_side` (ground + narrow ledge)
       - Tile 1 (x=16): `push` (ground + wide ledge)
       - Tile 2 (x=32): `edge_grip` (bank-1, bank1, bottom, support-1, support1, sill-1, sill1 — true gap!)
-      - Tile 3 (x=48): `ajar_walk_729`, `ajar_walk_2268`, `push_right_729`, `push_right_2268`,
-                        `push_return_close` (floor + jamb_a, jamb_b, lintel — true open doorway!)
+      - Tile 3 (x=48): handle demonstrations, including open_go_* and close_go_*.
+      - Tile 4 (x=64): ajar_walk_* with the same frame and a passive leaf.
   * Dynamic Tree 0: Unitree G1 29-DOF (articulated wrists, simplified analytic collisions) + motorized
     ARX X5 parallel grippers (4 slide fingers, `left_sync`/`right_sync` equalities, 4 per-finger joint
     position servos mathematically equivalent to the tendon aperture actuators).
@@ -16,6 +16,7 @@ Scene topology (single source of truth for BOTH NablaEngine differentiable physi
   * Dynamic Tree 3: Articulated 18.0 kg hinged `door` (`door_hinge`, box `leaf`) + 0.45 kg spring-loaded
     `handle` (`handle_axis`, 3 capsules) mounted at Tile 3 origin + dynamic per-world `door_latch` PD
     actuator (`kp=4000, kv=250` when locked, `0, 0` when unlocked).
+  * Dynamic Tree 4: 18 kg push_door on a passive hinge, with no handle or latch.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,13 +41,14 @@ from instinct_mj.tasks.acp.config.g1.acp_tracking_cfg import (
     acp_g1_wrist_actuator_cfgs,
 )
 
-# 4 tile origins (16 m apart along X so tiles never overlap; all clips stay within [-2, +3] m locally)
+# Tile origins (16 m apart along X so tiles never overlap; all clips stay within [-2, +3] m locally)
 TILE_ORIGINS = np.array(
     [
         [0.0, 0.0, 0.0],   # Tile 0: push_long, push_side
         [16.0, 0.0, 0.0],  # Tile 1: push
         [32.0, 0.0, 0.0],  # Tile 2: edge_grip
-        [48.0, 0.0, 0.0],  # Tile 3: all 5 door clips
+        [48.0, 0.0, 0.0],  # Tile 3: handle and latch
+        [64.0, 0.0, 0.0],  # Tile 4: passive push leaf
     ],
     dtype=np.float64,
 )
@@ -77,7 +80,12 @@ TILE_STATIC_BOXES: dict[int, list[tuple[str, list[float], list[float], float, li
     ],
 }
 
-# Mapping from group name in metadata.yaml -> (tile_id, obj_kind: 0=block, 1=bridge, 2=door)
+TILE_STATIC_BOXES[4] = [
+    (name.replace("t3_", "t4_"), pos, size, friction, color)
+    for name, pos, size, friction, color in TILE_STATIC_BOXES[3]
+]
+
+# Mapping from group name in metadata.yaml -> (tile_id, obj_kind: 0=block, 1=bridge, 2=handle door, 3=push door)
 GROUP_TO_TILE_KIND = {
     "push_long": (0, 0),
     "push_side": (0, 0),
@@ -117,14 +125,15 @@ SCAN_DY = np.linspace(-0.3, 0.3, 7, dtype=np.float32)
 
 def build_arx_dynamic_spec(
     *,
+    include_push: bool = True,
     include_static_boxes: bool = True,
     include_visuals: bool = True,
     dt: float = 0.005,
 ) -> mujoco.MjSpec:
-    """Build the unified 4-tree dynamic ARX X5 MuJoCo MjSpec.
+    """Build the unified 5-tree dynamic ARX X5 MuJoCo MjSpec.
 
     Set ``include_static_boxes=False`` when generating the template XML for NablaEngine ``TerrainConfig``
-    (which replaces the dummy ``floor`` plane with the exact 15 static boxes in ``Terrain``).
+    (which replaces the dummy ``floor`` plane with the exact static boxes in ``Terrain``).
     Set ``include_static_boxes=True, include_visuals=True`` for real MuJoCo evaluation and video rendering.
     """
     spec = get_acp_g1_spec(
@@ -303,29 +312,34 @@ def build_arx_dynamic_spec(
         )
 
     # Dynamic Tree 3: Articulated 18.0 kg hinged door + 0.45 kg spring-loaded handle (at Tile 3 origin)
-    ox3, oy3, oz3 = TILE_ORIGINS[3]
-    door = spec.worldbody.add_body(name="door", pos=[ox3, oy3, oz3])
-    door.add_joint(
-        name="door_hinge",
-        type=mujoco.mjtJoint.mjJNT_HINGE,
-        axis=[0.0, 0.0, -1.0],
-        limited=True,
-        range=[0.0, 1.65],
-        damping=2.0,
-        frictionloss=0.35,
-        solref_friction=[0.006, 1.0],
-        solimp_friction=[0.995, 0.999, 0.001, 0.5, 2.0],
-    )
-    door.add_geom(
-        name="leaf",
-        type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=[0.0, -0.507, 1.05],
-        size=[0.019, 0.507, 1.04],
-        mass=18.0,
-        friction=[1.0, 0.005, 0.0001],
-        group=2,
-        rgba=[0.38, 0.61, 0.64, 1.0],
-    )
+    def add_leaf(tile, body, hinge, leaf):
+        door = spec.worldbody.add_body(name=body, pos=TILE_ORIGINS[tile])
+        door.add_joint(
+            name=hinge,
+            type=mujoco.mjtJoint.mjJNT_HINGE,
+            axis=[0.0, 0.0, -1.0],
+            limited=True,
+            range=[0.0, 1.65],
+            damping=2.0,
+            frictionloss=0.35,
+            solref_friction=[0.006, 1.0],
+            solimp_friction=[0.995, 0.999, 0.001, 0.5, 2.0],
+        )
+        door.add_geom(
+            name=leaf,
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=[0.0, -0.507, 1.05],
+            size=[0.019, 0.507, 1.04],
+            mass=18.0,
+            friction=[1.0, 0.005, 0.0001],
+            group=2,
+            rgba=[0.38, 0.61, 0.64, 1.0],
+        )
+        return door
+
+    door = add_leaf(3, "door", "door_hinge", "leaf")
+    if include_push:
+        add_leaf(4, "push_door", "push_door_hinge", "push_leaf")
     handle = door.add_body(
         name="handle",
         pos=[0.0, -0.9, 0.98],
@@ -386,7 +400,7 @@ def build_arx_dynamic_spec(
 
 
 def make_nabla_terrain():
-    """Return the NablaEngine Terrain object for all 15 static boxes across the 4 tiles."""
+    """Return the NablaEngine Terrain object for the static boxes across all five tiles."""
     from nablaengine.terrain import Terrain
 
     eye9 = np.eye(3, dtype=np.float64).reshape(9)
@@ -398,8 +412,23 @@ def make_nabla_terrain():
     return Terrain(boxes=np.asarray(boxes, dtype=np.float64))
 
 
+@contextmanager
+def arx_variant():
+    """Scope the engine's single-variant build convention to startup only."""
+    from nablaengine import jax_ffi, torch_ffi
+
+    old = torch_ffi.VARIANTS, jax_ffi.VARIANTS, jax_ffi.FWD_VARIANT
+    try:
+        torch_ffi.VARIANTS = jax_ffi.VARIANTS = ((0, 2),)
+        jax_ffi.FWD_VARIANT = (0, 2)
+        yield
+    finally:
+        torch_ffi.VARIANTS, jax_ffi.VARIANTS, jax_ffi.FWD_VARIANT = old
+
+
 def build_or_load_arx_dynamic_nabla(
     *,
+    dualcam: bool = False,
     out_dir: Path | str = "~/.cache/instinct_mj/acp_nabla",
     arch: str = "sm_86",
     with_dr: bool = True,
@@ -409,8 +438,11 @@ def build_or_load_arx_dynamic_nabla(
     islands: bool = True,
     sleeping: bool = False,
 ) -> tuple[Path, dict]:
-    """Build or reuse the four-tree ARX model. Keep sleeping off because the hinge has
-    friction loss and gravity loads both parked free bodies, keeping all trees awake.
+    """Build the five-tree DualCam model or reuse the legacy four-tree layout.
+
+    The older single-camera and state-only runners assume exactly three object
+    kinds. Give DualCam its own cache and compile only the variant it uses.
+    Keep sleeping off because gravity loads the two parked free bodies.
     """
     from nablaengine import torch_ffi
     from nablaengine.envs.convert import to_engine
@@ -420,7 +452,7 @@ def build_or_load_arx_dynamic_nabla(
 
     out_dir = Path(os.path.expanduser(str(out_dir)))
     out_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "_dr" if with_dr else ""
+    suffix = ("_five_dualcam" if dualcam else "") + ("_dr" if with_dr else "")
     meta_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}_meta.json"
     xml_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}.xml"
 
@@ -432,12 +464,13 @@ def build_or_load_arx_dynamic_nabla(
             art_info = json.loads(art_file.read_text())
             art_abi = art_info.get("terrain_abi")
             if (
-                art_abi == TERRAIN_ABI and art_info.get("arch") == arch
+                ("push_door_qadr" in meta) == dualcam
+                and art_abi == TERRAIN_ABI and art_info.get("arch") == arch
                 and art_info.get("islands") == islands and art_info.get("sleeping") == sleeping
             ):
                 return meta_path, meta
 
-    spec = build_arx_dynamic_spec(include_static_boxes=False, include_visuals=False, dt=dt)
+    spec = build_arx_dynamic_spec(include_push=dualcam, include_static_boxes=False, include_visuals=False, dt=dt)
     root = ET.fromstring(spec.to_xml())
     asset = root.find("asset")
     if asset is not None:
@@ -463,7 +496,7 @@ def build_or_load_arx_dynamic_nabla(
             if any(k in bn for k in ("finger", "wrist", "elbow", "shoulder", "torso")):
                 hand_arm_geoms.add(gn)
 
-    obj_main = {"wood", "plank", "leaf"}
+    obj_main = {"wood", "plank", "leaf", "push_leaf"}
     obj_handle = {"stem", "lever_front", "lever_back"}
     contact_el = croot.find("contact")
     for p in list(contact_el):
@@ -527,18 +560,19 @@ def build_or_load_arx_dynamic_nabla(
     t0 = time.time()
     # Large CCD translation units can exhaust RAM with the engine CPU-count default.
     os.environ.setdefault("DK_BUILD_JOBS", "2")
-    art = torch_ffi.build(
-        arch,
-        model=mp,
-        foot_pairs=foot_pair_ids,
-        set_current=False,
-        terrain=tcfg,
-        com_body="torso_link",
-        params=pp,
-        **settings,
-        contact_forces=True,
-        contact_grad=False,
-    )
+    with arx_variant() if dualcam else nullcontext():
+        art = torch_ffi.build(
+            arch,
+            model=mp,
+            foot_pairs=foot_pair_ids,
+            set_current=False,
+            terrain=tcfg,
+            com_body="torso_link",
+            params=pp,
+            **settings,
+            contact_forces=True,
+            contact_grad=False,
+        )
     print(f"[INFO] Built ARX dynamic NablaEngine artifact in {time.time() - t0:.1f}s: {art}", flush=True)
 
     torso_id = mujoco.mj_name2id(mp, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
@@ -597,6 +631,9 @@ def build_or_load_arx_dynamic_nabla(
             for jn in robot_joint_names
         ],
     }
+    if dualcam:
+        meta["push_door_qadr"] = j_qadr["push_door_hinge"]
+        meta["push_door_vadr"] = j_vadr["push_door_hinge"]
     meta_path.write_text(json.dumps(meta, indent=2))
     return meta_path, meta
 
@@ -625,7 +662,7 @@ def _yaw_from_quat_np(q: np.ndarray) -> np.ndarray:
 
 
 class StaticHeightMapGPU:
-    """Exact analytic 9x7 local heightmap over the 15 static boxes of the 4 tiles (GPU vectorized)."""
+    """Exact analytic 9x7 local heightmap over the static boxes of the training tiles (GPU vectorized)."""
 
     def __init__(self, device: torch.device | str):
         boxes_min = []
@@ -678,7 +715,7 @@ class ArxDynamicDataset:
     clip_starts: torch.Tensor       # (C,) long
     clip_lengths: torch.Tensor      # (C,) long
     clip_tiles: torch.Tensor        # (C,) long (0..3)
-    clip_kinds: torch.Tensor        # (C,) long (0=block, 1=bridge, 2=door)
+    clip_kinds: torch.Tensor        # (C,) long (0=block, 1=bridge, 2=handle door, 3=push door)
     frame_clip_id: torch.Tensor     # (T,) long
     frame_tile_origin: torch.Tensor # (T, 3) float32
     frame_obj_kind: torch.Tensor    # (T,) long
@@ -717,7 +754,7 @@ def load_arx_dynamic_dataset(
     meta: dict,
     device: torch.device | str = "cuda",
 ) -> ArxDynamicDataset:
-    """Load all 9 dynamic ARX X5 clips (full robot + fingers + block/bridge/door/handle + 13-region contacts)."""
+    """Load all dynamic ARX X5 clips (full robot + fingers + block/bridge/door/handle + 13-region contacts)."""
     from instinct_mj.rl.acp.planner import CONTACT_LINKS
 
     root = Path(os.path.expanduser(str(dataset_dir)))
@@ -749,7 +786,9 @@ def load_arx_dynamic_dataset(
         stem = Path(entry["motion_file"]).stem
         group = entry["group"]
         tid, kind = GROUP_TO_TILE_KIND[group]
-        origin = TILE_ORIGINS[tid]
+        if stem.startswith("ajar_walk_") and "push_door_qadr" in meta:
+            tid, kind = 4, 3
+        origin = np.asarray(meta.get("push_origin", TILE_ORIGINS[4])) if kind == 3 else TILE_ORIGINS[tid]
 
         inter = np.load(root / "interaction" / f"{stem}.npz")
         cont = np.load(root / "motions" / f"{stem}.contacts.npz")
@@ -767,10 +806,12 @@ def load_arx_dynamic_dataset(
         # Map every joint present in source scene into unified qpos (adding tile origin to freejoints!)
         for j in range(src_m.njnt):
             jn = src_m.joint(j).name
+            if kind == 3 and jn == "handle_axis":
+                continue
             if jn not in j_qadr:
                 continue
             sa = int(src_m.jnt_qposadr[j])
-            da = j_qadr[jn]
+            da = meta["push_door_qadr"] if kind == 3 and jn == "door_hinge" else j_qadr[jn]
             if src_m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
                 q_uni[:, da : da + 7] = q_src[:, sa : sa + 7]
                 q_uni[:, da : da + 3] += origin[None, :]
@@ -794,7 +835,7 @@ def load_arx_dynamic_dataset(
                 br[t, k] = d_uni.xmat[bid].reshape(3, 3)
 
         # Locked state
-        if "locked" in inter:
+        if kind == 2 and "locked" in inter:
             lk = np.asarray(inter["locked"], dtype=bool)
         else:
             lk = np.zeros((T,), dtype=bool)

@@ -71,8 +71,8 @@ def _colorize_depth(
             draw = ImageDraw.Draw(im)
             draw.text((5, 3), label, fill=border_rgb)
             out = np.asarray(im, dtype=np.uint8)
-        except Exception:
-            pass
+        except ImportError:
+            return out
     return out
 
 
@@ -85,6 +85,7 @@ def render_clips(
     width: int = 960,
     height: int = 544,
     fps: int = 25,
+    steps: int | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ck = torch.load(checkpoint, map_location=device, weights_only=False)
@@ -125,12 +126,10 @@ def render_clips(
         nv_j = 6 if m_uni.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE else 1
         u2m_q[qa : qa + nq_j] = np.arange(mqa, mqa + nq_j)
         u2m_v[va : va + nv_j] = np.arange(mva, mva + nv_j)
-    m2u_q = np.argsort(u2m_q)
-    m2u_v = np.argsort(u2m_v)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     target_clips = clips if clips else ds.clip_names
-    step_stride = max(1, int(round(50 / fps)))
+    step_stride = max(1, round(50 / fps))
     prefix = "arx_dual_s1" if stage1_ref else "arx_dual_s2"
 
     for cid, name in enumerate(ds.clip_names):
@@ -166,7 +165,7 @@ def render_clips(
         pelvis_errs, obj_errs, handle_errs = [], [], []
         steps_done = 0
 
-        for step in range(L - 1):
+        for step in range(L - 1 if steps is None else min(steps, L - 1)):
             f_idx = torch.tensor([s0 + step], dtype=torch.long, device=device)
             lk_t = torch.tensor([locked], dtype=torch.bool, device=device)
             vec_obs, down_stack, _, pack = assemble_dualcam_obs(
@@ -222,7 +221,7 @@ def render_clips(
             d_v = float(d.qvel[m_j_vadr["door_hinge"]])
             if h_q > HANDLE_UNLOCK_RAD:
                 locked = False
-            elif (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
+            elif kind == 2 and (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
                 locked = True
             kp_l = LATCH_KP if locked else 0.0
             kv_l = LATCH_KV if locked else 0.0
@@ -234,8 +233,8 @@ def render_clips(
             for _ in range(4):
                 mujoco.mj_step(m, d)
 
-            q_t = torch.tensor(d.qpos[m2u_q], dtype=torch.float32, device=device).unsqueeze(0)
-            v_t = torch.tensor(d.qvel[m2u_v], dtype=torch.float32, device=device).unsqueeze(0)
+            q_t = torch.tensor(d.qpos[u2m_q], dtype=torch.float32, device=device).unsqueeze(0)
+            v_t = torch.tensor(d.qvel[u2m_v], dtype=torch.float32, device=device).unsqueeze(0)
             f_next = torch.tensor([s0 + step + 1], dtype=torch.long, device=device)
             lk_t2 = torch.tensor([locked], dtype=torch.bool, device=device)
             _, _, failed, met = helper.compute_reward_and_done(q_t, v_t, lk_t2, a, a_prev, f_next)
@@ -257,7 +256,7 @@ def render_clips(
         mp4 = out_dir / f"{prefix}_{cid+1:02d}_{name}.mp4"
         imageio.mimsave(str(mp4), frames, fps=fps, codec="libx264", quality=8)
         pct = 100.0 * steps_done / max(1, L - 1)
-        unit = "deg" if kind == 2 else "cm"
+        unit = "deg" if kind >= 2 else "cm"
         extra = f" hdl={np.mean(handle_errs):.1f}deg" if kind == 2 else ""
         print(
             f"[VIDEO] {mp4.name}: {pct:5.1f}% ({steps_done}/{L-1}) | "
@@ -272,9 +271,10 @@ def main() -> None:
     p.add_argument("--out-dir", required=True)
     p.add_argument("--clips", nargs="*", default=None)
     p.add_argument("--stage1-ref", action="store_true", help="Eval Stage 1 downward-cam Tracker with ref contacts")
+    p.add_argument("--steps", type=int, help="Optional per-clip render limit")
     p.add_argument("--fps", type=int, default=25)
     args = p.parse_args()
-    render_clips(args.checkpoint, Path(args.out_dir), clips=args.clips, stage1_ref=args.stage1_ref, fps=args.fps)
+    render_clips(args.checkpoint, Path(args.out_dir), clips=args.clips, stage1_ref=args.stage1_ref, fps=args.fps, steps=args.steps)
 
 
 if __name__ == "__main__":

@@ -135,13 +135,19 @@ def evaluate(args):
             if case == "bridge":
                 q = c.ds.qpos[c.edge[:1]].clone()
             elif case in ("push", "last_lock"):
-                q[0, c.plank] = q.new_tensor([*scene.PLANK_TARGET, 1, 0, 0, 0])
+                q[0, c.plank] = c.seated
+            if case in PROBES:
+                q[0, c.angles[0]] = 1.5
+                if case == "last_lock":
+                    q[0, c.angles[1]] = 1.5
             d.qpos[:] = q.cpu().numpy()[0, mq]
             mujoco.mj_forward(m, d)
             v = q.new_zeros(1, m.nv)
             locks = torch.tensor(
                 scene.DOOR_HAS_HANDLE, dtype=torch.bool, device=q.device
             ).unsqueeze(0)
+            if case in PROBES:
+                locks[0, 0] = False
             unlocked = np.zeros(len(latch), bool)
             bias = q.new_zeros(1, 29)
             action = (
@@ -154,7 +160,9 @@ def evaluate(args):
             deltas = []
             initial = sum(x < door - 0.28 for door in scene.DOORS)
             passed = initial
+            # Only the explicitly requested downstream probes skip the gap.
             crossed = False
+            require_bridge = case not in ("push", "last_lock")
             result = "timeout"
             with imageio.get_writer(
                 dest,
@@ -211,7 +219,9 @@ def evaluate(args):
                     if prev_q[0, 0] >= scene.GAP[0] and q[0, 0] < scene.GAP[0]:
                         crossed = True
                     if passed < 3 and q[0, 0] < scene.DOORS[passed] - 0.28:
-                        if lk[passed]:
+                        if lk[passed] or (
+                            passed == 1 and require_bridge and not crossed
+                        ):
                             result = "invalid crossing"
                             break
                         passed += 1

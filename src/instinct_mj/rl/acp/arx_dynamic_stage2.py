@@ -105,6 +105,7 @@ OBJ_PHYS_TABLE = [
     [0.260, 0.350, 0.110, 8.00, 0.55, 1.0, 0.0, 0.0],   # kind 0: wooden block
     [0.270, 0.160, 0.026, 1.35, 1.20, 1.0, 0.0, 0.0],   # kind 1: bridge plank
     [0.019, 0.507, 1.040, 18.0, 1.00, 0.0, 1.0, 1.0],   # kind 2: hinged door leaf + handle
+    [0.019, 0.507, 1.040, 18.0, 1.00, 0.0, 1.0, 0.0],   # kind 3: passive push leaf
 ]
 
 # 8 unit cube corners + 6 face centers in local normalized [-1, 1]^3 coordinates
@@ -451,12 +452,15 @@ class GenericArxEnvHelper:
         self.handle_vadr = int(meta["handle_vadr"])
         self.latch_act_id = int(meta["latch_act_id"])
 
+        self.push_qadr = int(meta.get("push_door_qadr", self.door_qadr))
+        self.push_vadr = int(meta.get("push_door_vadr", self.door_vadr))
+        self.push_origin = torch.tensor(meta.get("push_origin", TILE_ORIGINS[4]), dtype=torch.float32, device=self.device)
         self.tile3_origin = torch.tensor(TILE_ORIGINS[3], dtype=torch.float32, device=self.device)
         self.door_leaf_local_com = torch.tensor([0.0, -0.507, 1.05], dtype=torch.float32, device=self.device)
         self.door_hinge_axis_w = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32, device=self.device)
         self.hand_grasp_local = torch.tensor([0.1765, 0.0, 0.0], dtype=torch.float32, device=self.device)
 
-        self.phys_table = torch.tensor(OBJ_PHYS_TABLE, dtype=torch.float32, device=self.device)  # (3, 8)
+        self.phys_table = torch.tensor(OBJ_PHYS_TABLE, dtype=torch.float32, device=self.device)  # (4, 8)
         self.box14_local = torch.tensor(_BOX_14_LOCAL, dtype=torch.float32, device=self.device)  # (14, 3)
         self.nom_kp = torch.tensor(meta["nominal_kp"][:29], dtype=torch.float32, device=self.device)
         self.nom_kv = torch.tensor(meta["nominal_kv"][:29], dtype=torch.float32, device=self.device)
@@ -521,11 +525,13 @@ class GenericArxEnvHelper:
         v_brg_lin = qvel[:, self.bridge_vadr : self.bridge_vadr + 3]
         v_brg_ang = qvel[:, self.bridge_vadr + 3 : self.bridge_vadr + 6]
 
-        # Hinged door + dual-sided spring handle (kind 2)
-        d_q = qpos[:, self.door_qadr]
-        h_q = qpos[:, self.handle_qadr]
-        d_v = qvel[:, self.door_vadr]
-        h_v = qvel[:, self.handle_vadr]
+        # The push leaf is articulated but has no handle or latch.
+        push = kind == 3
+        hinge_origin = torch.where(push[:, None], self.push_origin, self.tile3_origin)
+        d_q = torch.where(push, qpos[:, self.push_qadr], qpos[:, self.door_qadr])
+        d_v = torch.where(push, qvel[:, self.push_vadr], qvel[:, self.door_vadr])
+        h_q = qpos[:, self.handle_qadr].masked_fill(push, 0)
+        h_v = qvel[:, self.handle_vadr].masked_fill(push, 0)
         c, s = torch.cos(d_q), torch.sin(d_q)
         z0, o1 = torch.zeros_like(c), torch.ones_like(c)
         R_door = torch.stack(
@@ -537,7 +543,7 @@ class GenericArxEnvHelper:
             dim=-2,
         )
         r_leaf_w = mv(R_door, self.door_leaf_local_com.unsqueeze(0).expand(B, -1))
-        p_door_com = self.tile3_origin.unsqueeze(0) + r_leaf_w
+        p_door_com = hinge_origin + r_leaf_w
         w_door = d_v.unsqueeze(-1) * self.door_hinge_axis_w.unsqueeze(0)  # (B, 3)
         v_door_lin = torch.cross(w_door, r_leaf_w, dim=-1)
 
@@ -547,8 +553,8 @@ class GenericArxEnvHelper:
         hl_z = 0.98 - 0.085 * sh
         hl_front = torch.stack([torch.full_like(c, 0.105), hl_y, hl_z], dim=-1)
         hl_back = torch.stack([torch.full_like(c, -0.105), hl_y, hl_z], dim=-1)
-        p_hdl_front = self.tile3_origin.unsqueeze(0) + mv(R_door, hl_front)
-        p_hdl_back = self.tile3_origin.unsqueeze(0) + mv(R_door, hl_back)
+        p_hdl_front = hinge_origin + mv(R_door, hl_front)
+        p_hdl_back = hinge_origin + mv(R_door, hl_back)
 
         is_blk = (kind == 0).unsqueeze(-1)
         is_brg = (kind == 1).unsqueeze(-1)
@@ -568,6 +574,7 @@ class GenericArxEnvHelper:
         p_feat_back = torch.where(is_door, p_hdl_back, free_edge_m)
 
         return {
+            "hinge_origin": hinge_origin,
             "p_obj": p_obj,
             "R_obj": R_obj,
             "v_lin": v_lin,
@@ -641,7 +648,7 @@ class GenericArxEnvHelper:
         obj_vang_b = mv(RyT, st["v_ang"])
 
         # Articulation descriptor (8): hinge_pos_b(3), hinge_axis_b(3), joint_angle(1), joint_vel(1)
-        hinge_pos_b = mv(RyT, self.tile3_origin.unsqueeze(0) - p) * is_hinged
+        hinge_pos_b = mv(RyT, st["hinge_origin"] - p) * is_hinged
         hinge_axis_b = mv(RyT, self.door_hinge_axis_w.unsqueeze(0).expand(B, -1)) * is_hinged
         jq = st["d_q"].unsqueeze(-1) * is_hinged
         jv = st["d_v"].unsqueeze(-1) * is_hinged
@@ -667,6 +674,9 @@ class GenericArxEnvHelper:
             feat_front_b = feat_front_b + (2.0 * torch.rand_like(feat_front_b) - 1.0) * (0.010 * noise_scale)
             feat_back_b = feat_back_b + (2.0 * torch.rand_like(feat_back_b) - 1.0) * (0.010 * noise_scale)
 
+        # No phantom grasp features, even with observation noise enabled.
+        feat_front_b = feat_front_b.masked_fill((kind == 3)[:, None], 0)
+        feat_back_b = feat_back_b.masked_fill((kind == 3)[:, None], 0)
         obj_obs = torch.cat(
             [
                 obj_pos_b, obj_rot6_b, obj_vlin_b, obj_vang_b,               # 15
@@ -914,7 +924,7 @@ class GenericArxEnvHelper:
         st_ref = self.extract_generic_object_state(q_ref, v_ref, kind)
         m_blk = (kind == 0).float()
         m_brg = (kind == 1).float()
-        m_door = (kind == 2).float()
+        m_door = (kind >= 2).float()
 
         e_blk_pos = ((st["p_blk"] - st_ref["p_blk"]) ** 2).sum(-1)
         e_blk_ori = rot_angle_sq(st["R_blk"], st_ref["R_blk"])
@@ -927,9 +937,9 @@ class GenericArxEnvHelper:
         e_door = (st["d_q"] - st_ref["d_q"]) ** 2
         e_handle = (st["h_q"] - st_ref["h_q"]) ** 2
         # Stronger door-angle tracking (5.0 weight!) so push_return_close pulls door all the way shut & relocks!
-        r_door = m_door * (
-            5.0 * torch.exp(-e_door / (0.12**2))
-            + 2.5 * torch.exp(-e_handle / (0.12**2))
+        r_door = m_door * 5.0 * torch.exp(-e_door / (0.12**2))
+        r_door = r_door + (kind == 2).float() * (
+            2.5 * torch.exp(-e_handle / (0.12**2))
             + 0.8 * (locked == ds.locked[frame_idx]).float()
         )
         r_obj = r_blk + r_brg + r_door
@@ -1022,6 +1032,7 @@ class GenericArxEnvHelper:
             "m_blk": m_blk.detach(),
             "m_brg": m_brg.detach(),
             "m_door": m_door.detach(),
+            "m_handle": (kind == 2).float(),
         }
         return rew, d_soft, failed.detach(), metrics
 
@@ -1197,7 +1208,7 @@ def evaluate_real_mujoco_generic(
             d_v = float(d.qvel[m_j_vadr["door_hinge"]])
             if h_q > HANDLE_UNLOCK_RAD:
                 locked = False
-            elif (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
+            elif kind == 2 and (not locked) and d_q < DOOR_RELOCK_RAD and h_q < HANDLE_RELOCK_RAD and d_v < 0.0:
                 locked = True
             kp_l = LATCH_KP if locked else 0.0
             kv_l = LATCH_KV if locked else 0.0
@@ -1237,7 +1248,7 @@ def evaluate_real_mujoco_generic(
             "total": L - 1,
             "pelvis_mm": float(np.mean(pelvis_errs)) if pelvis_errs else 999.0,
             "obj_err": float(np.mean(obj_errs)) if obj_errs else 999.0,
-            "obj_unit": "deg" if kind == 2 else "cm",
+            "obj_unit": "deg" if kind >= 2 else "cm",
             "handle_deg": float(np.mean(handle_errs)) if handle_errs else 0.0,
         }
     ac.train()

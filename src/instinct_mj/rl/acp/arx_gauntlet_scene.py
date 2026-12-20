@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
 from pathlib import Path
 
 import mujoco
@@ -21,6 +20,7 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
     LATCH_KP,
     LATCH_KV,
     TILE_STATIC_BOXES,
+    arx_variant,
     build_arx_dynamic_spec,
 )
 
@@ -86,7 +86,7 @@ def scene_xml(real=False):
     """Reuse Tile 2’s free plank and only install handle hardware on locking doors."""
     root = ET.fromstring(
         build_arx_dynamic_spec(
-            include_static_boxes=False, include_visuals=real
+            include_static_boxes=False, include_visuals=real, include_push=False
         ).to_xml()
     )
     world = root.find("worldbody")
@@ -217,20 +217,6 @@ def metadata(xml):
     return meta, m
 
 
-@contextmanager
-def _arx_variant():
-    """Scope the engine's single-variant build convention to startup only."""
-    from nablaengine import jax_ffi, torch_ffi
-
-    old = torch_ffi.VARIANTS, jax_ffi.VARIANTS, jax_ffi.FWD_VARIANT
-    try:
-        torch_ffi.VARIANTS = jax_ffi.VARIANTS = ((0, 2),)
-        jax_ffi.FWD_VARIANT = (0, 2)
-        yield
-    finally:
-        torch_ffi.VARIANTS, jax_ffi.VARIANTS, jax_ffi.FWD_VARIANT = old
-
-
 def build(islands=True, arch="sm_86", cache=CACHE):
     from nablaengine import torch_ffi
     from nablaengine.params import PhysicsParams
@@ -267,7 +253,7 @@ def build(islands=True, arch="sm_86", cache=CACHE):
         and "ankle_roll"
         in (m.body(m.geom_bodyid[a]).name + m.body(m.geom_bodyid[b]).name)
     ]
-    with _arx_variant():
+    with arx_variant():
         path = Path(
             torch_ffi.build(
                 arch,
@@ -301,7 +287,7 @@ def build(islands=True, arch="sm_86", cache=CACHE):
 def initialize(meta):
     from nablaengine import torch_ffi
 
-    with _arx_variant():
+    with arx_variant():
         info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
     torch_ffi.set_terrain(terrain(), device="cuda")
     return info
@@ -333,6 +319,15 @@ def latch_params(params, locked, layout):
 
 def door_index(x, hinges):
     return (x[:, None] < hinges[None, :2] - 0.45).sum(-1)
+
+
+def course_stage(x, hinges):
+    """Current interaction, with the bridge active until the far-bank landing."""
+    return (
+        (x < hinges[0] - 0.45).long()
+        + (x < GAP[0] - 0.55).long()
+        + (x < hinges[1] - 0.45).long()
+    )
 
 
 def waypoint(q, hinges):
