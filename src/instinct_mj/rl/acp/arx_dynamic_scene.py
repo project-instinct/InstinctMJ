@@ -85,6 +85,8 @@ GROUP_TO_TILE_KIND = {
     "edge_grip": (2, 1),
     "arx_walk": (3, 2),
     "arx_latch": (3, 2),
+    "arx_forward": (3, 2),
+    "arx_stride": (3, 2),
 }
 
 # Parked resting poses for inactive dynamic objects (out of way, resting stably on their tiles)
@@ -424,8 +426,7 @@ def build_or_load_arx_dynamic_nabla(
         if art_file.is_file():
             art_info = json.loads(art_file.read_text())
             art_abi = art_info.get("terrain_abi")
-            abi_ok = (art_abi == TERRAIN_ABI) or (art_abi == 4 and TERRAIN_ABI == 5)
-            if abi_ok and art_info.get("arch") == arch:
+            if art_abi == TERRAIN_ABI and art_info.get("arch") == arch:
                 return meta_path, meta
 
     spec = build_arx_dynamic_spec(include_static_boxes=False, include_visuals=False, dt=dt)
