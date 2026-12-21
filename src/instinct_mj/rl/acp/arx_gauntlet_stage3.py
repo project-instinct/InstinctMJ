@@ -135,6 +135,7 @@ class Course:
         self.stage_cdf = torch.tensor(cfg.stage_fractions, device="cuda").cumsum(0)[:-1]
         self.cfg = cfg
         self.meta = meta
+        self.iter_progress = 0.0
         # Stage 2's generic helpers read both free-object channels before
         # masking by kind. Only bridge and door clips are sampled here. The
         # unused block channel can share the plank slice without a physics body.
@@ -278,8 +279,11 @@ class Course:
         warm = rand(n)
         mid = stage == 2
         can_reach = (stage == 0) | last | (mid & bool(scene.DOOR_HAS_HANDLE[1]))
-        reach = ~ref & can_reach & (warm < self.cfg.interaction_start)
-        pickup = gap & (warm < self.cfg.bridge_start)
+        # Anneal warm-start fractions from configured value -> 0 over the first 60% of training
+        # so late training is 100% cold standing starts (matching deployment).
+        warm_scale = max(0.0, 1.0 - self.iter_progress / 0.60)
+        reach = ~ref & can_reach & (warm < self.cfg.interaction_start * warm_scale)
+        pickup = gap & (warm < self.cfg.bridge_start * warm_scale)
         for pool, ids in ((self.reach, reach), (self.pickup, pickup)):
             if len(pool):
                 src = pool[torch.randint(len(pool), (n,), device=q.device)][ids]
@@ -396,8 +400,9 @@ class Course:
             (hx + 0.38, torch.full_like(hx, -0.78), torch.full_like(hx, 0.76)), -1
         )
         goal = torch.lerp(goal, station, closed[:, None])
-        # Face the cradle until the plank has been lifted, then turn toward the sills.
-        on_rack = torch.sigmoid((0.43 - plank[:, 2]) * 16) * torch.sigmoid(
+        # Face the cradle until the plank has been lifted to carry height (z>=0.62),
+        # then turn toward the sills.
+        on_rack = torch.sigmoid((0.62 - plank[:, 2]) * 16) * torch.sigmoid(
             (self.target[1] - 0.27 - plank[:, 1]) * 16
         )
         yaw = math.pi + 0.5 * math.pi * near * working * on_rack
@@ -471,7 +476,7 @@ class Course:
         pre_lift = 0.10 * crouched * on_rack
         dest[:, 2] = self.target[2] + pre_lift + (0.75 - self.target[2] - pre_lift) * carry
         delta = dest - plank[:, :3]
-        step = delta * (0.24 / delta.norm(dim=-1, keepdim=True).clamp_min(0.24))
+        step = delta * (0.45 / delta.norm(dim=-1, keepdim=True).clamp_min(0.45))
         rel = mv(RyT, plank[:, :3] + step - q[:, :3])
         rot = quat_to_mat(plank[:, 3:])
         # The rotated demonstration turns from -pi/2 toward -pi.
@@ -904,7 +909,7 @@ class Trainer:
         r_obj = r_hinged + r_free_obj
 
         # 4. Generic uprightness (no z=0.76 height penalty so crouching is free) & smoothness
-        r_upright = 1.5 * R[:, 2, 2].clamp(0.0, 1.0)
+        r_upright = 1.5 * R[:, 2, 2].clamp(0.0, 1.0) - 0.05 * vf[:, 3:5].square().sum(-1)
         da_f = (af - prevf)[:, :29].square().sum(-1)
         dda_f = (af - 2 * prevf + prev2f)[:, :29].square().sum(-1)
         r_reg = -0.10 * da_f - 0.05 * dda_f
@@ -1143,6 +1148,7 @@ class Trainer:
         self.checked = False
         timings = []
         for it in range(1, cfg.iters + 1):
+            self.course.iter_progress = it / max(1, cfg.iters)
             start = time.perf_counter()
             for _ in range(max(1, cfg.collect_steps)):
                 q = self.collect()

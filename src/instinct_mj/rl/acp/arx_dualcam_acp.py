@@ -635,10 +635,12 @@ def assemble_dualcam_obs(
     eta_obs: float = 0.0,
     use_planner_mask: torch.Tensor | None = None,
     render_forward: bool = False,
+    odom_offset: torch.Tensor | None = None,
 ):
     """Build (vec_obs_611, down_stack, critic_obs_720, pack) cleanly for BOTH Stage 1 (down cam) & Stage 2 (dual cam)."""
     B = qpos.shape[0]
     p = qpos[:, 0:3]
+    p_est = p + odom_offset if odom_offset is not None else p
     R = quat_to_mat(qpos[:, 3:7])
     yaw = _heading(R)
     RyT = yaw_mat(R).transpose(-1, -2)
@@ -648,7 +650,7 @@ def assemble_dualcam_obs(
 
     g_pos_w = helper.ds.goal_pos_w[frame_idx]
     g_yaw = helper.ds.goal_yaw[frame_idx]
-    g_rel = mv(RyT, g_pos_w - p)
+    g_rel = mv(RyT, g_pos_w - p_est)
     g_cmd = torch.stack([g_rel[:, 0], g_rel[:, 1], torch.atan2(torch.sin(g_yaw - yaw), torch.cos(g_yaw - yaw))], dim=-1)
     g_cmd_in = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.05 * noise_scale) if noise_scale > 0 else g_cmd
 
@@ -814,6 +816,19 @@ class DualCamConfig:
     planner_buffer_cap: int = 32000
     dr_scale: float = 1.0
     obs_noise_scale: float = 0.5
+    # ACP original Table S2 / acp_env_cfg.py reset & odometry randomization
+    reset_pose_xy: float = 0.05
+    reset_pose_z: float = 0.01
+    reset_pose_rp: float = 0.10
+    reset_pose_yaw: float = 0.20
+    reset_vel_xy: float = 0.50
+    reset_vel_z: float = 0.20
+    reset_ang_rp: float = 0.52
+    reset_ang_yaw: float = 0.78
+    reset_joint_pos: float = 0.10
+    ankle_bias_range: float = 0.03
+    odom_xy_radius: float = 0.05
+    odom_z_range: float = 0.05
     eval_interval: int = 500
     save_interval: int = 500
     log_interval: int = 25
@@ -1017,6 +1032,16 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     scale_vec[29:31] = 1.0
     N = cfg.num_envs
 
+    jnt_names = list(meta["robot_joint_names"])
+    jnt_lo = torch.tensor([r[0] for r in meta["robot_jnt_range"]], dtype=torch.float32, device=device)
+    jnt_hi = torch.tensor([r[1] for r in meta["robot_jnt_range"]], dtype=torch.float32, device=device)
+    bias_scale_vec = torch.tensor(
+        [cfg.ankle_bias_range if "ankle" in jn else 0.01 for jn in jnt_names],
+        dtype=torch.float32,
+        device=device,
+    )
+    robot_q_idx = helper.robot_q_idx
+
     def sample_dr(n: int):
         pw = torch.zeros((n, com_words), dtype=torch.float32, device=device)
         s = cfg.dr_scale
@@ -1029,13 +1054,90 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         pw[:, kp0 : kp0 + kp_len] = nom_kp.unsqueeze(0) * kp_scale
         pw[:, kv0 : kv0 + kv_len] = nom_kv.unsqueeze(0) * kv_scale
         fric = 1.0 + (2.0 * torch.rand((n,), device=device) - 1.0) * (0.15 * s)
-        enc_bias = (2.0 * torch.rand((n, 29), device=device) - 1.0) * (0.01 * s)
-        return pw, fric, enc_bias
+        # Table S2: non-ankle joints +-0.01 rad, ankle joints +-0.03 rad
+        enc_bias = (2.0 * torch.rand((n, 29), device=device) - 1.0) * (bias_scale_vec.unsqueeze(0) * s)
+        # Table S2: per-episode pelvis odometry drift in XY disk (0.05 m) and Z (+-0.05 m)
+        odom = torch.zeros((n, 3), dtype=torch.float32, device=device)
+        if s > 0.0 and (cfg.odom_xy_radius > 0.0 or cfg.odom_z_range > 0.0):
+            rad = torch.sqrt(torch.rand((n,), device=device)) * (cfg.odom_xy_radius * s)
+            ang = torch.rand((n,), device=device) * (2.0 * math.pi)
+            odom[:, 0] = rad * torch.cos(ang)
+            odom[:, 1] = rad * torch.sin(ang)
+            odom[:, 2] = (2.0 * torch.rand((n,), device=device) - 1.0) * (cfg.odom_z_range * s)
+        return pw, fric, enc_bias, odom
 
-    pw_env, fric_env, bias_env = sample_dr(N)
+    def _quat_mul_wxyz(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        aw, ax, ay, az = a.unbind(-1)
+        bw, bx, by, bz = b.unbind(-1)
+        return torch.stack(
+            [
+                aw * bw - ax * bx - ay * by - az * bz,
+                aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+            ],
+            dim=-1,
+        )
+
+    def _euler_to_quat_wxyz(r: torch.Tensor, p: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        cr, sr = torch.cos(0.5 * r), torch.sin(0.5 * r)
+        cp, sp = torch.cos(0.5 * p), torch.sin(0.5 * p)
+        cy, sy = torch.cos(0.5 * y), torch.sin(0.5 * y)
+        return torch.stack(
+            [
+                cr * cp * cy + sr * sp * sy,
+                sr * cp * cy - cr * sp * sy,
+                cr * sp * cy + sr * cp * sy,
+                cr * cp * sy - sr * sp * cy,
+            ],
+            dim=-1,
+        )
+
+    def sample_reset_state(f_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """ACP original Table S2 / acp_env_cfg.py reset pose, velocity & joint randomization."""
+        q = ds.qpos[f_idx].clone()
+        v = ds.qvel[f_idx].clone()
+        s = cfg.dr_scale
+        if s <= 0.0:
+            return q, v
+        m = len(f_idx)
+        # Scale root XY/yaw noise down on active hand-contact frames to avoid shoving grippers inside objects.
+        hand_contact = ds.region_flag[f_idx, 7:13].any(dim=-1)
+        pose_s = torch.where(hand_contact, 0.25, 1.0) * s
+
+        def _u(shape):
+            return 2.0 * torch.rand(shape, device=device) - 1.0
+
+        # Root position noise (non-negative Z lift prevents foot penetration on flat/bank surfaces)
+        q[:, 0] += _u((m,)) * cfg.reset_pose_xy * pose_s
+        q[:, 1] += _u((m,)) * cfg.reset_pose_xy * pose_s
+        q[:, 2] += torch.rand((m,), device=device) * (2.0 * cfg.reset_pose_z * s)
+
+        # World-frame root orientation noise (roll, pitch, yaw)
+        dq = _euler_to_quat_wxyz(
+            _u((m,)) * cfg.reset_pose_rp * pose_s,
+            _u((m,)) * cfg.reset_pose_rp * pose_s,
+            _u((m,)) * cfg.reset_pose_yaw * pose_s,
+        )
+        q_rot = _quat_mul_wxyz(dq, q[:, 3:7])
+        q[:, 3:7] = q_rot / q_rot.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        # Joint position noise clamped to joint limits
+        qj = q[:, robot_q_idx] + _u((m, 29)) * (cfg.reset_joint_pos * s)
+        q[:, robot_q_idx] = torch.clamp(qj, jnt_lo.unsqueeze(0), jnt_hi.unsqueeze(0))
+
+        # Root linear & angular velocity noise
+        v[:, 0] += _u((m,)) * (cfg.reset_vel_xy * s)
+        v[:, 1] += _u((m,)) * (cfg.reset_vel_xy * s)
+        v[:, 2] += _u((m,)) * (cfg.reset_vel_z * s)
+        v[:, 3] += _u((m,)) * (cfg.reset_ang_rp * s)
+        v[:, 4] += _u((m,)) * (cfg.reset_ang_rp * s)
+        v[:, 5] += _u((m,)) * (cfg.reset_ang_yaw * s)
+        return q, v
+
+    pw_env, fric_env, bias_env, odom_env = sample_dr(N)
     frame_env, bin_env = sampler.sample(N)
-    q_env = ds.qpos[frame_env].clone()
-    v_env = ds.qvel[frame_env].clone()
+    q_env, v_env = sample_reset_state(frame_env)
     w_env = torch.zeros_like(v_env)
     lk_env = ds.locked[frame_env].clone()
     a_prev_env = torch.zeros((N, ACT_DIM), dtype=torch.float32, device=device)
@@ -1059,6 +1161,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     buf_pw = torch.zeros((buf_cap, N, com_words), dtype=torch.float32, device=device)
     buf_fr = torch.zeros((buf_cap, N), dtype=torch.float32, device=device)
     buf_bs = torch.zeros((buf_cap, N, 29), dtype=torch.float32, device=device)
+    buf_od = torch.zeros((buf_cap, N, 3), dtype=torch.float32, device=device)
     buf_ptr = 0
     buf_len = 0
 
@@ -1069,16 +1172,18 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         f_new, b_new = sampler.sample(m)
         frame_env[ids] = f_new
         bin_env[ids] = b_new
-        q_env[ids] = ds.qpos[f_new]
-        v_env[ids] = ds.qvel[f_new]
+        q_new, v_new = sample_reset_state(f_new)
+        q_env[ids] = q_new
+        v_env[ids] = v_new
         w_env[ids] = 0.0
         lk_env[ids] = ds.locked[f_new]
         a_prev_env[ids] = 0.0
         a_prev2_env[ids] = 0.0
-        pw_n, fr_n, bs_n = sample_dr(m)
+        pw_n, fr_n, bs_n, od_n = sample_dr(m)
         pw_env[ids] = pw_n
         fric_env[ids] = fr_n
         bias_env[ids] = bs_n
+        odom_env[ids] = od_n
         hist_env[ids] = helper.proprio_step(q_env[ids], v_env[ids], a_prev_env[ids], bias_env[ids]).unsqueeze(1).expand(m, PROPRIO_HIST, -1)
         if with_fwd:
             dn, _, fw, _ = cam.render_both(q_env[ids], noise_scale=cfg.obs_noise_scale)
@@ -1189,7 +1294,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             hist_b, dhist_b, fhist_b = batch["hist"], batch["down"], batch.get("forward")
             a_prev_b, a_prev2_b = batch["prev"], batch["prev2"]
             f_b, clip_end_b = batch["frame"], batch["end"]
-            pw_b, fric_b, bias_b = batch["params"], batch["friction"], batch["bias"]
+            pw_b, fric_b, bias_b, odom_b = batch["params"], batch["friction"], batch["bias"], batch["odom"]
             w_b = torch.zeros_like(v_b)
             use_plan_b = batch.get("plan")
             bv_prev_b = None
@@ -1203,7 +1308,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 vec_t, dstack_t, cobs_t, pack_t = assemble_dualcam_obs(
                     helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
                     noise_scale=cfg.obs_noise_scale, planner=active_planner,
-                    fwd_hist=fhist_b, use_planner_mask=use_plan_b,
+                    fwd_hist=fhist_b, use_planner_mask=use_plan_b, odom_offset=odom_b,
                 )
                 dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
                 if fhist_b is not None and pack_t["d_fw"] is not None:
@@ -1263,7 +1368,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             _, _, cobs_H, _ = assemble_dualcam_obs(
                 helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
                 noise_scale=0.0, planner=active_planner, fwd_hist=fhist_b,
-                use_planner_mask=use_plan_b,
+                use_planner_mask=use_plan_b, odom_offset=odom_b,
             )
             r_mat = torch.stack(rew_list, dim=0)
             d_mat = torch.stack(dsoft_list, dim=0)
@@ -1313,6 +1418,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 buf_pw[buf_ptr].copy_(pw_env)
                 buf_fr[buf_ptr].copy_(fric_env)
                 buf_bs[buf_ptr].copy_(bias_env)
+                buf_od[buf_ptr].copy_(odom_env)
                 buf_ptr = (buf_ptr + 1) % buf_cap
                 buf_len = min(buf_len + 1, buf_cap)
 
@@ -1322,7 +1428,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
                     noise_scale=cfg.obs_noise_scale, planner=active_planner,
                     fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
-                    render_forward=(phase_stage == 2),
+                    render_forward=(phase_stage == 2), odom_offset=odom_env,
                 )
                 if phase_stage == 1 and it <= 3000:
                     ac.vec_norm.update(vec_c)
@@ -1389,7 +1495,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 "hist": buf_hist[s_t, s_e], "down": buf_dhist[s_t, s_e].float(),
                 "prev": buf_ap[s_t, s_e], "prev2": buf_ap2[s_t, s_e],
                 "frame": frames, "end": ds.clip_starts[cid] + ds.clip_lengths[cid] - 1,
-                "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e],
+                "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e], "odom": buf_od[s_t, s_e],
             }
             if phase_stage == 2:
                 # Both the policy mask and reward curriculum must change after graph capture.
