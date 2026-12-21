@@ -674,6 +674,11 @@ def assemble_dualcam_obs(
     cond_in, obj_in = ref_cond, obj_obs_gt
     plan_pos_w = None
     plan_valid = None
+    plan_pos_w13 = None
+    plan_valid13 = None
+    plan_active13 = None
+    plan_dt13 = None
+    plan_grip = None
     if planner is not None and (use_planner_mask is not None or eta_obs > 0.0):
         with torch.no_grad():
             p_out = planner(p_flat.detach(), task_goal.detach(), fwd_stack, p_fw, down_stack, p_dn)
@@ -682,9 +687,14 @@ def assemble_dualcam_obs(
         pred_obj_obs = pred_obj_obs.float()
         # Official ACP world-anchored planned contact targets for `track_planned_contact` reward
         Ry = yaw_mat(R.detach())
-        plan_pos_b9 = p_out["pos_b"][:, :9].float()
-        plan_pos_w = p.detach().unsqueeze(1) + mv(Ry.unsqueeze(1), plan_pos_b9)
-        plan_valid = (torch.sigmoid(p_out["valid_logit"][:, :9].float()) > 0.5).float()
+        plan_pos_b13 = p_out["pos_b"].float()
+        plan_pos_w13 = p.detach().unsqueeze(1) + mv(Ry.unsqueeze(1), plan_pos_b13)
+        plan_valid13 = (torch.sigmoid(p_out["valid_logit"].float()) > 0.5).float()
+        plan_active13 = torch.sigmoid(p_out["active_logit"].float())
+        plan_dt13 = p_out["dt"].float()
+        plan_grip = p_out["grip_cmd"].float()
+        plan_pos_w = plan_pos_w13[:, :9]
+        plan_valid = plan_valid13[:, :9]
         if use_planner_mask is None:
             if eta_obs >= 1.0:
                 cond_in, obj_in = plan_cond, pred_obj_obs
@@ -746,6 +756,11 @@ def assemble_dualcam_obs(
         "tgt_grip": tgt_grip,
         "plan_pos_w": plan_pos_w,
         "plan_valid": plan_valid,
+        "plan_pos_w13": plan_pos_w13,
+        "plan_valid13": plan_valid13,
+        "plan_active13": plan_active13,
+        "plan_dt13": plan_dt13,
+        "plan_grip": plan_grip,
     }
     return vec_obs, down_stack, critic_obs, pack
 

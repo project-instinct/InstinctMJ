@@ -160,9 +160,14 @@ def assemble_stage3_free_obs(
     plan_cond = plan_cond.float()
     pred_obj_obs = pred_obj_obs.float()
 
-    plan_pos_b9 = p_out["pos_b"][:, :9].float()
-    plan_pos_w = p.detach().unsqueeze(1) + mv(Ry.detach().unsqueeze(1), plan_pos_b9)
-    plan_valid = (torch.sigmoid(p_out["valid_logit"][:, :9].float()) > 0.5).float()
+    plan_pos_b13 = p_out["pos_b"].float()
+    plan_pos_w13 = p.detach().unsqueeze(1) + mv(Ry.detach().unsqueeze(1), plan_pos_b13)
+    plan_valid13 = (torch.sigmoid(p_out["valid_logit"].float()) > 0.5).float()
+    plan_active13 = torch.sigmoid(p_out["active_logit"].float())
+    plan_dt13 = p_out["dt"].float()
+    plan_grip = p_out["grip_cmd"].float()
+    plan_pos_w = plan_pos_w13[:, :9]
+    plan_valid = plan_valid13[:, :9]
 
     vec_obs = torch.cat([p_flat, plan_cond, g_cmd, pred_obj_obs], dim=-1)  # (B, 611)
 
@@ -189,6 +194,11 @@ def assemble_stage3_free_obs(
         "scan_gt": scan_gt.detach(),
         "plan_pos_w": plan_pos_w,
         "plan_valid": plan_valid,
+        "plan_pos_w13": plan_pos_w13,
+        "plan_valid13": plan_valid13,
+        "plan_active13": plan_active13,
+        "plan_dt13": plan_dt13,
+        "plan_grip": plan_grip,
     }
     return vec_obs, down_stack, critic_obs, pack
 

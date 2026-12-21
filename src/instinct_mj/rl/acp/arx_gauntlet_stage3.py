@@ -805,114 +805,129 @@ class Trainer:
         free, ref = slice(None, self.bfree), slice(self.bfree, None)
         q, v = nxt["q"], nxt["v"]
         a, prev, prev2 = nxt["prev"], s["prev"], s["prev2"]
-        idx = scene.door_index(s["q"][free, 0].detach(), c.hinges)
-        lq, lv, lock, offset = c.local(q[free], v[free], nxt["locked"][free], idx)
-        goal, yaw, working, _ = c.commands(s["q"][free].detach())
-        distance = (s["q"][free, :2] - goal[:, :2]).norm(dim=-1)
-        rf, _, _, mf = compute_stage3_free_reward_and_done(
-            c.helper,
-            lq,
-            lv,
-            lock,
-            a[free],
-            prev[free],
-            prev2[free],
-            bv,
-            distance,
-            goal + offset,
-            yaw,
-            pack["plan_pos_w"][free] + offset[:, None],
-            pack["plan_valid"][free],
-            action_scale=cfg.action_scale,
-            term_penalty_w=cfg.term_penalty,
-            soft_term_softness=cfg.soft_term_softness,
+        dt = c.helper.dt
+
+        # Pure generic ACP Stage 3 reward for all free rows (no task-specific hacks):
+        # 1) Full 13-region planned contact tracking (9 body + 4 ARX finger regions) + 2 gripper apertures
+        # 2) Generic goal navigation (goal_w, goal_yaw) + corridor milestone bonuses
+        # 3) Generic object-goal progress (hinged door/handle OR free plank/object)
+        # 4) Generic uprightness (no fixed z=0.76 height penalty) & action smoothness
+        qf, vf = q[free], v[free]
+        af, prevf, prev2f = a[free], prev[free], prev2[free]
+        p, R, _vlin, _vang, _qj, _qdj, bp, bR, bv_live, _ = c.helper.extract_robot_fk(qf, vf)
+        yaw = torch.atan2(R[:, 1, 0], R[:, 0, 0])
+
+        # 1. Full 13-region track_planned_contact + 2-gripper aperture tracking
+        pw13 = pack["plan_pos_w13"][free]
+        pv13 = pack["plan_valid13"][free]
+        pdt13 = pack["plan_dt13"][free]
+        pgrip = pack["plan_grip"][free]
+        w13 = pv13 * (0.4 + 0.6 * (1.0 - pdt13))
+
+        # 9 body regions (knees, pelvis, feet, elbows, hands)
+        w9 = w13[:, :9]
+        has9 = (w9.sum(-1) > 0.1).float()
+        e9 = ((bp - pw13[:, :9]).square().sum(-1) * w9).sum(-1) / w9.sum(-1).clamp_min(1e-4)
+        r_plan_body = 4.5 * has9 * torch.exp(-e9 / (0.18**2))
+
+        # 4 ARX finger regions (left_inner, left_outer, right_inner, right_outer)
+        l_grasp = bp[:, LEFT_HAND_IDX] + mv(
+            bR[:, LEFT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
         )
-        # The single-door helper bounds x to Tile 3. Use the corridor limits
-        # here, or it would terminate the rollout before reaching the gap.
+        r_grasp = bp[:, RIGHT_HAND_IDX] + mv(
+            bR[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
+        )
+        fg_pos = torch.stack((l_grasp, l_grasp, r_grasp, r_grasp), dim=1)
+        w4 = w13[:, 9:13]
+        has4 = (w4.sum(-1) > 0.1).float()
+        e4 = ((fg_pos - pw13[:, 9:13]).square().sum(-1) * w4).sum(-1) / w4.sum(-1).clamp_min(1e-4)
+        r_plan_finger = 4.0 * has4 * torch.exp(-e4 / (0.14**2))
+
+        fq = qf[:, c.helper.finger_q_idx]
+        grip_ap = torch.stack((fq[:, 0] + fq[:, 1], fq[:, 2] + fq[:, 3]), dim=-1)
+        r_plan_grip = 1.2 * torch.exp(-((grip_ap - pgrip) / 0.025).square()).mean(-1)
+
+        # 2. Generic goal navigation
+        goal, goal_yaw, _, _ = c.commands(s["q"][free].detach())
+        prev_dist = (s["q"][free, :2] - goal[:, :2]).norm(dim=-1)
+        cur_dist = (p[:, :2] - goal[:, :2]).norm(dim=-1)
+        progress_vel = ((prev_dist - cur_dist) / dt).clamp(-2.0, 1.2)
+        r_nav = (
+            3.5 * progress_vel
+            + 2.0 * torch.exp(-(cur_dist**2) / (1.50**2))
+            + 2.0 * torch.exp(-(cur_dist**2) / (0.45**2))
+            + 1.2 * torch.cos(yaw - goal_yaw)
+        )
+
+        # 3. Generic object-goal progress (hinged object OR free object)
+        idx = scene.door_index(s["q"][free, 0].detach(), c.hinges)
+        stage = scene.course_stage(s["q"][free, 0].detach(), c.hinges)
+        gap = (stage == 1).float()
+        lock = nxt["locked"][free].gather(1, idx[:, None]).squeeze(1)
+        d_ang = qf[:, c.angles].gather(1, idx[:, None]).squeeze(1)
+        d_prev = s["q"][free, c.angles].gather(1, idx[:, None]).squeeze(1)
+        h_ang = handle_columns(qf, c.handles).gather(1, idx[:, None]).squeeze(1)
+        unlk = (~lock).float()
+
+        r_hinged = (1.0 - gap) * (
+            lock.float() * 5.0 * (h_ang / 0.34).clamp(0.0, 1.3)
+            + 3.5 * unlk
+            + unlk * 4.0 * (d_ang / 1.30).clamp(0.0, 1.15)
+        )
+        plank = qf[:, c.plank]
+        plank_prev = s["q"][free, c.plank]
+        p_dist = (plank[:, :3] - c.target).norm(dim=-1)
+        p_dist_prev = (plank_prev[:, :3] - c.target).norm(dim=-1)
+        p_rot = quat_to_mat(plank[:, 3:])
+        p_align = p_rot[:, 0, 0].square() * p_rot[:, 2, 2].clamp_min(0)
+        seated = scene.bridge_ready(plank)
+        r_free_obj = gap * (
+            5.0 * ((p_dist_prev - p_dist) / dt).clamp(-1.0, 1.5)
+            + 5.0 * torch.exp(-(p_dist**2) / (0.55**2))
+            + 8.0 * torch.exp(-(p_dist**2) / (0.08**2)) * p_align
+            + 6.0 * ((plank[:, 2] - c.rest[2]) / 0.45).clamp(0.0, 1.0) * (~seated).float()
+        )
+        r_obj = r_hinged + r_free_obj
+
+        # 4. Generic uprightness (no z=0.76 height penalty so crouching is free) & smoothness
+        r_upright = 1.5 * R[:, 2, 2].clamp(0.0, 1.0)
+        da_f = (af - prevf)[:, :29].square().sum(-1)
+        dda_f = (af - 2 * prevf + prev2f)[:, :29].square().sum(-1)
+        r_reg = -0.10 * da_f - 0.05 * dda_f
+
         ratio = torch.maximum(
-            c.fall_ratio(q[free]), (q[free, 1] - scene.GAP[1]).abs() / 1.2
+            c.fall_ratio(qf), (qf[:, 1] - scene.GAP[1]).abs() / 1.55
         )
         df = torch.sigmoid((ratio - 1) / max(cfg.soft_term_softness, 1e-3))
-        df = torch.where(q[free, 0] < scene.FINISH, torch.ones_like(df), df)
-        # Reward progress through every portal and crossing on the plank.
+        df = torch.where(qf[:, 0] < scene.FINISH, torch.ones_like(df), df)
+
+        rf = dt * (
+            r_plan_body + r_plan_finger + r_plan_grip + r_nav + r_obj + r_upright + r_reg
+        ) - cfg.term_penalty * df
+
+        # Sparse milestone progress (cleared doors, bridge crossing, finish)
         before = s["q"][free, :3]
-        after = q[free, :3]
+        after = qf[:, :3]
 
-        def progress(p):
-            return torch.sigmoid((c.hinges - 0.18 - p[:, 0:1]) * 8).sum(-1)
+        def progress(pos):
+            return torch.sigmoid((c.hinges - 0.18 - pos[:, 0:1]) * 8).sum(-1)
 
-        # Broad handle-reach shaping so robots approaching locked doors from
-        # 0.8–1.2 m away (or laterally offset) receive a clean gradient toward
-        # the brass lever instead of stalling at the door leaf.
-        from instinct_mj.rl.acp.arx_dualcam_stage3 import _extract_door_front_handle_w
-
-        p_hdl, _, h_q = _extract_door_front_handle_w(c.helper, lq)
-        _, _, _, _, _, _, bp_f, bR_f, _, _ = c.helper.extract_robot_fk(lq, lv)
-        r_grasp = bp_f[:, RIGHT_HAND_IDX] + mv(
-            bR_f[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
+        crossed = torch.sigmoid((scene.GAP[0] - after[:, 0]) * 7) - torch.sigmoid(
+            (scene.GAP[0] - before[:, 0]) * 7
         )
-        l_grasp = bp_f[:, LEFT_HAND_IDX] + mv(
-            bR_f[:, LEFT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
-        )
-        d_hand_hdl = torch.minimum(
-            torch.linalg.norm(r_grasp - p_hdl, dim=-1),
-            torch.linalg.norm(l_grasp - p_hdl, dim=-1),
-        )
-        # Gentle handle-reach & strong handle-press shaping without a stand-still trap.
-        rf = rf + c.helper.dt * lock.float() * (
-            1.2 * torch.exp(-(d_hand_hdl**2) / (0.65**2))
-            + 6.0 * (h_q / 0.34).clamp(0.0, 1.3)
-        )
-
-        # Keep credit for cleared doors when the local task switches back
-        # to a locked door. Otherwise waiting in a doorway earns more return.
+        forward = before[:, 0] - after[:, 0]
         rf = (
             rf
-            + c.helper.dt * 13.0 * idx.float()
-            + 2 * (progress(after) - progress(before))
+            + dt * (10.0 * idx.float() + 12.0 * ((stage >= 2) | (stage == 1) & seated).float())
+            + 2.0 * (progress(after) - progress(before))
+            + (stage == 1).float() * seated.float() * (4.0 * crossed + 2.5 * forward)
+            + (stage >= 2).float() * unlk * (1.5 * (d_ang - d_prev) + 1.5 * forward)
         )
-        seated = scene.bridge_ready(q[free, c.plank])
-        crossing = torch.sigmoid((scene.GAP[0] - after[:, 0]) * 7)
-        stage = scene.course_stage(before[:, 0], c.hinges)
-        gap = stage == 1
 
-        # Pay for changes in placement and crossing progress. Keep the
-        # potential continuous when switching to the next door.
-        def placement(plank):
-            R = quat_to_mat(plank[:, 3:])
-            dist2 = (plank[:, :3] - c.target).square().sum(-1)
-            return (
-                torch.exp(-dist2 / 0.08) * R[:, 0, 0].square() * R[:, 2, 2].clamp_min(0)
-            )
+        def finish(pos):
+            return torch.sigmoid((scene.FINISH - pos[:, 0]) * 6)
 
-        delta = placement(q[free, c.plank]) - placement(s["q"][free, c.plank])
-        forward = before[:, 0] - after[:, 0]
-        lane = torch.exp(-((after[:, 1] - scene.GAP[1]) / 0.16).square())
-        crossed = crossing - torch.sigmoid((scene.GAP[0] - before[:, 0]) * 7)
-        # Preserve the placement value through release and the transition
-        # to the next goal. Otherwise hovering just above the sills pays more.
-        placed = (stage >= 2) | (gap & seated)
-        handling = c.bridge_reward(q[free], v[free])
-        rf = rf + c.helper.dt * torch.where(placed, 24.0, gap * working * handling)
-        rf = rf + gap * (
-            4 * delta
-            + seated.float() * (4 * crossed + 3 * forward + c.helper.dt * 2 * lane)
-        )
-        # Push leaf and final lock both need a positive swing and forward
-        # gradient, including before the sigmoid crossing bonus is in range.
-        swing = (
-            (q[free, c.angles] - s["q"][free, c.angles])
-            .gather(1, idx[:, None])
-            .squeeze(1)
-        )
-        rf = rf + (stage >= 2) * (~lock) * (1.5 * swing + 2 * forward)
-
-        # A successful terminal step loses its bootstrap. Compensate it
-        # and shape the approach so stopping just short is not preferable.
-        def finish(p):
-            return torch.sigmoid((scene.FINISH - p[:, 0]) * 6)
-
-        rf = rf + 4 * (finish(after) - finish(before))
+        rf = rf + 4.0 * (finish(after) - finish(before))
         rf = rf + cfg.v_max * (
             (before[:, 0] >= scene.FINISH) & (after[:, 0] < scene.FINISH) & (ratio < 1)
         )
@@ -934,15 +949,14 @@ class Trainer:
         )
         da = (a - prev)[:, :29].square().sum(-1)
         dda = (a - 2 * prev + prev2)[:, :29].square().sum(-1)
-        smooth = c.helper.dt * (
-            (cfg.rate - 0.10) * da + (cfg.acceleration - 0.05) * dda
-        )
+        smooth = dt * ((cfg.rate - 0.10) * da + (cfg.acceleration - 0.05) * dda)
+        da_rms = (af - prevf)[:, :29].square().mean(-1).sqrt().mean()
         return (
             torch.cat((rf, rr)) - smooth,
             torch.cat((df, dr)),
-            mf["bv_live"],
+            bv_live,
             mr["bv_live"],
-            mf["da_rms"].mean(),
+            da_rms,
         )
 
     def value(self, x):
