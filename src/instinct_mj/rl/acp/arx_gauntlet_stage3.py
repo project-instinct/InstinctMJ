@@ -65,7 +65,7 @@ class Config(Stage3Config):
     verify: bool = False
     log_interval: int = 10
     # Free resets only. Warm starts below are conditional on the sampled stage.
-    stage_fractions: tuple[float, float, float, float] = (0.30, 0.30, 0.20, 0.20)
+    stage_fractions: tuple[float, float, float, float] = (0.25, 0.40, 0.175, 0.175)
     bridge_start: float = 0.5
     max_ep_steps: int = 900
     collect_steps: int = 4
@@ -429,13 +429,21 @@ class Course:
         def error(edge):
             return (left - edge).square().sum(-1) + (right + edge).square().sum(-1)
 
-        reach = torch.exp(-torch.minimum(error(side), error(-side)) / 0.14)
+        min_err = torch.minimum(error(side), error(-side))
+        # Broad + fine hand-to-plank reach so standing robots at z=0.76 get a
+        # strong gradient to crouch down and grip the plank instead of farming
+        # r_upright at standing height.
+        reach = torch.exp(-min_err / 0.14) + 0.75 * torch.exp(-min_err / 0.90)
+        on_rack = (pos[:, 2] < 0.25).float() * (
+            (q[:, :2] - self.pick[:2]).norm(dim=-1) < 0.45
+        ).float()
+        crouch = on_rack * torch.exp(-((q[:, 2] - 0.48) / 0.18).square())
         lift = ((pos[:, 2] - 0.166) / 0.42).clamp(0, 1)
         delta = pos - self.target
         align = rot[:, 0, 0].square() * rot[:, 2, 2].clamp_min(0)
         approach = torch.exp(-delta.square().sum(-1) / 0.42)
         seated = torch.exp(-delta.square().sum(-1) / 0.007) * align
-        return 5 * reach * (1 + lift) + 6 * approach + 10 * seated
+        return 5 * reach * (1 + lift) + 3.5 * crouch + 6 * approach + 10 * seated
 
     def object_goal(self, q, idx, on_rack):
         # Match Stage 2's six fields: near-future COM in the pelvis yaw
