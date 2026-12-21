@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from mjlab.scene import Scene
-from mjlab.utils.spec import attach_unprefixed
+
+try:
+    from mjlab.utils.spec import attach_unprefixed
+except ImportError:  # mjlab <= 1.6.0
+    def attach_unprefixed(spec, child, frame):  # type: ignore[misc]
+        return spec.attach(child, prefix="", frame=frame)
 
 
 class InstinctScene(Scene):
