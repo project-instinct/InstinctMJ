@@ -122,28 +122,46 @@ def assemble_stage3_free_obs(
     noise_scale: float = 0.0,
     lookahead: float = 0.75,
     obj_goal: torch.Tensor | None = None,
+    odom_offset: torch.Tensor | None = None,
+    odom_pos: torch.Tensor | None = None,
+    odom_yaw: torch.Tensor | None = None,
+    goal_noise: float | None = None,
 ):
     """Build 100% reference-free Dual-Camera obs `(vec_611, down_stack, critic_720, pack)` for Stage 3 Pure RL."""
     B = qpos.shape[0]
     dev = qpos.device
     p = qpos[:, 0:3]
+    p_est = odom_pos if odom_pos is not None else (p + odom_offset if odom_offset is not None else p)
     R = quat_to_mat(qpos[:, 3:7])
     yaw = _heading(R)
+    yaw_est = odom_yaw if odom_yaw is not None else yaw
     Ry = yaw_mat(R)
     RyT = Ry.transpose(-1, -2)
+    if odom_yaw is not None:
+        cy, sy = torch.cos(yaw_est), torch.sin(yaw_est)
+        z0, o1 = torch.zeros_like(cy), torch.ones_like(cy)
+        Ry_est = torch.stack(
+            [torch.stack([cy, -sy, z0], dim=-1), torch.stack([sy, cy, z0], dim=-1), torch.stack([z0, z0, o1], dim=-1)],
+            dim=-2,
+        )
+        RyT_est = Ry_est.transpose(-1, -2)
+    else:
+        Ry_est = Ry
+        RyT_est = RyT
 
     p_flat = prop_hist.reshape(B, -1)
     scan_gt = helper.hmap.sample(p, yaw)
 
-    # Pure coarse forward walking goal clamped to lookahead radius
-    g_rel = mv(RyT, goal_w - p)
+    # Pure coarse forward walking goal clamped to lookahead radius (computed in odometry-estimated pelvis frame)
+    g_rel = mv(RyT_est, goal_w - p_est)
     g_xy = g_rel[:, :2]
     g_dist = g_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     g_xy_c = g_xy * (g_dist.clamp(max=lookahead) / g_dist)
-    dyaw = torch.atan2(torch.sin(goal_yaw - yaw), torch.cos(goal_yaw - yaw)).clamp(-0.30, 0.30)
+    dyaw = torch.atan2(torch.sin(goal_yaw - yaw_est), torch.cos(goal_yaw - yaw_est)).clamp(-0.30, 0.30)
     g_cmd = torch.stack([g_xy_c[:, 0], g_xy_c[:, 1], dyaw], dim=-1)
-    if noise_scale > 0.0:
-        g_cmd = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.04 * noise_scale)
+    g_amp = (0.04 * noise_scale) if goal_noise is None else float(goal_noise)
+    if g_amp > 0.0:
+        g_cmd = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * g_amp
 
     if obj_goal is None:
         obj_goal = torch.tensor(FREE_OBJ_GOAL, dtype=torch.float32, device=dev)
@@ -161,7 +179,7 @@ def assemble_stage3_free_obs(
     pred_obj_obs = pred_obj_obs.float()
 
     plan_pos_b13 = p_out["pos_b"].float()
-    plan_pos_w13 = p.detach().unsqueeze(1) + mv(Ry.detach().unsqueeze(1), plan_pos_b13)
+    plan_pos_w13 = p_est.detach().unsqueeze(1) + mv(Ry_est.detach().unsqueeze(1), plan_pos_b13)
     plan_valid13 = (torch.sigmoid(p_out["valid_logit"].float()) > 0.5).float()
     plan_active13 = torch.sigmoid(p_out["active_logit"].float())
     plan_dt13 = p_out["dt"].float()

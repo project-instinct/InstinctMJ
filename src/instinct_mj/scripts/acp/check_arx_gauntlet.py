@@ -64,12 +64,12 @@ def physics(tr):
     assert (free[stage == 3, c.angles[1]] == 1.5).all()
     assert scene.bridge_ready(free[stage >= 2, c.plank]).all()
     idx = scene.door_index(free[:, 0], c.hinges)
-    token = c.object_goal(free, idx, c.commands(free)[3])
-    assert torch.equal(token[:, 5] > 0, (stage == 0) | (stage == 3))
+    token = c.object_goal(free, v[: tr.nfree], idx, c.commands(free, locked=s["locked"][: tr.nfree])[3], locked=s["locked"][: tr.nfree])
+    has_h = c.has_handle[idx]
+    assert torch.equal(token[:, 5] > 0, (stage != 1) & has_h)
     assert (token[stage == 1, 2] < 0).any()
-    assert torch.equal(token[stage == 2, :5], c.token[:5].expand(int(counts[2]), -1))
     assert not s["passed"].any()
-    assert not s["locked"][:, 1].any()
+    assert torch.equal(s["locked"][: tr.nfree, 1], (stage < 3) & bool(scene.DOOR_HAS_HANDLE[1]))
     ref = s["frame"][tr.nfree :]
     assert (c.ds.frame_obj_kind[ref] == 1).any()
     assert (c.ds.frame_obj_kind[ref] == 2).any()
@@ -111,8 +111,9 @@ def physics(tr):
     assert (c.fall_ratio(edge) <= 1).all()
     # Inspect the actual planner token during the recorded clockwise turn
     # and after seating, before the robot has landed on the far bank.
+    edge_v = c.ds.qvel[c.edge]
     token = c.object_goal(
-        edge, scene.door_index(edge[:, 0], c.hinges), c.commands(edge)[3]
+        edge, edge_v, scene.door_index(edge[:, 0], c.hinges), c.commands(edge)[3]
     )
     assert token[240, 3] < 0
     seated = scene.bridge_ready(edge[:, c.plank]) & (edge[:, 0] >= scene.GAP[0])

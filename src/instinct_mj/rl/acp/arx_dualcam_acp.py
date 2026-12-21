@@ -71,10 +71,15 @@ from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     GenericArxEnvHelper,
     RunningNorm,
     _heading,
+    _yaw_to_rot,
+    make_delayed_ctrl,
 )
+from instinct_mj.rl.acp.hindsight import episode_success_reference, label_episode
 from instinct_mj.rl.acp.kinematics import ACPKinematics
+from instinct_mj.rl.acp.nabla_runner import finite_critic_batch, finite_pods_rows
 from instinct_mj.rl.acp.optim import CapturedUpdate
 from instinct_mj.rl.acp.runner import lambda_return_targets
+from instinct_mj.rl.acp.stage2 import eta as eta_schedule
 from instinct_mj.rl.nablamimic.ops import pods_compute_targets
 from instinct_mj.rl.supermimic.rotations import mm, mv, quat_to_mat, yaw_mat
 
@@ -99,6 +104,446 @@ TRACKER_VEC_DIM = PROPRIO_FLAT_DIM + CONTACT_COND_DIM + GOAL_DIM + GENERIC_OBJ_D
 PRIV_EXTRA_DIM = 3 + 29 + 2 + 6 + 6  # 46
 CRITIC_OBS_DIM = TRACKER_VEC_DIM + SCAN_DIM + PRIV_EXTRA_DIM  # 720
 
+CKPT_FORMAT_VERSION = 2
+ODO_HIST = 6
+ODO_DT = 0.02
+_DEFAULT_RESET_POSE_RANGES = (
+    (-0.05, 0.05),
+    (-0.05, 0.05),
+    (-0.01, 0.01),
+    (-0.10, 0.10),
+    (-0.10, 0.10),
+    (-0.20, 0.20),
+)
+_DEFAULT_RESET_VEL_RANGES = (
+    (-0.50, 0.50),
+    (-0.50, 0.50),
+    (-0.20, 0.20),
+    (-0.52, 0.52),
+    (-0.52, 0.52),
+    (-0.78, 0.78),
+)
+
+
+def parse_ckpt_stage(ck: dict) -> int | None:
+    """Return numeric stage ``1`` / ``2`` / ``3`` from a new or legacy ARX checkpoint."""
+    raw = ck.get("stage")
+    if isinstance(raw, (int, np.integer)):
+        return int(raw)
+    if isinstance(raw, str):
+        s = raw.lower()
+        if s in ("1", "s1", "dual_s1"):
+            return 1
+        if s in ("2", "s2", "dual_s2"):
+            return 2
+        if s in ("3", "s3", "dual_s3"):
+            return 3
+    if "teacher" in ck or ("iteration" in ck and "planner" in ck and "ac_ema" in ck):
+        return 3
+    return None
+
+
+def validate_arx_checkpoint(ck: dict, expected_stage: int, *, purpose: str = "init", path: str = "") -> int:
+    """Validate stage & mandatory keys for same-stage resume or cross-stage initialization."""
+    ckpt_stage = parse_ckpt_stage(ck)
+    label = path or "<checkpoint>"
+    if ckpt_stage is None:
+        raise ValueError(f"Cannot determine stage of checkpoint {label!r} (keys={sorted(ck.keys())}).")
+    if purpose == "resume":
+        if ckpt_stage != expected_stage:
+            raise ValueError(
+                f"Same-stage resume for Stage {expected_stage} requires a Stage {expected_stage} checkpoint, "
+                f"got Stage {ckpt_stage} ({label})."
+            )
+        if "ac" not in ck or ("iteration" not in ck and "it" not in ck):
+            raise ValueError(f"Same-stage resume checkpoint {label} missing mandatory 'ac'/'iteration' keys.")
+        if expected_stage == 2 and ("planner" not in ck or "opt_planner" not in ck):
+            raise ValueError(f"Stage 2 resume checkpoint {label} missing mandatory 'planner'/'opt_planner' keys.")
+        if expected_stage == 3:
+            missing = [k for k in ("planner", "teacher", "critic_fs", "opt_critic_fs") if k not in ck]
+            if missing:
+                raise ValueError(f"Stage 3 resume checkpoint {label} missing mandatory keys {missing}.")
+        return ckpt_stage
+    if expected_stage == 1 and ckpt_stage != 1:
+        raise ValueError(f"Stage 1 initialization rejects later-stage checkpoint Stage {ckpt_stage} ({label}).")
+    if expected_stage == 2 and ckpt_stage != 1:
+        raise ValueError(f"Stage 2 initialization requires a Stage 1 checkpoint, got Stage {ckpt_stage} ({label}).")
+    if expected_stage == 3:
+        if ckpt_stage != 2:
+            raise ValueError(f"Stage 3 initialization requires a Stage 2 checkpoint, got Stage {ckpt_stage} ({label}).")
+        has_planner = ck.get("has_planner", "planner" in ck)
+        if not has_planner or "planner" not in ck:
+            raise ValueError(f"Stage 3 initialization requires a Stage 2 checkpoint with a trained planner ({label}).")
+    return ckpt_stage
+
+
+def resolve_nabla_normal(info: dict, requested: int) -> int:
+    """Return ``requested`` if compiled into the NablaEngine artifact, else fall back with a warning."""
+    variants = info.get("variants") or []
+    compiled = sorted({int(v[1]) for v in variants if isinstance(v, (list, tuple)) and len(v) >= 2})
+    if not compiled or int(requested) in compiled:
+        return int(requested)
+    fallback = 2 if 2 in compiled else compiled[-1]
+    print(
+        f"[WARN] NablaEngine artifact compiles normal modes {compiled}, not requested nabla_normal={requested}; "
+        f"using normal={fallback} without rebuilding.",
+        flush=True,
+    )
+    return fallback
+
+
+def quat_mul_wxyz(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    aw, ax, ay, az = a.unbind(-1)
+    bw, bx, by, bz = b.unbind(-1)
+    return torch.stack(
+        [
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ],
+        dim=-1,
+    )
+
+
+def euler_to_quat_wxyz(r: torch.Tensor, p: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    cr, sr = torch.cos(0.5 * r), torch.sin(0.5 * r)
+    cp, sp = torch.cos(0.5 * p), torch.sin(0.5 * p)
+    cy, sy = torch.cos(0.5 * y), torch.sin(0.5 * y)
+    return torch.stack(
+        [
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        ],
+        dim=-1,
+    )
+
+
+def init_odom_history(pos: torch.Tensor, quat: torch.Tensor, hist_len: int = ODO_HIST) -> tuple[torch.Tensor, torch.Tensor]:
+    """Newest-first pelvis pose history ``((B, ODO_HIST, 3), (B, ODO_HIST, 4))`` matching ``mdp.py``."""
+    return pos.unsqueeze(1).expand(-1, hist_len, -1).clone(), quat.unsqueeze(1).expand(-1, hist_len, -1).clone()
+
+
+def push_odom_history(
+    hp: torch.Tensor,
+    hq: torch.Tensor,
+    pos: torch.Tensor,
+    quat: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.cat((pos.unsqueeze(1), hp[:, :-1]), dim=1), torch.cat((quat.unsqueeze(1), hq[:, :-1]), dim=1)
+
+
+def estimate_odom_pose(
+    hp: torch.Tensor,
+    hq: torch.Tensor,
+    delay_s: torch.Tensor,
+    drift: torch.Tensor,
+    dt: float = ODO_DT,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Delayed interpolated pelvis pose + world XYZ drift (matching ``mdp.py:estimated_pose``)."""
+    hist_len = hp.shape[1]
+    lag = (delay_s / dt).clamp(0.0, hist_len - 1.0)
+    lower = lag.floor().long()
+    upper = (lower + 1).clamp(max=hist_len - 1)
+    frac = (lag - lower).unsqueeze(-1)
+    env = torch.arange(len(lag), device=lag.device)
+    pos = (1.0 - frac) * hp[env, lower] + frac * hp[env, upper] + drift
+    q0, q1 = hq[env, lower], hq[env, upper]
+    q1 = torch.where((q0 * q1).sum(-1, keepdim=True) < 0.0, -q1, q1)
+    q = (1.0 - frac) * q0 + frac * q1
+    w, x, y, z = (q / q.norm(dim=-1, keepdim=True).clamp_min(1e-8)).unbind(-1)
+    yaw = torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    return pos, yaw
+
+
+def build_arx_pair_to_slot(meta: dict, contact_links: list[str], info: dict | None = None) -> list[int]:
+    """Map explicit ``meta['pair_info']`` pairs AND NablaEngine virtual terrain pairs to the 13 ARX regions.
+
+    Follows ``nabla_physics.py:276-290`` so virtual terrain contacts (``info['terrain_geoms']``)
+    are never silently dropped during hindsight labeling.
+    """
+    body_to_slot = {bn: i for i, bn in enumerate(contact_links[:9])}
+    base: list[int] = []
+    for entry in meta.get("pair_info", []):
+        g0, g1, b0, b1 = entry[0], entry[1], entry[2], entry[3]
+        slot = -1
+        for g, b in ((g1, b1), (g0, b0)):
+            if "left_finger_1" in g or "left_finger_1" in b:
+                slot = 9
+                break
+            if "left_finger_2" in g or "left_finger_2" in b:
+                slot = 10
+                break
+            if "right_finger_1" in g or "right_finger_1" in b:
+                slot = 11
+                break
+            if "right_finger_2" in g or "right_finger_2" in b:
+                slot = 12
+                break
+            if b in body_to_slot:
+                slot = body_to_slot[b]
+                break
+        base.append(slot)
+    if info is None:
+        return base
+    tgeoms = info.get("terrain_geoms") or []
+    terrain = [base[int(tg[1])] if 0 <= int(tg[1]) < len(base) else -1 for tg in tgeoms]
+    return base + terrain
+
+
+def label_arx_hindsight_episode(
+    contact_force: torch.Tensor,
+    region_pos_w: torch.Tensor,
+    base_pos_w: torch.Tensor,
+    base_yaw: torch.Tensor,
+    *,
+    force_threshold: float = 1.0,
+    min_segment: int = 10,
+    horizon: int = 75,
+    footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
+):
+    """Label a completed episode across all 13 ARX regions using ``hindsight.label_episode``."""
+    T, nb = contact_force.shape
+    tgt_pos, tgt_flag, known = label_episode(
+        contact_force,
+        region_pos_w,
+        base_pos_w,
+        base_yaw,
+        force_threshold=force_threshold,
+        min_segment=min_segment,
+        horizon=horizon,
+        footprint=footprint,
+        return_known=True,
+    )
+    contact = contact_force.abs() > force_threshold
+    active = contact.float()
+    prev = torch.cat([torch.zeros_like(contact[:1]), contact[:-1]])
+    run_id = torch.cumsum((contact & ~prev).long(), dim=0) * contact
+    counts = torch.zeros(T + 1, nb, dtype=torch.long, device=contact.device).scatter_add_(0, run_id, torch.ones_like(run_id))
+    keep = contact & (counts.gather(0, run_id) >= min_segment)
+    onset = keep & ~torch.cat([torch.zeros_like(keep[:1]), keep[:-1]])
+    idx_t = torch.arange(T, device=contact.device)[:, None].expand(T, nb)
+    rc = torch.where(onset, idx_t, torch.full_like(idx_t, T)).flip(0).cummin(0).values.flip(0)
+    nxt = torch.cat([rc[1:], torch.full_like(rc[:1], T)])
+    dt_norm = ((nxt - idx_t).float() / float(max(1, horizon))).clamp(0.0, 1.0)
+    dt_norm = torch.where(tgt_flag, dt_norm, torch.ones_like(dt_norm))
+    return tgt_pos, tgt_flag, known, active, dt_norm
+
+
+def _reconstruct_cam_stack_and_pts(
+    depth_u8: torch.Tensor,
+    torso_rel: torch.Tensor,
+    R_torso: torch.Tensor,
+    odom_yaw: torch.Tensor,
+    off_torso: torch.Tensor,
+    dirs: torch.Tensor,
+    H: int,
+    W: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reconstruct ``(T, 3, H, W)`` strided ``[t, t-6, t-15]`` depth stack & 3D ray points on GPU."""
+    T = depth_u8.shape[0]
+    d = depth_u8.to(device=device, dtype=torch.float32) * (DEPTH_MAX / 255.0)
+    idx = torch.arange(T, device=device)
+    d_stack = torch.stack((d[idx], d[(idx - 6).clamp_min(0)], d[(idx - 15).clamp_min(0)]), dim=1)
+    RyT = _yaw_to_rot(odom_yaw.to(device=device, dtype=torch.float32)).transpose(-1, -2)
+    Rt = R_torso.to(device=device, dtype=torch.float32)
+    tr = torso_rel.to(device=device, dtype=torch.float32)
+    R_t2py = mm(RyT, Rt)
+    cam_pos_py = mv(RyT, tr) + mv(R_t2py, off_torso.unsqueeze(0).expand(T, -1))
+    dirs_py = torch.einsum("bij,nj->bni", R_t2py, dirs)
+    pts_py = cam_pos_py.unsqueeze(1) + d.reshape(T, -1, 1) * dirs_py
+    pts_map = pts_py.transpose(1, 2).reshape(T, 3, H, W)
+    return d_stack * (1.0 / DEPTH_MAX), pts_map
+
+
+class ArxHindsightRecorder:
+    """Compact single-frame episode recorder emitting hindsight-labeled 13-region samples only for successful episodes.
+
+    Stores quantized single-frame ``uint8`` depth (reconstructing ``[t, t-6, t-15]`` stacks and 3D ray points
+    only when committing a successful episode), reducing host RAM from >32 GiB to ~3.4 GiB at 1024 envs x 500 steps.
+    Uses ``known.all(-1)`` (matching ``stage2.py:258-267``) so right-censored samples are never treated as negatives.
+    """
+
+    def __init__(
+        self,
+        num_envs: int,
+        device: torch.device | str,
+        *,
+        max_steps: int = 500,
+        force_threshold: float = 1.0,
+        min_segment: int = 10,
+        horizon: int = 75,
+        success_phase: float = 0.9,
+        footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
+    ):
+        self.num_envs = int(num_envs)
+        self.device = torch.device(device)
+        self.max_steps = int(max_steps)
+        self.force_threshold = float(force_threshold)
+        self.min_segment = int(min_segment)
+        self.horizon = int(horizon)
+        self.success_phase = float(success_phase)
+        self.footprint = footprint
+        self.proprio = torch.zeros((self.num_envs, self.max_steps, PROPRIO_FLAT_DIM), dtype=torch.float16)
+        self.task_goal = torch.zeros((self.num_envs, self.max_steps, TASK_GOAL_DIM), dtype=torch.float32)
+        self.fwd_d = torch.zeros((self.num_envs, self.max_steps, FWD_H, FWD_W), dtype=torch.uint8)
+        self.down_d = torch.zeros((self.num_envs, self.max_steps, DOWN_H, DOWN_W), dtype=torch.uint8)
+        self.torso_rel = torch.zeros((self.num_envs, self.max_steps, 3), dtype=torch.float16)
+        self.torso_R = torch.zeros((self.num_envs, self.max_steps, 3, 3), dtype=torch.float16)
+        self.odom_yaw = torch.zeros((self.num_envs, self.max_steps), dtype=torch.float32)
+        self.obj_state = torch.zeros((self.num_envs, self.max_steps, OBJ_STATE_DIM), dtype=torch.float32)
+        self.contact_force = torch.zeros((self.num_envs, self.max_steps, NUM_REGIONS), dtype=torch.float32)
+        self.region_pos_w = torch.zeros((self.num_envs, self.max_steps, NUM_REGIONS, 3), dtype=torch.float32)
+        self.base_pos_w = torch.zeros((self.num_envs, self.max_steps, 3), dtype=torch.float32)
+        self.base_yaw = torch.zeros((self.num_envs, self.max_steps), dtype=torch.float32)
+        self.grip_cmd = torch.zeros((self.num_envs, self.max_steps, 2), dtype=torch.float32)
+        self.length = np.zeros(self.num_envs, dtype=np.int64)
+        self.start_phase = np.zeros(self.num_envs, dtype=np.float32)
+        self.max_phase = np.zeros(self.num_envs, dtype=np.float32)
+        self.started = np.zeros(self.num_envs, dtype=bool)
+        self.kept_episodes = 0
+        self.dropped_episodes = 0
+        self.total_samples = 0
+
+    def discard(self, env_ids: torch.Tensor | np.ndarray) -> None:
+        ids_np = env_ids.detach().cpu().numpy().reshape(-1) if torch.is_tensor(env_ids) else np.asarray(env_ids).reshape(-1)
+        if len(ids_np) == 0:
+            return
+        self.length[ids_np] = 0
+        self.start_phase[ids_np] = 0.0
+        self.max_phase[ids_np] = 0.0
+        self.started[ids_np] = False
+
+    @torch.no_grad()
+    def step(
+        self,
+        *,
+        proprio: torch.Tensor,
+        task_goal: torch.Tensor,
+        fwd_depth: torch.Tensor,
+        down_depth: torch.Tensor,
+        torso_rel: torch.Tensor,
+        torso_R: torch.Tensor,
+        odom_yaw: torch.Tensor,
+        obj_state: torch.Tensor,
+        contact_force: torch.Tensor,
+        region_pos_w: torch.Tensor,
+        base_pos_w: torch.Tensor,
+        base_yaw: torch.Tensor,
+        grip_cmd: torch.Tensor,
+        phase: torch.Tensor,
+    ) -> None:
+        ph_np = phase.detach().float().cpu().numpy()
+        first = ~self.started
+        self.start_phase[first] = ph_np[first]
+        self.started[:] = True
+        np.maximum(self.max_phase, ph_np, out=self.max_phase)
+
+        keep_ids = np.flatnonzero(self.length < self.max_steps)
+        if len(keep_ids) == 0:
+            return
+        idx_t = torch.from_numpy(keep_ids)
+        pos_t = torch.from_numpy(self.length[keep_ids])
+        self.proprio[idx_t, pos_t] = proprio[idx_t].half().cpu()
+        self.task_goal[idx_t, pos_t] = task_goal[idx_t].float().cpu()
+        self.fwd_d[idx_t, pos_t] = (fwd_depth[idx_t].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu()
+        self.down_d[idx_t, pos_t] = (down_depth[idx_t].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu()
+        self.torso_rel[idx_t, pos_t] = torso_rel[idx_t].half().cpu()
+        self.torso_R[idx_t, pos_t] = torso_R[idx_t].half().cpu()
+        self.odom_yaw[idx_t, pos_t] = odom_yaw[idx_t].float().cpu()
+        self.obj_state[idx_t, pos_t] = obj_state[idx_t].float().cpu()
+        self.contact_force[idx_t, pos_t] = contact_force[idx_t].float().cpu()
+        self.region_pos_w[idx_t, pos_t] = region_pos_w[idx_t].float().cpu()
+        self.base_pos_w[idx_t, pos_t] = base_pos_w[idx_t].float().cpu()
+        self.base_yaw[idx_t, pos_t] = base_yaw[idx_t].float().cpu()
+        self.grip_cmd[idx_t, pos_t] = grip_cmd[idx_t].float().cpu()
+        self.length[keep_ids] += 1
+
+    @torch.no_grad()
+    def finish(
+        self,
+        done_ids: torch.Tensor,
+        failed: torch.Tensor,
+        plan_buf: DualCamPlannerBuffer,
+        cam: DualDepthCameraGPU | None = None,
+    ) -> int:
+        ids_np = done_ids.detach().cpu().numpy().reshape(-1)
+        fail_np = failed.detach().cpu().numpy().reshape(-1).astype(bool)
+        added = 0
+        dev = plan_buf.device
+        for e, is_fail in zip(ids_np, fail_np, strict=True):
+            T = int(self.length[e])
+            sp = float(self.start_phase[e])
+            ep = float(self.max_phase[e])
+            self.length[e] = 0
+            self.start_phase[e] = 0.0
+            self.max_phase[e] = 0.0
+            self.started[e] = False
+            ok = T >= 2 and episode_success_reference(sp, ep, failed=bool(is_fail), any_start=True)
+            if ok and ep < self.success_phase - 1e-4:
+                ok = False
+            if not ok:
+                self.dropped_episodes += 1
+                continue
+            tgt_pos, tgt_flag, known, active, dt_norm = label_arx_hindsight_episode(
+                self.contact_force[e, :T],
+                self.region_pos_w[e, :T],
+                self.base_pos_w[e, :T],
+                self.base_yaw[e, :T],
+                force_threshold=self.force_threshold,
+                min_segment=self.min_segment,
+                horizon=self.horizon,
+                footprint=self.footprint,
+            )
+            # Match stage2.py:258-267: keep only frames where ALL regions are uncensored.
+            valid_step = known.all(dim=-1)
+            if not valid_step.any():
+                continue
+            s_idx = valid_step.nonzero(as_tuple=False).squeeze(-1)
+            if cam is not None:
+                fwd_stack, fwd_pts = _reconstruct_cam_stack_and_pts(
+                    self.fwd_d[e, :T], self.torso_rel[e, :T], self.torso_R[e, :T], self.odom_yaw[e, :T],
+                    cam.fwd_off_torso, cam.fwd_dirs, FWD_H, FWD_W, dev,
+                )
+                down_stack, down_pts = _reconstruct_cam_stack_and_pts(
+                    self.down_d[e, :T], self.torso_rel[e, :T], self.torso_R[e, :T], self.odom_yaw[e, :T],
+                    cam.down_off_torso, cam.down_dirs, DOWN_H, DOWN_W, dev,
+                )
+                fwd_stack, fwd_pts = fwd_stack[s_idx.to(dev)], fwd_pts[s_idx.to(dev)]
+                down_stack, down_pts = down_stack[s_idx.to(dev)], down_pts[s_idx.to(dev)]
+            else:
+                n_s = len(s_idx)
+                fwd_stack = torch.zeros((n_s, 3, FWD_H, FWD_W), device=dev)
+                fwd_pts = torch.zeros((n_s, 3, FWD_H, FWD_W), device=dev)
+                down_stack = torch.zeros((n_s, 3, DOWN_H, DOWN_W), device=dev)
+                down_pts = torch.zeros((n_s, 3, DOWN_H, DOWN_W), device=dev)
+            pack = {
+                "tgt_pos_b": tgt_pos[s_idx].to(dev),
+                "tgt_valid": tgt_flag[s_idx].to(dev),
+                "tgt_active": active[s_idx].to(dev),
+                "tgt_dt": dt_norm[s_idx].to(dev),
+                "tgt_grip": self.grip_cmd[e, s_idx].to(dev),
+            }
+            plan_buf.add(
+                self.proprio[e, s_idx].to(dev),
+                self.task_goal[e, s_idx].to(dev),
+                fwd_stack,
+                fwd_pts,
+                down_stack,
+                down_pts,
+                pack,
+                self.obj_state[e, s_idx].to(dev),
+            )
+            n_add = len(s_idx)
+            self.kept_episodes += 1
+            self.total_samples += n_add
+            added += n_add
+        return added
+
+
 
 def _make_pinhole_dirs(H: int, W: int, fovx_deg: float, fovy_deg: float, pitch_deg: float, device: torch.device) -> torch.Tensor:
     ty = math.tan(math.radians(fovx_deg) / 2.0)
@@ -111,6 +556,7 @@ def _make_pinhole_dirs(H: int, W: int, fovx_deg: float, fovy_deg: float, pitch_d
     c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
     R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float32)
     return torch.tensor(d @ R.T, dtype=torch.float32, device=device).contiguous()
+
 
 
 class DualDepthCameraGPU:
@@ -269,6 +715,7 @@ class DualDepthCameraGPU:
             self.fwd_off_torso, self.fwd_dirs, self.fwd_ray_off, FWD_H, FWD_W, noise_scale,
         )
         return d_dn, p_dn, d_fw, p_fw
+
 
 
 class DownDepthEncoder(nn.Module):
@@ -636,31 +1083,41 @@ def assemble_dualcam_obs(
     use_planner_mask: torch.Tensor | None = None,
     render_forward: bool = False,
     odom_offset: torch.Tensor | None = None,
+    odom_pos: torch.Tensor | None = None,
+    odom_yaw: torch.Tensor | None = None,
+    obs_noise: dict[str, float] | None = None,
 ):
     """Build (vec_obs_611, down_stack, critic_obs_720, pack) cleanly for BOTH Stage 1 (down cam) & Stage 2 (dual cam)."""
     B = qpos.shape[0]
     p = qpos[:, 0:3]
-    p_est = p + odom_offset if odom_offset is not None else p
+    p_est = odom_pos if odom_pos is not None else (p + odom_offset if odom_offset is not None else p)
     R = quat_to_mat(qpos[:, 3:7])
     yaw = _heading(R)
     RyT = yaw_mat(R).transpose(-1, -2)
+    yaw_est = odom_yaw if odom_yaw is not None else yaw
+    Ry_est = _yaw_to_rot(yaw_est) if odom_yaw is not None else yaw_mat(R)
+    RyT_est = Ry_est.transpose(-1, -2)
 
     p_flat = prop_hist.reshape(B, -1)
     scan_gt = helper.hmap.sample(p, yaw)
 
     g_pos_w = helper.ds.goal_pos_w[frame_idx]
     g_yaw = helper.ds.goal_yaw[frame_idx]
-    g_rel = mv(RyT, g_pos_w - p_est)
-    g_cmd = torch.stack([g_rel[:, 0], g_rel[:, 1], torch.atan2(torch.sin(g_yaw - yaw), torch.cos(g_yaw - yaw))], dim=-1)
-    g_cmd_in = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.05 * noise_scale) if noise_scale > 0 else g_cmd
+    g_rel = mv(RyT_est, g_pos_w - p_est)
+    g_cmd = torch.stack([g_rel[:, 0], g_rel[:, 1], torch.atan2(torch.sin(g_yaw - yaw_est), torch.cos(g_yaw - yaw_est))], dim=-1)
+    g_amp = float(obs_noise.get("goal_command", 0.0)) if obs_noise is not None else (0.05 * noise_scale)
+    g_cmd_in = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * g_amp if g_amp > 0 else g_cmd
 
-    obj_obs_gt, _ = helper.build_generic_obj_obs_and_tokens(qpos, qvel, locked, frame_idx, noise_scale=noise_scale)
+    obj_obs_gt, _ = helper.build_generic_obj_obs_and_tokens(
+        qpos, qvel, locked, frame_idx, noise_scale=noise_scale, odom_pos=p_est, odom_yaw=yaw_est
+    )
     obj_state_gt = obj_obs_gt[:, :OBJ_STATE_DIM]
     obj_goal = obj_obs_gt[:, OBJ_STATE_DIM:]
     task_goal = torch.cat([g_cmd_in, obj_goal], dim=-1)
 
+    c_amp = float(obs_noise.get("contact_targets", 0.0)) if obs_noise is not None else None
     ref_cond, tgt_pos_b, tgt_valid, tgt_active, tgt_dt, tgt_grip = helper.reference_contact_cond(
-        qpos, frame_idx, noise_scale=noise_scale
+        qpos, frame_idx, noise_scale=noise_scale, odom_pos=p_est, odom_yaw=yaw_est, contact_noise=c_amp
     )
 
     need_fwd = render_forward or (planner is not None and (use_planner_mask is not None or eta_obs > 0.0))
@@ -688,9 +1145,8 @@ def assemble_dualcam_obs(
         plan_cond = plan_cond.float()
         pred_obj_obs = pred_obj_obs.float()
         # Official ACP world-anchored planned contact targets for `track_planned_contact` reward
-        Ry = yaw_mat(R.detach())
         plan_pos_b13 = p_out["pos_b"].float()
-        plan_pos_w13 = p.detach().unsqueeze(1) + mv(Ry.unsqueeze(1), plan_pos_b13)
+        plan_pos_w13 = p_est.detach().unsqueeze(1) + mv(Ry_est.detach().unsqueeze(1), plan_pos_b13)
         plan_valid13 = (torch.sigmoid(p_out["valid_logit"].float()) > 0.5).float()
         plan_active13 = torch.sigmoid(p_out["active_logit"].float())
         plan_dt13 = p_out["dt"].float()
@@ -772,6 +1228,8 @@ class DualCamConfig:
     dataset: str = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts_stride"
     run_name: str = "arx_dualcam_s1s2_v1"
     log_root: str = "logs/instinct_rl/g1AcpArxDualCamV1"
+    log_dir: str = ""
+    device: str = "cuda:0"
     arch: str = "sm_86"
     islands: bool = True
     use_compile: bool = True
@@ -780,6 +1238,10 @@ class DualCamConfig:
     stage: int = 1
     verify: bool = False
     auto_stage2: bool = True
+    allow_scratch: bool = False
+    resume: bool = False
+    resume_path: str = ""
+    resume_actor_freeze_iters: int = 0
     load_stage1: str = ""
     num_envs: int = 1024
     bptt_batch: int = 1024
@@ -790,18 +1252,27 @@ class DualCamConfig:
     s2_iters: int = 4000
     s2_eta_start: float = 0.0
     s2_eta_warmup_iters: int = 1500
+    eta_obs_start_iter: int = 0
+    eta_rew_start_iter: int = 0
+    eta_ann_iters: int = 1500
+    eta_gate_min_replay: int = 0
+    eta_gate_max_wait: int = 2000
     action_scale: float = 0.25
+    action_delay_max_substeps: int = 4
     action_noise: float = 0.04
     imagine_action_noise: float = 0.04
     gamma: float = 0.99
     lam: float = 0.95
     pods_steps: int = 8
-    pods_batch: int = 8192
+    pods_batch: int = 4096
     pods_lr: float = 6e-4
     pods_step_rms: float = 0.03
     pods_step_floor: float = 0.08
+    pods_decay_iters: int = 0
     pods_clip: float = 3.0
     pods_max_rad: float = 0.15
+    nabla_normal: int = 2
+    stopgrad_contact_acc: bool = False
     soft_term_softness: float = 0.05
     ring_buffer_steps: int = 16
     actor_ema: float = 0.005
@@ -811,12 +1282,28 @@ class DualCamConfig:
     v_max: float = 42.0
     term_penalty: float = 0.5
     planner_lr: float = 1e-3
+    planner_weight_decay: float = 1e-4
     planner_batch: int = 256
     planner_updates_per_iter: int = 2
+    planner_grad_accum: int = 1
+    planner_min_replay: int = 256
     planner_buffer_cap: int = 32000
+    hindsight_enabled: bool = True
+    hindsight_max_steps: int = 500
+    hindsight_force_threshold: float = 1.0
+    hindsight_min_segment: int = 10
+    hindsight_horizon: int = 75
+    hindsight_success_phase: float = 0.9
+    dr_enabled: bool = True
     dr_scale: float = 1.0
     obs_noise_scale: float = 0.5
-    # ACP original Table S2 / acp_env_cfg.py reset & odometry randomization
+    obs_noise: dict[str, float] | None = None
+    # ACP Table S2 / acp_env_cfg.py reset, DR & odometry randomization
+    reset_pose_ranges: tuple[tuple[float, float], ...] = _DEFAULT_RESET_POSE_RANGES
+    reset_vel_ranges: tuple[tuple[float, float], ...] = _DEFAULT_RESET_VEL_RANGES
+    reset_joint_pos_range: tuple[float, float] = (-0.10, 0.10)
+    hand_contact_pose_scale: float = 0.25
+    # Legacy symmetric scalar overrides (kept for backward compatibility)
     reset_pose_xy: float = 0.05
     reset_pose_z: float = 0.01
     reset_pose_rp: float = 0.10
@@ -826,9 +1313,19 @@ class DualCamConfig:
     reset_ang_rp: float = 0.52
     reset_ang_yaw: float = 0.78
     reset_joint_pos: float = 0.10
+    joint_bias_range: float = 0.01
     ankle_bias_range: float = 0.03
+    kp_scale_range: tuple[float, float] = (0.9, 1.1)
+    kd_scale_range: tuple[float, float] = (0.9, 1.1)
+    friction_range: tuple[float, float] = (0.3, 1.2)
+    torso_com_range: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
+        (-0.025, 0.025),
+        (-0.05, 0.05),
+        (-0.05, 0.05),
+    )
     odom_xy_radius: float = 0.05
     odom_z_range: float = 0.05
+    odom_delay_range_s: tuple[float, float] = (0.05, 0.10)
     eval_interval: int = 500
     save_interval: int = 500
     log_interval: int = 25
@@ -967,19 +1464,45 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
     from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
 
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        raise RuntimeError(
+            f"ARX Nabla tasks do not yet support distributed multi-GPU training (WORLD_SIZE={world_size})."
+        )
+    if cfg.resume and not cfg.resume_path:
+        raise ValueError("cfg.resume=True requires cfg.resume_path to be set.")
+    if cfg.stage == 2 and not cfg.resume and not cfg.load_stage1 and not cfg.allow_scratch:
+        raise ValueError(
+            "Stage 2 training requires a Stage 1 checkpoint (load_stage1) or same-stage resume (resume_path); "
+            "pass allow_scratch=True only if intentionally training Stage 2 from scratch."
+        )
+
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
-    device = torch.device("cuda")
+    device = torch.device(cfg.device if cfg.device else "cuda:0")
+    if device.type != "cuda":
+        raise ValueError(f"ARX Nabla training requires a CUDA device, got {device}.")
+    torch.cuda.set_device(device)
 
     meta_path, meta = build_or_load_arx_dynamic_nabla(arch=cfg.arch, with_dr=True, islands=cfg.islands, dualcam=True)
     with arx_variant():
-        info = torch_ffi.init(device="cuda", artifact=meta["artifact"])
-    torch_ffi.set_terrain(make_nabla_terrain(), device="cuda")
+        info = torch_ffi.init(device=str(device), artifact=meta["artifact"])
+    torch_ffi.set_terrain(make_nabla_terrain(), device=str(device))
+    nabla_normal = resolve_nabla_normal(info, cfg.nabla_normal)
 
     ds = load_arx_dynamic_dataset(cfg.dataset, meta, device=device)
     helper = GenericArxEnvHelper(ds, meta, device=device)
     cam = DualDepthCameraGPU(meta, ds, device=device)
     sampler = AdaptiveBinSampler(ds, bin_frames=50, device=device)
+    has_contacts = bool(info.get("contact_forces"))
+    if cfg.stage == 2 and cfg.hindsight_enabled and not has_contacts:
+        raise RuntimeError(
+            "Stage 2 hindsight contact labeling requires contact_forces export in the NablaEngine artifact."
+        )
+    pair_to_slot_list = build_arx_pair_to_slot(meta, list(ds.contact_links), info=info) if has_contacts else []
+    pair_to_slot = torch.tensor(pair_to_slot_list, dtype=torch.int64, device=device) if pair_to_slot_list else None
+    con_mode = (info.get("contact_forces") or {}).get("mode", "last") if has_contacts else "last"
+    con_substeps = 1 if con_mode == "last" else 4
 
     ac = DualCamTrackerAC().to(device)
     ac_ema = DualCamTrackerAC().to(device)
@@ -989,35 +1512,76 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
     planner = DualCamAttentionContactPlanner().to(device)
     configure_arx_networks(ac, ac_ema, planner, cfg)
-    opt_planner = torch.optim.AdamW(planner.parameters(), lr=cfg.planner_lr, weight_decay=1e-4, fused=True)
+    opt_planner = torch.optim.AdamW(
+        planner.parameters(), lr=cfg.planner_lr, weight_decay=cfg.planner_weight_decay, fused=True
+    )
 
     def update_planner(plan_buf):
-        # One complete minibatch per AdamW step, with FP32 targets, loss and optimizer state.
-        pr, tg, fs, fp, dsk, dp, *targets = plan_buf.sample(cfg.planner_batch)
-        out = planner(pr, tg, fs, fp, dsk, dp)
-        loss, metrics = compute_dualcam_planner_loss(out, *targets)
+        accum = max(1, int(cfg.planner_grad_accum))
+        micro_bs = max(1, int(cfg.planner_batch) // accum)
         opt_planner.zero_grad(set_to_none=True)
-        loss.backward()
+        last_metrics = None
+        for _ in range(accum):
+            pr, tg, fs, fp, dsk, dp, *targets = plan_buf.sample(micro_bs)
+            out = planner(pr, tg, fs, fp, dsk, dp)
+            loss, last_metrics = compute_dualcam_planner_loss(out, *targets)
+            (loss / float(accum)).backward()
         norm = torch.nn.utils.clip_grad_norm_(planner.parameters(), 1.0)
         if torch.isfinite(norm):
             opt_planner.step()
-        return metrics
+        return last_metrics
 
-    if cfg.load_stage1:
+    resume_ck = None
+    cross_stage_loaded = False
+    if cfg.resume:
+        resume_ck = torch.load(cfg.resume_path, map_location=device, weights_only=False)
+        validate_arx_checkpoint(resume_ck, cfg.stage, purpose="resume", path=cfg.resume_path)
+        ac.load_state_dict(resume_ck.get("ac_raw", resume_ck["ac"]))
+        ac_ema.load_state_dict(resume_ck.get("ac_ema", resume_ck["ac"]))
+        if "planner" in resume_ck:
+            planner.load_state_dict(resume_ck["planner"])
+        if "opt_planner" in resume_ck:
+            opt_planner.load_state_dict(resume_ck["opt_planner"])
+        if "sampler_fail_ema" in resume_ck and tuple(resume_ck["sampler_fail_ema"].shape) == tuple(sampler.fail_ema.shape):
+            sampler.fail_ema.copy_(resume_ck["sampler_fail_ema"].to(device))
+        print(
+            f"[RESUME] Same-stage Stage {cfg.stage} checkpoint restored from {cfg.resume_path} "
+            f"(it={resume_ck.get('iteration', resume_ck.get('it', 0))})",
+            flush=True,
+        )
+    elif cfg.load_stage1:
         ck = torch.load(cfg.load_stage1, map_location=device, weights_only=False)
-        ac.load_state_dict(ck["ac"])
-        ac_ema.load_state_dict(ck.get("ac_ema", ck["ac"]))
+        if cfg.stage == 2:
+            validate_arx_checkpoint(ck, 2, purpose="init", path=cfg.load_stage1)
+        best_tag = str(ck.get("best_tag", "")).upper()
+        if best_tag == "RAW" and "ac_raw" in ck:
+            selected_ac = ck["ac_raw"]
+        elif best_tag == "EMA" and "ac_ema" in ck:
+            selected_ac = ck["ac_ema"]
+        else:
+            selected_ac = ck["ac"]
+        ac.load_state_dict(selected_ac)
+        ac_ema.load_state_dict(ck.get("ac_ema", selected_ac))
         if "planner" in ck:
             planner.load_state_dict(ck["planner"])
-        print(f"[INFO] Loaded Dual-Camera Stage 1 checkpoint: {cfg.load_stage1}", flush=True)
+        cross_stage_loaded = True
+        print(
+            f"[INIT] Loaded Stage {parse_ckpt_stage(ck)} checkpoint for Stage {cfg.stage}: "
+            f"{cfg.load_stage1} (best_tag={best_tag or 'default'})",
+            flush=True,
+        )
 
-    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-    log_dir = Path(cfg.log_root) / f"{stamp}_{cfg.run_name}"
+    if cfg.log_dir:
+        log_dir = Path(cfg.log_dir)
+    else:
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        log_dir = Path(cfg.log_root) / f"{stamp}_{cfg.run_name}"
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     print(
         f"[INFO] Dual-Camera Dynamic ARX ACP ready: Cam1=Down {DOWN_PITCH_DEG}deg {DOWN_H}x{DOWN_W} | "
-        f"Cam2=Fwd {FWD_PITCH_DEG}deg {FWD_H}x{FWD_W} | stage={cfg.stage} auto_s2={cfg.auto_stage2} | log_dir={log_dir}",
+        f"Cam2=Fwd {FWD_PITCH_DEG}deg {FWD_H}x{FWD_W} | stage={cfg.stage} resume={cfg.resume} "
+        f"auto_s2={cfg.auto_stage2} normal={nabla_normal} dr_enabled={cfg.dr_enabled} | log_dir={log_dir}",
         flush=True,
     )
 
@@ -1031,119 +1595,169 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     scale_vec = torch.full((ACT_DIM,), cfg.action_scale, dtype=torch.float32, device=device)
     scale_vec[29:31] = 1.0
     N = cfg.num_envs
+    dr_scale = cfg.dr_scale if cfg.dr_enabled else 0.0
+    obs_noise_eff = (cfg.obs_noise or {}) if cfg.dr_enabled else {
+        "ang_vel": 0.0,
+        "projected_gravity": 0.0,
+        "joint_pos": 0.0,
+        "joint_vel": 0.0,
+        "contact_targets": 0.0,
+        "goal_command": 0.0,
+    }
+    obs_noise_scale_eff = cfg.obs_noise_scale if cfg.dr_enabled else 0.0
 
     jnt_names = list(meta["robot_joint_names"])
     jnt_lo = torch.tensor([r[0] for r in meta["robot_jnt_range"]], dtype=torch.float32, device=device)
     jnt_hi = torch.tensor([r[1] for r in meta["robot_jnt_range"]], dtype=torch.float32, device=device)
     bias_scale_vec = torch.tensor(
-        [cfg.ankle_bias_range if "ankle" in jn else 0.01 for jn in jnt_names],
+        [cfg.ankle_bias_range if "ankle" in jn else cfg.joint_bias_range for jn in jnt_names],
         dtype=torch.float32,
         device=device,
     )
     robot_q_idx = helper.robot_q_idx
 
-    def sample_dr(n: int):
+    def sample_startup_dr(n: int):
+        """Table S2 dynamics DR sampled ONCE per env at simulation startup (``mode='startup'``).
+
+        NOTE: Torso added mass (-2..+4 kg), leg link pseudo-inertia (x0.85..1.15), and joint armature
+        (x0.9..1.1) are not currently exported by the compiled ARX NablaEngine ``.so`` artifact (which
+        exposes ``params.actuator_kp``, ``params.actuator_kv``, ``torso_link`` CoM offset, and scalar
+        ``friction``). Those fields remain documented here pending backend support.
+        """
         pw = torch.zeros((n, com_words), dtype=torch.float32, device=device)
-        s = cfg.dr_scale
-        pw[:, 0:3] = (2.0 * torch.rand((n, 3), device=device) - 1.0) * (0.025 * s)
+        s = dr_scale
+        if s > 0.0:
+            for axis, (lo, hi) in enumerate(cfg.torso_com_range):
+                pw[:, axis] = (lo + torch.rand((n,), device=device) * (hi - lo)) * s
         kp_scale = torch.ones((n, kp_len), device=device)
         kv_scale = torch.ones((n, kv_len), device=device)
-        if s > 0:
-            kp_scale[:, :29] = 1.0 + (2.0 * torch.rand((n, 29), device=device) - 1.0) * (0.10 * s)
-            kv_scale[:, :29] = 1.0 + (2.0 * torch.rand((n, 29), device=device) - 1.0) * (0.10 * s)
+        if s > 0.0:
+            kp_lo, kp_hi = cfg.kp_scale_range
+            kd_lo, kd_hi = cfg.kd_scale_range
+            kp_scale[:, :29] = 1.0 + (kp_lo - 1.0 + torch.rand((n, 29), device=device) * (kp_hi - kp_lo)) * s
+            kv_scale[:, :29] = 1.0 + (kd_lo - 1.0 + torch.rand((n, 29), device=device) * (kd_hi - kd_lo)) * s
         pw[:, kp0 : kp0 + kp_len] = nom_kp.unsqueeze(0) * kp_scale
         pw[:, kv0 : kv0 + kv_len] = nom_kv.unsqueeze(0) * kv_scale
-        fric = 1.0 + (2.0 * torch.rand((n,), device=device) - 1.0) * (0.15 * s)
-        # Table S2: non-ankle joints +-0.01 rad, ankle joints +-0.03 rad
+        if s > 0.0:
+            f_lo, f_hi = cfg.friction_range
+            fric = 1.0 + (f_lo - 1.0 + torch.rand((n,), device=device) * (f_hi - f_lo)) * s
+        else:
+            fric = torch.ones((n,), dtype=torch.float32, device=device)
         enc_bias = (2.0 * torch.rand((n, 29), device=device) - 1.0) * (bias_scale_vec.unsqueeze(0) * s)
-        # Table S2: per-episode pelvis odometry drift in XY disk (0.05 m) and Z (+-0.05 m)
-        odom = torch.zeros((n, 3), dtype=torch.float32, device=device)
+        return pw, fric, enc_bias
+
+    def sample_episode_dr(n: int):
+        """Table S2 per-episode DR: odometry drift/delay and integer substep action lag (0..max_lag)."""
+        s = dr_scale
+        odom_drift = torch.zeros((n, 3), dtype=torch.float32, device=device)
+        odom_delay = torch.zeros((n,), dtype=torch.float32, device=device)
         if s > 0.0 and (cfg.odom_xy_radius > 0.0 or cfg.odom_z_range > 0.0):
             rad = torch.sqrt(torch.rand((n,), device=device)) * (cfg.odom_xy_radius * s)
             ang = torch.rand((n,), device=device) * (2.0 * math.pi)
-            odom[:, 0] = rad * torch.cos(ang)
-            odom[:, 1] = rad * torch.sin(ang)
-            odom[:, 2] = (2.0 * torch.rand((n,), device=device) - 1.0) * (cfg.odom_z_range * s)
-        return pw, fric, enc_bias, odom
-
-    def _quat_mul_wxyz(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        aw, ax, ay, az = a.unbind(-1)
-        bw, bx, by, bz = b.unbind(-1)
-        return torch.stack(
-            [
-                aw * bw - ax * bx - ay * by - az * bz,
-                aw * bx + ax * bw + ay * bz - az * by,
-                aw * by - ax * bz + ay * bw + az * bx,
-                aw * bz + ax * by - ay * bx + az * bw,
-            ],
-            dim=-1,
+            odom_drift[:, 0] = rad * torch.cos(ang)
+            odom_drift[:, 1] = rad * torch.sin(ang)
+            odom_drift[:, 2] = (2.0 * torch.rand((n,), device=device) - 1.0) * (cfg.odom_z_range * s)
+        if s > 0.0:
+            d_lo, d_hi = cfg.odom_delay_range_s
+            if d_hi > 0.0:
+                odom_delay = (d_lo + torch.rand((n,), device=device) * max(0.0, d_hi - d_lo)) * s
+        max_lag = max(0, int(cfg.action_delay_max_substeps)) if s > 0.0 else 0
+        lag = (
+            torch.randint(0, max_lag + 1, (n,), dtype=torch.long, device=device)
+            if max_lag > 0
+            else torch.zeros((n,), dtype=torch.long, device=device)
         )
-
-    def _euler_to_quat_wxyz(r: torch.Tensor, p: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        cr, sr = torch.cos(0.5 * r), torch.sin(0.5 * r)
-        cp, sp = torch.cos(0.5 * p), torch.sin(0.5 * p)
-        cy, sy = torch.cos(0.5 * y), torch.sin(0.5 * y)
-        return torch.stack(
-            [
-                cr * cp * cy + sr * sp * sy,
-                sr * cp * cy - cr * sp * sy,
-                cr * sp * cy + sr * cp * sy,
-                cr * cp * sy - sr * sp * cy,
-            ],
-            dim=-1,
-        )
+        return odom_drift, odom_delay, lag
 
     def sample_reset_state(f_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """ACP original Table S2 / acp_env_cfg.py reset pose, velocity & joint randomization."""
+        """Asymmetric Table S2 / acp_env_cfg.py reset pose, velocity & joint randomization.
+
+        Properly rotates world-frame angular velocity noise into MuJoCo's body-local free-joint frame:
+        ``omega_body_new = R_new^T (R_ref omega_body_ref + noise_world)``.
+        """
         q = ds.qpos[f_idx].clone()
         v = ds.qvel[f_idx].clone()
-        s = cfg.dr_scale
+        s = dr_scale
         if s <= 0.0:
             return q, v
         m = len(f_idx)
-        # Scale root XY/yaw noise down on active hand-contact frames to avoid shoving grippers inside objects.
         hand_contact = ds.region_flag[f_idx, 7:13].any(dim=-1)
-        pose_s = torch.where(hand_contact, 0.25, 1.0) * s
+        pose_s = torch.where(hand_contact, float(cfg.hand_contact_pose_scale), 1.0) * s
 
-        def _u(shape):
-            return 2.0 * torch.rand(shape, device=device) - 1.0
+        def _range(lohi: tuple[float, float], scale: float | torch.Tensor) -> torch.Tensor:
+            lo, hi = float(lohi[0]), float(lohi[1])
+            return (lo + torch.rand((m,), device=device) * (hi - lo)) * scale
 
-        # Root position noise (non-negative Z lift prevents foot penetration on flat/bank surfaces)
-        q[:, 0] += _u((m,)) * cfg.reset_pose_xy * pose_s
-        q[:, 1] += _u((m,)) * cfg.reset_pose_xy * pose_s
-        q[:, 2] += torch.rand((m,), device=device) * (2.0 * cfg.reset_pose_z * s)
+        R_ref = quat_to_mat(q[:, 3:7])
+        pr = cfg.reset_pose_ranges
+        q[:, 0] += _range(pr[0], pose_s)
+        q[:, 1] += _range(pr[1], pose_s)
+        q[:, 2] += _range(pr[2], s)
 
-        # World-frame root orientation noise (roll, pitch, yaw)
-        dq = _euler_to_quat_wxyz(
-            _u((m,)) * cfg.reset_pose_rp * pose_s,
-            _u((m,)) * cfg.reset_pose_rp * pose_s,
-            _u((m,)) * cfg.reset_pose_yaw * pose_s,
+        dq = euler_to_quat_wxyz(
+            _range(pr[3], pose_s),
+            _range(pr[4], pose_s),
+            _range(pr[5], pose_s),
         )
-        q_rot = _quat_mul_wxyz(dq, q[:, 3:7])
+        q_rot = quat_mul_wxyz(dq, q[:, 3:7])
         q[:, 3:7] = q_rot / q_rot.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        R_new = quat_to_mat(q[:, 3:7])
 
-        # Joint position noise clamped to joint limits
-        qj = q[:, robot_q_idx] + _u((m, 29)) * (cfg.reset_joint_pos * s)
+        j_lo, j_hi = float(cfg.reset_joint_pos_range[0]), float(cfg.reset_joint_pos_range[1])
+        qj = q[:, robot_q_idx] + (j_lo + torch.rand((m, 29), device=device) * (j_hi - j_lo)) * s
         q[:, robot_q_idx] = torch.clamp(qj, jnt_lo.unsqueeze(0), jnt_hi.unsqueeze(0))
 
-        # Root linear & angular velocity noise
-        v[:, 0] += _u((m,)) * (cfg.reset_vel_xy * s)
-        v[:, 1] += _u((m,)) * (cfg.reset_vel_xy * s)
-        v[:, 2] += _u((m,)) * (cfg.reset_vel_z * s)
-        v[:, 3] += _u((m,)) * (cfg.reset_ang_rp * s)
-        v[:, 4] += _u((m,)) * (cfg.reset_ang_rp * s)
-        v[:, 5] += _u((m,)) * (cfg.reset_ang_yaw * s)
+        vr = cfg.reset_vel_ranges
+        v[:, 0] += _range(vr[0], s)
+        v[:, 1] += _range(vr[1], s)
+        v[:, 2] += _range(vr[2], s)
+        w_noise_w = torch.stack((_range(vr[3], s), _range(vr[4], s), _range(vr[5], s)), dim=-1)
+        w_world = mv(R_ref, v[:, 3:6]) + w_noise_w
+        v[:, 3:6] = mv(R_new.transpose(-1, -2), w_world)
         return q, v
 
-    pw_env, fric_env, bias_env, odom_env = sample_dr(N)
+    def _exec_step(q_in, v_in, w_in, ctrl_prev_in, ctrl_now_in, lag_in, fric_in, pw_in, *, want_contacts: bool = False):
+        if cfg.action_delay_max_substeps > 0 and dr_scale > 0.0:
+            ctrl_arg = make_delayed_ctrl(ctrl_prev_in, ctrl_now_in, lag_in, substeps=4)
+        else:
+            ctrl_arg = ctrl_now_in
+        return torch_ffi.step(
+            q_in,
+            v_in,
+            w_in,
+            ctrl_arg,
+            fric_in,
+            pw_in,
+            iterations=10,
+            substeps=4,
+            normal=nabla_normal,
+            contacts=want_contacts and has_contacts,
+        )
+
+    def _extract_region_forces(raw_con) -> torch.Tensor:
+        if not has_contacts or pair_to_slot is None:
+            return torch.zeros((N, NUM_REGIONS), dtype=torch.float32, device=device)
+        red = torch_ffi.reduce_contacts(raw_con, pair_to_slot, NUM_REGIONS, con_substeps)
+        fxyz = red["force_xyz"]
+        body_fz = fxyz[:, :, :9, 2].abs().amax(dim=1)
+        grip_fn = fxyz[:, :, 9:13, :].norm(dim=-1).amax(dim=1)
+        return torch.cat((body_fz, grip_fn), dim=-1)
+
+    # Startup DR sampled ONCE per env (persists across resets!)
+    pw_env, fric_env, bias_env = sample_startup_dr(N)
+    odom_drift_env, odom_delay_env, lag_env = sample_episode_dr(N)
     frame_env, bin_env = sampler.sample(N)
     q_env, v_env = sample_reset_state(frame_env)
     w_env = torch.zeros_like(v_env)
     lk_env = ds.locked[frame_env].clone()
     a_prev_env = torch.zeros((N, ACT_DIM), dtype=torch.float32, device=device)
     a_prev2_env = torch.zeros((N, ACT_DIM), dtype=torch.float32, device=device)
-    hist_env = helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1).expand(N, PROPRIO_HIST, -1).clone()
-    dn0, _, fw0, _ = cam.render_both(q_env, noise_scale=cfg.obs_noise_scale)
+    ctrl_prev_env = helper.action_to_ctrl(a_prev_env, action_scale=cfg.action_scale, enc_bias=bias_env)
+    odom_hp_env, odom_hq_env = init_odom_history(q_env[:, 0:3], q_env[:, 3:7])
+    hist_env = helper.proprio_step(
+        q_env, v_env, a_prev_env, bias_env, obs_noise=obs_noise_eff
+    ).unsqueeze(1).expand(N, PROPRIO_HIST, -1).clone()
+    dn0, _, fw0, _ = cam.render_both(q_env, noise_scale=obs_noise_scale_eff)
     dhist_env = dn0.unsqueeze(1).expand(N, DEPTH_HIST_LEN, -1, -1).clone()
     fhist_env = fw0.unsqueeze(1).expand(N, DEPTH_HIST_LEN, -1, -1).clone()
     ep_len_env = torch.zeros((N,), dtype=torch.long, device=device)
@@ -1154,14 +1768,19 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     buf_lk = torch.zeros((buf_cap, N), dtype=torch.bool, device=device)
     buf_hist = torch.zeros((buf_cap, N, PROPRIO_HIST, PROPRIO_STEP_DIM), dtype=torch.float32, device=device)
     buf_dhist = torch.zeros((buf_cap, N, DEPTH_HIST_LEN, DOWN_H, DOWN_W), dtype=torch.float16, device=device)
-    buf_fhist = None  # Allocated only in Stage 2 to save VRAM during Stage 1!
+    buf_fhist = None
     buf_ap = torch.zeros((buf_cap, N, ACT_DIM), dtype=torch.float32, device=device)
     buf_ap2 = torch.zeros((buf_cap, N, ACT_DIM), dtype=torch.float32, device=device)
+    buf_cp = torch.zeros((buf_cap, N, meta["nu"]), dtype=torch.float32, device=device)
+    buf_lag = torch.zeros((buf_cap, N), dtype=torch.long, device=device)
     buf_f = torch.zeros((buf_cap, N), dtype=torch.long, device=device)
     buf_pw = torch.zeros((buf_cap, N, com_words), dtype=torch.float32, device=device)
     buf_fr = torch.zeros((buf_cap, N), dtype=torch.float32, device=device)
     buf_bs = torch.zeros((buf_cap, N, 29), dtype=torch.float32, device=device)
     buf_od = torch.zeros((buf_cap, N, 3), dtype=torch.float32, device=device)
+    buf_odly = torch.zeros((buf_cap, N), dtype=torch.float32, device=device)
+    buf_ohp = torch.zeros((buf_cap, N, ODO_HIST, 3), dtype=torch.float32, device=device)
+    buf_ohq = torch.zeros((buf_cap, N, ODO_HIST, 4), dtype=torch.float32, device=device)
     buf_ptr = 0
     buf_len = 0
 
@@ -1179,18 +1798,23 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         lk_env[ids] = ds.locked[f_new]
         a_prev_env[ids] = 0.0
         a_prev2_env[ids] = 0.0
-        pw_n, fr_n, bs_n, od_n = sample_dr(m)
-        pw_env[ids] = pw_n
-        fric_env[ids] = fr_n
-        bias_env[ids] = bs_n
-        odom_env[ids] = od_n
-        hist_env[ids] = helper.proprio_step(q_env[ids], v_env[ids], a_prev_env[ids], bias_env[ids]).unsqueeze(1).expand(m, PROPRIO_HIST, -1)
+        ctrl_prev_env[ids] = helper.action_to_ctrl(a_prev_env[ids], action_scale=cfg.action_scale, enc_bias=bias_env[ids])
+        od_n, odly_n, lag_n = sample_episode_dr(m)
+        odom_drift_env[ids] = od_n
+        odom_delay_env[ids] = odly_n
+        lag_env[ids] = lag_n
+        hp_n, hq_n = init_odom_history(q_new[:, 0:3], q_new[:, 3:7])
+        odom_hp_env[ids] = hp_n
+        odom_hq_env[ids] = hq_n
+        hist_env[ids] = helper.proprio_step(
+            q_env[ids], v_env[ids], a_prev_env[ids], bias_env[ids], obs_noise=obs_noise_eff
+        ).unsqueeze(1).expand(m, PROPRIO_HIST, -1)
         if with_fwd:
-            dn, _, fw, _ = cam.render_both(q_env[ids], noise_scale=cfg.obs_noise_scale)
+            dn, _, fw, _ = cam.render_both(q_env[ids], noise_scale=obs_noise_scale_eff)
             dhist_env[ids] = dn.unsqueeze(1).expand(m, DEPTH_HIST_LEN, -1, -1)
             fhist_env[ids] = fw.unsqueeze(1).expand(m, DEPTH_HIST_LEN, -1, -1)
         else:
-            dn, _ = cam.render_down(q_env[ids], noise_scale=cfg.obs_noise_scale)
+            dn, _ = cam.render_down(q_env[ids], noise_scale=obs_noise_scale_eff)
             dhist_env[ids] = dn.unsqueeze(1).expand(m, DEPTH_HIST_LEN, -1, -1)
         ep_len_env[ids] = 0
 
@@ -1198,94 +1822,177 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         return cfg.v_max * torch.tanh(v / cfg.v_max)
 
     def _run_phase(phase_stage: int, total_iters: int) -> Path:
-        nonlocal buf_ptr, buf_len, buf_fhist, q_env, v_env, w_env, lk_env, frame_env, a_prev_env, a_prev2_env, hist_env, dhist_env, fhist_env, ep_len_env
+        nonlocal buf_ptr, buf_len, buf_fhist, q_env, v_env, w_env, lk_env, frame_env, a_prev_env, a_prev2_env
+        nonlocal ctrl_prev_env, hist_env, dhist_env, fhist_env, ep_len_env, odom_hp_env, odom_hq_env
 
-        # Actor optimizer includes BOTH Camera 1 encoder (down_enc) AND actor MLP!
         actor_params = list(ac.down_enc.parameters()) + list(ac.actor.parameters())
-        opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr * (0.5 if phase_stage == 2 else 1.0), fused=True)
+        opt_pods = torch.optim.Adam(actor_params, lr=cfg.pods_lr, fused=True)
         opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.critic_lr, fused=True)
+        start_it = 0
+        eta_gate_it: int | None = None
+        saved_hs_samples = 0
+        freeze_until = (max(0, int(cfg.resume_actor_freeze_iters))) if (cross_stage_loaded and resume_ck is None) else 0
+        if resume_ck is not None and phase_stage == cfg.stage:
+            if "opt_pods" in resume_ck:
+                opt_pods.load_state_dict(resume_ck["opt_pods"])
+            if "opt_critic" in resume_ck:
+                opt_critic.load_state_dict(resume_ck["opt_critic"])
+            start_it = int(resume_ck.get("iteration", resume_ck.get("it", 0)))
+            eta_gate_it = resume_ck.get("eta_gate_it")
+            saved_hs_samples = int(resume_ck.get("total_hindsight_samples", 0))
+            if "freeze_until" in resume_ck:
+                freeze_until = int(resume_ck["freeze_until"])
+            if phase_stage == 2 and eta_gate_it is not None:
+                print(
+                    f"[RESUME] Note: Stage 2 planner GPU replay starts empty on resume with eta_gate_it={eta_gate_it}; "
+                    f"it will refill from successful hindsight episodes (cumulative={saved_hs_samples}).",
+                    flush=True,
+                )
+
+        phase_dir = (log_dir / f"stage{phase_stage}") if (cfg.stage == 1 and cfg.auto_stage2) else log_dir
+        phase_dir.mkdir(parents=True, exist_ok=True)
         best_pct = -1.0
-        best_path = log_dir / f"best_stage{phase_stage}.pt"
+        best_path = phase_dir / f"best_stage{phase_stage}.pt"
+        ck_p = phase_dir / f"model_{start_it}.pt"
 
         plan_buf = None
+        recorder = None
         if phase_stage == 2:
+            # Validate Stage 2 eta ramps can complete within total_iters (P0-B).
+            max_gate_start = int(cfg.eta_gate_max_wait) if int(cfg.eta_gate_min_replay) > 0 else 0
+            obs_end = max_gate_start + int(cfg.eta_obs_start_iter) + int(cfg.eta_ann_iters)
+            rew_end = max_gate_start + int(cfg.eta_rew_start_iter) + int(cfg.eta_ann_iters)
+            if total_iters >= 100 and (obs_end > total_iters or rew_end > total_iters):
+                raise ValueError(
+                    f"Stage 2 eta ramps cannot finish within max_iterations={total_iters}: "
+                    f"obs finishes at {obs_end}, rew finishes at {rew_end} "
+                    f"(gate_wait={max_gate_start}, obs_start={cfg.eta_obs_start_iter}, "
+                    f"rew_start={cfg.eta_rew_start_iter}, ann={cfg.eta_ann_iters})."
+                )
+            if total_iters < 100 and (obs_end > total_iters or rew_end > total_iters):
+                print(
+                    f"[WARN] Short Stage 2 run ({total_iters} iters) ends before eta ramps "
+                    f"(obs_end={obs_end}, rew_end={rew_end}).",
+                    flush=True,
+                )
             buf_fhist = torch.zeros((buf_cap, N, DEPTH_HIST_LEN, FWD_H, FWD_W), dtype=torch.float16, device=device)
             plan_buf = DualCamPlannerBuffer(capacity=cfg.planner_buffer_cap, device=device)
+            if cfg.hindsight_enabled:
+                recorder = ArxHindsightRecorder(
+                    N,
+                    device,
+                    max_steps=cfg.hindsight_max_steps,
+                    force_threshold=cfg.hindsight_force_threshold,
+                    min_segment=cfg.hindsight_min_segment,
+                    horizon=cfg.hindsight_horizon,
+                    success_phase=cfg.hindsight_success_phase,
+                )
+                recorder.total_samples = saved_hs_samples
             buf_ptr = 0
             buf_len = 0
-            print("\n========== STAGE 2: PRE-TRAINING DUAL-CAMERA (60x80 FWD + 24x32 DOWN) PLANNER ==========", flush=True)
             reset_envs(torch.arange(N, device=device), with_fwd=True)
-            with torch.no_grad():
-                for _ in range(cfg.s2_pretrain_collect_steps):
-                    vec_c, dstack_c, _, pack_c = assemble_dualcam_obs(
-                        helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
-                        noise_scale=cfg.obs_noise_scale, fwd_hist=fhist_env, render_forward=True,
-                    )
-                    planner.proprio_norm.update(pack_c["proprio"])
-                    planner.goal_norm.update(pack_c["task_goal"])
-                    sub = torch.randperm(N, device=device)[: min(N, 768)]
-                    plan_buf.add(
-                        pack_c["proprio"][sub], pack_c["task_goal"][sub],
-                        pack_c["fwd_stack"][sub], pack_c["p_fw"][sub],
-                        pack_c["down_stack"][sub], pack_c["p_dn"][sub],
-                        {k: v[sub] for k, v in pack_c.items() if k.startswith("tgt_")},
-                        pack_c["obj_state_gt"][sub],
-                    )
-                    dhist_env = torch.cat([dhist_env[:, 1:], pack_c["d_dn"].unsqueeze(1)], dim=1)
-                    fhist_env = torch.cat([fhist_env[:, 1:], pack_c["d_fw"].unsqueeze(1)], dim=1)
+            if resume_ck is None and cfg.s2_pretrain_steps > 0 and cfg.s2_pretrain_collect_steps > 0:
+                print("\n========== STAGE 2: PRE-TRAINING DUAL-CAMERA (60x80 FWD + 24x32 DOWN) PLANNER ==========", flush=True)
+                with torch.no_grad():
+                    for _ in range(cfg.s2_pretrain_collect_steps):
+                        p_est_p, y_est_p = estimate_odom_pose(odom_hp_env, odom_hq_env, odom_delay_env, odom_drift_env)
+                        vec_c, dstack_c, _, pack_c = assemble_dualcam_obs(
+                            helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
+                            noise_scale=obs_noise_scale_eff, fwd_hist=fhist_env, render_forward=True,
+                            odom_pos=p_est_p, odom_yaw=y_est_p, obs_noise=obs_noise_eff,
+                        )
+                        planner.proprio_norm.update(pack_c["proprio"])
+                        planner.goal_norm.update(pack_c["task_goal"])
+                        sub = torch.randperm(N, device=device)[: min(N, 768)]
+                        plan_buf.add(
+                            pack_c["proprio"][sub], pack_c["task_goal"][sub],
+                            pack_c["fwd_stack"][sub], pack_c["p_fw"][sub],
+                            pack_c["down_stack"][sub], pack_c["p_dn"][sub],
+                            {k: v[sub] for k, v in pack_c.items() if k.startswith("tgt_")},
+                            pack_c["obj_state_gt"][sub],
+                        )
+                        dhist_env = torch.cat([dhist_env[:, 1:], pack_c["d_dn"].unsqueeze(1)], dim=1)
+                        fhist_env = torch.cat([fhist_env[:, 1:], pack_c["d_fw"].unsqueeze(1)], dim=1)
 
-                    a_pi = ac_ema.act(vec_c, dstack_c)
-                    a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
-                    u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
-                    lk_env = helper.update_latch(q_env, v_env, lk_env) & (ds.frame_obj_kind[frame_env] == 2)
-                    pw_env[:, kp0 + latch_id] = torch.where(lk_env, LATCH_KP, 0.0)
-                    pw_env[:, kv0 + latch_id] = torch.where(lk_env, LATCH_KV, 0.0)
-                    q_env, v_env, w_env = torch_ffi.step(
-                        q_env, v_env, w_env, u_exec, fric_env, pw_env, iterations=10, substeps=4, normal=2
-                    )
-                    frame_env = frame_env + 1
-                    cid = ds.frame_clip_id[(frame_env - 1).clamp(max=ds.total_frames - 1)]
-                    clip_end = ds.clip_starts[cid] + ds.clip_lengths[cid] - 1
-                    timeout = frame_env >= clip_end
-                    _, _, failed, _ = helper.compute_reward_and_done(
-                        q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end)
-                    )
-                    a_prev2_env = a_prev_env
-                    a_prev_env = a_exec
-                    hist_env = torch.cat([hist_env[:, 1:], helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1)], dim=1)
-                    done = failed | timeout
-                    if done.any():
-                        reset_envs(done.nonzero(as_tuple=False).squeeze(-1), with_fwd=True)
+                        a_pi = ac_ema.act(vec_c, dstack_c)
+                        a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
+                        u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
+                        lk_env = helper.update_latch(q_env, v_env, lk_env) & (ds.frame_obj_kind[frame_env] == 2)
+                        pw_env[:, kp0 + latch_id] = torch.where(lk_env, LATCH_KP, 0.0)
+                        pw_env[:, kv0 + latch_id] = torch.where(lk_env, LATCH_KV, 0.0)
+                        q_env, v_env, w_env = _exec_step(q_env, v_env, w_env, ctrl_prev_env, u_exec, lag_env, fric_env, pw_env)
+                        ctrl_prev_env = u_exec
+                        odom_hp_env, odom_hq_env = push_odom_history(odom_hp_env, odom_hq_env, q_env[:, 0:3], q_env[:, 3:7])
+                        frame_env = frame_env + 1
+                        cid = ds.frame_clip_id[(frame_env - 1).clamp(max=ds.total_frames - 1)]
+                        clip_end = ds.clip_starts[cid] + ds.clip_lengths[cid] - 1
+                        timeout = frame_env >= clip_end
+                        _, _, failed, _ = helper.compute_reward_and_done(
+                            q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end)
+                        )
+                        a_prev2_env = a_prev_env
+                        a_prev_env = a_exec
+                        hist_env = torch.cat([
+                            hist_env[:, 1:],
+                            helper.proprio_step(q_env, v_env, a_prev_env, bias_env, obs_noise=obs_noise_eff).unsqueeze(1),
+                        ], dim=1)
+                        done = failed | timeout
+                        if done.any():
+                            reset_envs(done.nonzero(as_tuple=False).squeeze(-1), with_fwd=True)
 
-            planner.train()
-            t_p0 = time.time()
-            for ps in range(1, cfg.s2_pretrain_steps + 1):
-                pmet = update_planner(plan_buf)
-                if ps % 200 == 0 or ps == 1:
-                    print(
-                        f"[DUALCAM-PLANNER PRETRAIN] step={ps:4d}/{cfg.s2_pretrain_steps} ({time.time()-t_p0:.1f}s) | "
-                        f"loss={pmet['loss']:.3f} pos={pmet['pos_cm']:.2f}cm act={pmet['act_acc']:.1f}% "
-                        f"grip={pmet['grip_mm']:.2f}mm obj_l1={pmet['obj_l1']:.3f}",
-                        flush=True,
-                    )
+                planner.train()
+                t_p0 = time.time()
+                for ps in range(1, cfg.s2_pretrain_steps + 1):
+                    pmet = update_planner(plan_buf)
+                    if ps % 200 == 0 or ps == 1:
+                        print(
+                            f"[DUALCAM-PLANNER PRETRAIN] step={ps:4d}/{cfg.s2_pretrain_steps} ({time.time()-t_p0:.1f}s) | "
+                            f"loss={pmet['loss']:.3f} pos={pmet['pos_cm']:.2f}cm act={pmet['act_acc']:.1f}% "
+                            f"grip={pmet['grip_mm']:.2f}mm obj_l1={pmet['obj_l1']:.3f}",
+                            flush=True,
+                        )
+                planner.eval()
 
-            if cfg.eval_interval:
-                res0 = evaluate_real_mujoco_dualcam(ac_ema, helper, cam, ds, meta, cfg.action_scale, planner=planner, eta_obs=1.0)
-                pct0 = float(np.mean([r["pct"] for r in res0.values()]))
-                print(f"=== S2 ZERO-SHOT DUAL-CAM AUTONOMOUS EVAL (eta=1.0 BEFORE annealing): {pct0:.1f}% ===", flush=True)
-                for cname, r in res0.items():
-                    extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" and not cname.startswith("ajar_walk_") else ""
-                    print(f"  {cname:20s}: {r['pct']:5.1f}% ({r['steps']:4d}/{r['total']:4d}) | pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}", flush=True)
+                if cfg.eval_interval:
+                    res0 = evaluate_real_mujoco_dualcam(ac_ema, helper, cam, ds, meta, cfg.action_scale, planner=planner, eta_obs=1.0)
+                    pct0 = float(np.mean([r["pct"] for r in res0.values()]))
+                    print(f"=== S2 ZERO-SHOT DUAL-CAM AUTONOMOUS EVAL (eta=1.0 BEFORE annealing): {pct0:.1f}% ===", flush=True)
+                    for cname, r in res0.items():
+                        extra = f" hdl={r['handle_deg']:.1f}deg" if r["obj_unit"] == "deg" and not cname.startswith("ajar_walk_") else ""
+                        print(f"  {cname:20s}: {r['pct']:5.1f}% ({r['steps']:4d}/{r['total']:4d}) | pelv={r['pelvis_mm']:5.1f}mm | obj={r['obj_err']:5.2f}{r['obj_unit']}{extra}", flush=True)
+            elif resume_ck is not None:
+                print("[RESUME] Skipping Stage 2 planner pretraining on same-stage resume.", flush=True)
+
+        def _eta_pair(it_now: int) -> tuple[float, float]:
+            nonlocal eta_gate_it
+            if phase_stage == 1:
+                return 0.0, 0.0
+            u = float(it_now)
+            gate = int(cfg.eta_gate_min_replay)
+            if gate > 0:
+                if eta_gate_it is None:
+                    n_hs = recorder.total_samples if recorder is not None else (plan_buf.size if plan_buf is not None else 0)
+                    if n_hs < gate and it_now < int(cfg.eta_gate_max_wait):
+                        return 0.0, 0.0
+                    eta_gate_it = it_now
+                u = float(it_now - eta_gate_it)
+            ann = max(1.0, float(cfg.eta_ann_iters))
+            e_obs = eta_schedule(u, float(cfg.eta_obs_start_iter), ann)
+            e_rew = eta_schedule(u, float(cfg.eta_rew_start_iter), ann)
+            if cfg.s2_eta_start > 0.0:
+                e_obs = max(e_obs, float(cfg.s2_eta_start))
+            return float(e_obs), float(e_rew)
+
+        decay_horizon = max(1, int(cfg.pods_decay_iters) if cfg.pods_decay_iters > 0 else total_iters)
+
+        def _cos(it_now: int, floor: float) -> float:
+            if it_now >= decay_horizon:
+                return floor
+            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it_now / decay_horizon))
 
         ep_lens_hist: list[float] = []
         ep_fail_hist: list[float] = []
         t_start = time.time()
-
-        def _cos(it_now: int, floor: float) -> float:
-            if it_now >= total_iters:
-                return floor
-            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * it_now / total_iters))
-
         B, HZ = cfg.bptt_batch, cfg.horizon
         active_planner = planner if phase_stage == 2 else None
 
@@ -1293,22 +2000,29 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             q_b, v_b, lk_b = batch["q"], batch["v"], batch["locked"]
             hist_b, dhist_b, fhist_b = batch["hist"], batch["down"], batch.get("forward")
             a_prev_b, a_prev2_b = batch["prev"], batch["prev2"]
+            ctrl_prev_b, lag_b = batch["ctrl_prev"], batch["lag"]
             f_b, clip_end_b = batch["frame"], batch["end"]
-            pw_b, fric_b, bias_b, odom_b = batch["params"], batch["friction"], batch["bias"], batch["odom"]
+            pw_b, fric_b, bias_b = batch["params"], batch["friction"], batch["bias"]
+            odom_drift_b, odom_delay_b = batch["odom"], batch["odom_delay"]
+            ohp_b, ohq_b = batch["odom_hp"], batch["odom_hq"]
             w_b = torch.zeros_like(v_b)
             use_plan_b = batch.get("plan")
+            eta_rew_b = batch.get("eta_rew", 0.0)
             bv_prev_b = None
             delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
             vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
             met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
                        "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
             cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0, "handle": 0.0}
+            noise = torch.zeros((B, ACT_DIM), device=device)
 
             for t in range(HZ):
+                p_est_b, yaw_est_b = estimate_odom_pose(ohp_b, ohq_b, odom_delay_b, odom_drift_b)
                 vec_t, dstack_t, cobs_t, pack_t = assemble_dualcam_obs(
                     helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
-                    noise_scale=cfg.obs_noise_scale, planner=active_planner,
-                    fwd_hist=fhist_b, use_planner_mask=use_plan_b, odom_offset=odom_b,
+                    noise_scale=obs_noise_scale_eff, planner=active_planner,
+                    fwd_hist=fhist_b, use_planner_mask=use_plan_b,
+                    odom_pos=p_est_b, odom_yaw=yaw_est_b, obs_noise=obs_noise_eff,
                 )
                 dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
                 if fhist_b is not None and pack_t["d_fw"] is not None:
@@ -1335,24 +2049,28 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
 
                 u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
-                q_b, v_b, w_b = torch_ffi.step(
-                    q_b, v_b, w_b, u_t, fric_b, pw_step, iterations=10, substeps=4, normal=2
-                )
+                q_b, v_b, w_b = _exec_step(q_b, v_b, w_b, ctrl_prev_b, u_t, lag_b, fric_b, pw_step, want_contacts=False)
+                ctrl_prev_b = u_t
+                ohp_b, ohq_b = push_odom_history(ohp_b, ohq_b, q_b[:, 0:3], q_b[:, 3:7])
                 f_next = torch.minimum(f_b + 1, clip_end_b)
                 rew_t, dsoft_t, _, met_t = helper.compute_reward_and_done(
                     q_b, v_b, lk_b, a_t, a_prev_b, f_next,
                     term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
                     a_prev2=a_prev2_b, bv_prev=bv_prev_b,
                     planned_targets_w=pack_t["plan_pos_w"], planned_mask=pack_t["plan_valid"],
-                    eta_rew=batch.get("eta", 0.0),
+                    eta_rew=eta_rew_b,
                     action_scale=cfg.action_scale,
+                    stopgrad_contact_acc=cfg.stopgrad_contact_acc,
                 )
                 bv_prev_b = met_t["bv_live"]
                 rew_list.append(rew_t)
                 dsoft_list.append(dsoft_t)
                 a_prev2_b = a_prev_b
                 a_prev_b = a_t
-                hist_b = torch.cat([hist_b[:, 1:], helper.proprio_step(q_b, v_b, a_prev_b, bias_b).unsqueeze(1)], dim=1)
+                hist_b = torch.cat([
+                    hist_b[:, 1:],
+                    helper.proprio_step(q_b, v_b, a_prev_b, bias_b, obs_noise=obs_noise_eff).unsqueeze(1),
+                ], dim=1)
                 f_b = f_next
 
                 with torch.no_grad():
@@ -1365,14 +2083,15 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                         key = f"e_{kind}_{unit}"
                         met_acc[key] += (met_t[key] * mask).sum()
 
+            p_est_H, yaw_est_H = estimate_odom_pose(ohp_b, ohq_b, odom_delay_b, odom_drift_b)
             _, _, cobs_H, _ = assemble_dualcam_obs(
                 helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
                 noise_scale=0.0, planner=active_planner, fwd_hist=fhist_b,
-                use_planner_mask=use_plan_b, odom_offset=odom_b,
+                use_planner_mask=use_plan_b, odom_pos=p_est_H, odom_yaw=yaw_est_H,
+                obs_noise={"contact_targets": 0.0, "goal_command": 0.0},
             )
             r_mat = torch.stack(rew_list, dim=0)
             d_mat = torch.stack(dsoft_list, dim=0)
-            # cumprod backward synchronizes with the host to check for zeros.
             alive = torch.stack(list(itertools.accumulate((1.0 - d_mat).unbind(), torch.mul)))
             c_t = torch.cat([torch.ones((1, B), device=device), alive[:-1]], dim=0)
             cT = alive[-1]
@@ -1393,18 +2112,47 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             }
 
         rollout = CapturedUpdate(imagine) if cfg.use_cuda_graph else imagine
-
         checked = False
         timings = []
-        for it in range(1, total_iters + 1):
-            start = time.perf_counter()
-            if phase_stage == 1:
-                eta_obs = 0.0
-            else:
-                eta_obs = min(1.0, cfg.s2_eta_start + (1.0 - cfg.s2_eta_start) * float(it) / max(1.0, float(cfg.s2_eta_warmup_iters)))
 
-            # 1. Collection
+        for it in range(start_it + 1, total_iters + 1):
+            start = time.perf_counter()
+            eta_obs, eta_rew = _eta_pair(it)
+
+            # 1. Collection (validate/reset non-finite envs BEFORE ring insert!)
             with torch.no_grad():
+                fin_state = torch.isfinite(q_env).all(-1) & torch.isfinite(v_env).all(-1) & torch.isfinite(hist_env).all(dim=(1, 2))
+                if not fin_state.all():
+                    bad_s = (~fin_state).nonzero(as_tuple=False).squeeze(-1)
+                    if recorder is not None:
+                        recorder.discard(bad_s)
+                    reset_envs(bad_s, with_fwd=(phase_stage == 2))
+
+                if active_planner is not None:
+                    active_planner.eval()
+                p_est_c, yaw_est_c = estimate_odom_pose(odom_hp_env, odom_hq_env, odom_delay_env, odom_drift_env)
+                vec_c, dstack_c, cobs_c, pack_c = assemble_dualcam_obs(
+                    helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
+                    noise_scale=obs_noise_scale_eff, planner=active_planner,
+                    fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
+                    render_forward=(phase_stage == 2), odom_pos=p_est_c, odom_yaw=yaw_est_c,
+                    obs_noise=obs_noise_eff,
+                )
+                fin_obs = torch.isfinite(vec_c).all(-1) & torch.isfinite(cobs_c).all(-1)
+                if not fin_obs.all():
+                    bad_o = (~fin_obs).nonzero(as_tuple=False).squeeze(-1)
+                    if recorder is not None:
+                        recorder.discard(bad_o)
+                    reset_envs(bad_o, with_fwd=(phase_stage == 2))
+                    p_est_c, yaw_est_c = estimate_odom_pose(odom_hp_env, odom_hq_env, odom_delay_env, odom_drift_env)
+                    vec_c, dstack_c, cobs_c, pack_c = assemble_dualcam_obs(
+                        helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
+                        noise_scale=obs_noise_scale_eff, planner=active_planner,
+                        fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
+                        render_forward=(phase_stage == 2), odom_pos=p_est_c, odom_yaw=yaw_est_c,
+                        obs_noise=obs_noise_eff,
+                    )
+
                 buf_q[buf_ptr].copy_(q_env)
                 buf_v[buf_ptr].copy_(v_env)
                 buf_lk[buf_ptr].copy_(lk_env)
@@ -1414,61 +2162,97 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     buf_fhist[buf_ptr].copy_(fhist_env.half())
                 buf_ap[buf_ptr].copy_(a_prev_env)
                 buf_ap2[buf_ptr].copy_(a_prev2_env)
+                buf_cp[buf_ptr].copy_(ctrl_prev_env)
+                buf_lag[buf_ptr].copy_(lag_env)
                 buf_f[buf_ptr].copy_(frame_env)
                 buf_pw[buf_ptr].copy_(pw_env)
                 buf_fr[buf_ptr].copy_(fric_env)
                 buf_bs[buf_ptr].copy_(bias_env)
-                buf_od[buf_ptr].copy_(odom_env)
+                buf_od[buf_ptr].copy_(odom_drift_env)
+                buf_odly[buf_ptr].copy_(odom_delay_env)
+                buf_ohp[buf_ptr].copy_(odom_hp_env)
+                buf_ohq[buf_ptr].copy_(odom_hq_env)
                 buf_ptr = (buf_ptr + 1) % buf_cap
                 buf_len = min(buf_len + 1, buf_cap)
 
-                if active_planner is not None:
-                    active_planner.eval()
-                vec_c, dstack_c, cobs_c, pack_c = assemble_dualcam_obs(
-                    helper, cam, q_env, v_env, lk_env, hist_env, dhist_env, frame_env,
-                    noise_scale=cfg.obs_noise_scale, planner=active_planner,
-                    fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
-                    render_forward=(phase_stage == 2), odom_offset=odom_env,
-                )
                 if phase_stage == 1 and it <= 3000:
                     ac.vec_norm.update(vec_c)
                 ac.critic_norm.update(cobs_c)
+
                 dhist_env = torch.cat([dhist_env[:, 1:], pack_c["d_dn"].unsqueeze(1)], dim=1)
                 if phase_stage == 2 and pack_c["d_fw"] is not None:
                     fhist_env = torch.cat([fhist_env[:, 1:], pack_c["d_fw"].unsqueeze(1)], dim=1)
-                    sub = torch.randperm(N, device=device)[:256]
-                    plan_buf.add(
-                        pack_c["proprio"][sub], pack_c["task_goal"][sub],
-                        pack_c["fwd_stack"][sub], pack_c["p_fw"][sub],
-                        pack_c["down_stack"][sub], pack_c["p_dn"][sub],
-                        {k: v[sub] for k, v in pack_c.items() if k.startswith("tgt_")},
-                        pack_c["obj_state_gt"][sub],
-                    )
 
+                p_pelv_0, _R_pelv_0, p_torso_0, R_torso_0, _ = cam._torso_and_objs(q_env)
                 a_pi = ac.act(vec_c, dstack_c)
                 a_exec = a_pi + cfg.action_noise * torch.randn_like(a_pi)
                 u_exec = helper.action_to_ctrl(a_exec, action_scale=cfg.action_scale, enc_bias=bias_env)
                 lk_env = helper.update_latch(q_env, v_env, lk_env) & (ds.frame_obj_kind[frame_env] == 2)
                 pw_env[:, kp0 + latch_id] = torch.where(lk_env, LATCH_KP, 0.0)
                 pw_env[:, kv0 + latch_id] = torch.where(lk_env, LATCH_KV, 0.0)
-                q_env, v_env, w_env = torch_ffi.step(
-                    q_env, v_env, w_env, u_exec, fric_env, pw_env, iterations=10, substeps=4, normal=2
+                step_out = _exec_step(
+                    q_env, v_env, w_env, ctrl_prev_env, u_exec, lag_env, fric_env, pw_env,
+                    want_contacts=(phase_stage == 2 and recorder is not None),
                 )
+                if phase_stage == 2 and recorder is not None and has_contacts:
+                    q_env, v_env, w_env, raw_con = step_out
+                else:
+                    q_env, v_env, w_env = step_out
+                    raw_con = None
+                ctrl_prev_env = u_exec
+                odom_hp_env, odom_hq_env = push_odom_history(odom_hp_env, odom_hq_env, q_env[:, 0:3], q_env[:, 3:7])
+
                 ep_len_env += 1
                 frame_env = frame_env + 1
                 cid = ds.frame_clip_id[(frame_env - 1).clamp(max=ds.total_frames - 1)]
-                clip_end = ds.clip_starts[cid] + ds.clip_lengths[cid] - 1
+                clip_start = ds.clip_starts[cid]
+                clip_len = ds.clip_lengths[cid].clamp(min=2)
+                clip_end = clip_start + clip_len - 1
+                phase_now = ((frame_env - clip_start).float() / (clip_len - 1).float()).clamp(0.0, 1.0)
                 timeout = frame_env >= clip_end
                 _, _, failed, _ = helper.compute_reward_and_done(
                     q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end),
                     term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
+                    action_scale=cfg.action_scale,
                 )
+
                 a_prev2_env = a_prev_env
                 a_prev_env = a_exec
-                hist_env = torch.cat([hist_env[:, 1:], helper.proprio_step(q_env, v_env, a_prev_env, bias_env).unsqueeze(1)], dim=1)
+                hist_env = torch.cat([
+                    hist_env[:, 1:],
+                    helper.proprio_step(q_env, v_env, a_prev_env, bias_env, obs_noise=obs_noise_eff).unsqueeze(1),
+                ], dim=1)
+
+                if phase_stage == 2 and recorder is not None and pack_c["d_fw"] is not None:
+                    # Exact stage2.py:14-27 contract: obs/depth/camera pose at pre-step s0,
+                    # executed contact forces & body geometry at post-step s1.
+                    _, R1, _, _, _, _, bp1, bR1, _, _ = helper.extract_robot_fk(q_env, v_env)
+                    fg1 = helper.finger_pad_positions(bp1, bR1, q_env[:, helper.finger_q_idx])
+                    reg_pos_w = torch.cat((bp1, fg1), dim=1)
+                    reg_force = _extract_region_forces(raw_con) if raw_con is not None else torch.zeros((N, NUM_REGIONS), device=device)
+                    grip_cmd = 0.044 * (1.0 + torch.tanh(a_exec[:, 29:31]))
+                    recorder.step(
+                        proprio=pack_c["proprio"],
+                        task_goal=pack_c["task_goal"],
+                        fwd_depth=pack_c["d_fw"],
+                        down_depth=pack_c["d_dn"],
+                        torso_rel=p_torso_0 - p_pelv_0,
+                        torso_R=R_torso_0,
+                        odom_yaw=_heading(_R_pelv_0),
+                        obj_state=pack_c["obj_state_gt"],
+                        contact_force=reg_force,
+                        region_pos_w=reg_pos_w,
+                        base_pos_w=q_env[:, 0:3],
+                        base_yaw=_heading(R1),
+                        grip_cmd=grip_cmd,
+                        phase=phase_now,
+                    )
+
                 done = failed | timeout
                 if done.any():
                     d_ids = done.nonzero(as_tuple=False).squeeze(-1)
+                    if phase_stage == 2 and recorder is not None and plan_buf is not None:
+                        recorder.finish(d_ids, failed[d_ids], plan_buf, cam=cam)
                     sampler.update(bin_env[d_ids], failed[d_ids])
                     ep_lens_hist.extend(ep_len_env[d_ids].float().cpu().tolist())
                     ep_fail_hist.extend(failed[d_ids].float().cpu().tolist())
@@ -1477,15 +2261,16 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                         ep_fail_hist = ep_fail_hist[-2000:]
                     reset_envs(d_ids, with_fwd=(phase_stage == 2))
 
-            # 2. Online Dual-Camera Planner update in Stage 2
+            # 2. Online Dual-Camera Planner update in Stage 2 (strictly on successful-episode hindsight + pretrain replay)
             pmet = None
-            if phase_stage == 2 and plan_buf is not None and plan_buf.size >= cfg.planner_batch:
+            min_rep = max(max(1, int(cfg.planner_batch) // max(1, int(cfg.planner_grad_accum))), int(cfg.planner_min_replay))
+            if phase_stage == 2 and plan_buf is not None and plan_buf.size >= min_rep:
                 planner.train()
                 for _ in range(cfg.planner_updates_per_iter):
                     pmet = update_planner(plan_buf)
                 planner.eval()
 
-            # 3. Official NablaMimic Closed-Loop PODS BPTT
+            # 3. NablaMimic Closed-Loop PODS BPTT
             s_t = torch.randint(0, buf_len, (B,), device=device)
             s_e = torch.randint(0, N, (B,), device=device)
             frames = buf_f[s_t, s_e]
@@ -1494,14 +2279,16 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 "q": buf_q[s_t, s_e], "v": buf_v[s_t, s_e], "locked": buf_lk[s_t, s_e],
                 "hist": buf_hist[s_t, s_e], "down": buf_dhist[s_t, s_e].float(),
                 "prev": buf_ap[s_t, s_e], "prev2": buf_ap2[s_t, s_e],
+                "ctrl_prev": buf_cp[s_t, s_e], "lag": buf_lag[s_t, s_e],
                 "frame": frames, "end": ds.clip_starts[cid] + ds.clip_lengths[cid] - 1,
-                "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e], "odom": buf_od[s_t, s_e],
+                "params": buf_pw[s_t, s_e], "friction": buf_fr[s_t, s_e], "bias": buf_bs[s_t, s_e],
+                "odom": buf_od[s_t, s_e], "odom_delay": buf_odly[s_t, s_e],
+                "odom_hp": buf_ohp[s_t, s_e], "odom_hq": buf_ohq[s_t, s_e],
             }
             if phase_stage == 2:
-                # Both the policy mask and reward curriculum must change after graph capture.
                 batch["forward"] = buf_fhist[s_t, s_e].float()
                 batch["plan"] = torch.rand((B,), device=device) < eta_obs
-                batch["eta"] = torch.full((), eta_obs, device=device)
+                batch["eta_rew"] = torch.full((), eta_rew, device=device)
 
             ac.requires_grad_(False)
             try:
@@ -1527,48 +2314,58 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             r_mat, d_mat, met_acc = out["reward"], out["done"], out["metrics"]
             vec_all, dstack_all, a_pi_all = out["vec"], out["depth"], out["actions"]
             scan_gt_all, cnt_acc = out["scan"], out["counts"]
-            step_rms = cfg.pods_step_rms * (0.65 if phase_stage == 2 else 1.0) * _cos(it, cfg.pods_step_floor)
-            lr_now = cfg.pods_lr * (0.5 if phase_stage == 2 else 1.0) * _cos(it, 0.1)
-            for pg in opt_pods.param_groups:
-                pg["lr"] = lr_now
 
-            tgt_all, w_rows, _ = pods_compute_targets(
-                grad_a=grad_a, a_pi=a_pi_all, act_scale=scale_vec,
-                kappa=cfg.pods_clip, step_rms=step_rms, action_bound=0.0,
-                row_weight=c_t.detach(), max_delta_rad=cfg.pods_max_rad,
-            )
-            v_flat = vec_all.reshape(-1, TRACKER_VEC_DIM)
-            ds_flat = dstack_all.reshape(-1, 3, DOWN_H, DOWN_W)
-            sg_flat = scan_gt_all.reshape(-1, SCAN_DIM)
-            y_flat = tgt_all.reshape(-1, ACT_DIM)
-            w_flat = w_rows.reshape(-1)
-            n_tot = v_flat.shape[0]
-            mb_n = min(4096, n_tot)  # 4096 fits 24x32 CNN cleanly in VRAM & runs fast!
-            for _ in range(cfg.pods_steps):
-                perm = torch.randint(0, n_tot, (mb_n,), device=device)
-                z_dn, pred_scan_aux = ac.encode_down(ds_flat[perm].float())
-                pred = ac.act_with_latent(v_flat[perm], z_dn)
-                err = (pred - y_flat[perm]) * scale_vec
-                wb = w_flat[perm]
-                loss_act = (wb * (err ** 2).mean(dim=-1)).sum() / wb.sum().clamp(min=1.0)
-                loss_aux = F.smooth_l1_loss(pred_scan_aux, sg_flat[perm], beta=0.05)
-                loss_p = loss_act + 0.10 * loss_aux
-                opt_pods.zero_grad(set_to_none=True)
-                loss_p.backward()
-                gn = torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
-                if torch.isfinite(gn):
-                    opt_pods.step()
+            gn = torch.zeros((), device=device)
+            if it > freeze_until:
+                step_rms = cfg.pods_step_rms * _cos(it, cfg.pods_step_floor)
+                lr_now = cfg.pods_lr * _cos(it, 0.1)
+                for pg in opt_pods.param_groups:
+                    pg["lr"] = lr_now
 
-            # Critic update
+                tgt_all, w_rows, _ = pods_compute_targets(
+                    grad_a=grad_a, a_pi=a_pi_all, act_scale=scale_vec,
+                    kappa=cfg.pods_clip, step_rms=step_rms, action_bound=0.0,
+                    row_weight=c_t.detach(), max_delta_rad=cfg.pods_max_rad,
+                )
+                v_flat = vec_all.reshape(-1, TRACKER_VEC_DIM)
+                ds_flat = dstack_all.reshape(-1, 3, DOWN_H, DOWN_W)
+                sg_flat = scan_gt_all.reshape(-1, SCAN_DIM)
+                y_flat = tgt_all.reshape(-1, ACT_DIM)
+                w_flat = w_rows.reshape(-1)
+                v_flat, y_flat, w_flat = finite_pods_rows(v_flat, y_flat, w_flat)
+                ds_ok = torch.isfinite(ds_flat).all(dim=(1, 2, 3)) & torch.isfinite(sg_flat).all(dim=-1)
+                ds_flat = torch.where(ds_ok[:, None, None, None], ds_flat, torch.zeros_like(ds_flat))
+                sg_flat = torch.where(ds_ok[:, None], sg_flat, torch.zeros_like(sg_flat))
+                w_flat = torch.where(ds_ok, w_flat, torch.zeros_like(w_flat))
+                n_tot = v_flat.shape[0]
+                mb_n = min(max(1, int(cfg.pods_batch)), n_tot)
+                for _ in range(cfg.pods_steps):
+                    perm = torch.randint(0, n_tot, (mb_n,), device=device)
+                    z_dn, pred_scan_aux = ac.encode_down(ds_flat[perm].float())
+                    pred = ac.act_with_latent(v_flat[perm], z_dn)
+                    err = (pred - y_flat[perm]) * scale_vec
+                    wb = w_flat[perm]
+                    loss_act = (wb * (err ** 2).mean(dim=-1)).sum() / wb.sum().clamp(min=1.0)
+                    loss_aux = F.smooth_l1_loss(pred_scan_aux, sg_flat[perm], beta=0.05)
+                    loss_p = loss_act + 0.10 * loss_aux
+                    opt_pods.zero_grad(set_to_none=True)
+                    loss_p.backward()
+                    gn = torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
+                    if torch.isfinite(gn):
+                        opt_pods.step()
+
+            # Critic update (with finite-row sanitation matching nabla_runner.py)
             with torch.no_grad():
                 cobs_seq = out["critic"]
                 V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, CRITIC_OBS_DIM))).view(HZ + 1, B)
                 targets = lambda_return_targets(r_mat.detach(), d_mat.detach(), V_seq, cfg.gamma, cfg.lam).clamp(-cfg.v_max, cfg.v_max)
+                cobs_seq, targets, w_crit, _n_bad = finite_critic_batch(cobs_seq, targets, c_t.detach())
                 Xf = cobs_seq[:-1].reshape(-1, CRITIC_OBS_DIM)
                 Yf = targets.reshape(-1)
-                Wf = c_t.detach().reshape(-1)
+                Wf = w_crit.reshape(-1)
 
-            v_loss_val = 0.0
+            v_loss_val = torch.zeros((), device=device)
+            gn_v = torch.zeros((), device=device)
             n_cv = Xf.shape[0]
             mb_c = max(1, n_cv // max(1, cfg.critic_minibatches))
             perm_c = torch.randperm(n_cv, device=device)
@@ -1593,21 +2390,23 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
 
             if cfg.verify:
                 values = [x for x in out.values() if torch.is_tensor(x)]
-                values.extend([q_env, v_env, loss_v, gn, gn_v])
+                values.extend([q_env, v_env, v_loss_val, gn, gn_v])
                 assert torch.stack([x.isfinite().all() for x in values]).all()
                 if it > 5:
                     timings.append(time.perf_counter() - start)
-            if it % cfg.log_interval == 0 or it == 1:
-                its = it / max(time.time() - t_start, 1e-3)
+            if it % cfg.log_interval == 0 or it == start_it + 1:
+                its = max(1, it - start_it) / max(time.time() - t_start, 1e-3)
                 ep_l = float(np.mean(ep_lens_hist)) if ep_lens_hist else 0.0
                 ep_f = float(np.mean(ep_fail_hist)) if ep_fail_hist else 1.0
                 blk_cm = met_acc["e_blk_cm"] / max(cnt_acc["blk"], 1.0)
                 brg_cm = met_acc["e_brg_cm"] / max(cnt_acc["brg"], 1.0)
                 door_deg = met_acc["e_door_deg"] / max(cnt_acc["door"], 1.0)
                 hdl_deg = met_acc["e_handle_deg"] / max(cnt_acc["handle"], 1.0)
-                pstr = f" | eta={eta_obs:.2f} pl_pos={pmet['pos_cm']:.1f}cm pl_obj={pmet['obj_l1']:.3f}" if pmet else ""
+                hstr = f" hs={recorder.kept_episodes}/{recorder.dropped_episodes}({recorder.total_samples})" if recorder is not None else ""
+                pstr = f" | eta_o={eta_obs:.2f} eta_r={eta_rew:.2f} pl_pos={pmet['pos_cm']:.1f}cm pl_obj={pmet['obj_l1']:.3f}{hstr}" if pmet else (f" | eta_o={eta_obs:.2f} eta_r={eta_rew:.2f}{hstr}" if phase_stage == 2 else "")
+                fstr = " [ACTOR FROZEN]" if it <= freeze_until else ""
                 print(
-                    f"[DUAL-S{phase_stage}] it={it:5d}/{total_iters} ({its:.2f} it/s) | "
+                    f"[DUAL-S{phase_stage}] it={it:5d}/{total_iters} ({its:.2f} it/s){fstr} | "
                     f"J={J.mean().item():6.2f} surv={cT.mean().item():.3f} da={met_acc['da_rms']/HZ:.3f} | "
                     f"pelv={met_acc['e_pelvis_mm']/HZ:4.1f}mm blk={blk_cm:4.1f}cm brg={brg_cm:4.1f}cm door={door_deg:4.1f}deg hdl={hdl_deg:4.1f}deg | "
                     f"ep={ep_l:5.1f} fail={ep_f:.2f} vl={v_loss_val:.3f}{pstr}",
@@ -1615,15 +2414,25 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 )
 
             if it % cfg.save_interval == 0 or it == total_iters:
-                ck_p = log_dir / f"dual_s{phase_stage}_model_{it}.pt"
+                ck_p = phase_dir / f"model_{it}.pt"
                 torch.save(
                     {
-                        "stage": f"dual_s{phase_stage}",
+                        "format_version": CKPT_FORMAT_VERSION,
+                        "stage": phase_stage,
+                        "has_planner": phase_stage == 2,
                         "it": it,
+                        "iteration": it,
+                        "eta_gate_it": eta_gate_it,
+                        "freeze_until": freeze_until,
+                        "total_hindsight_samples": recorder.total_samples if recorder is not None else 0,
                         "cfg": asdict(cfg),
                         "ac": ac.state_dict(),
                         "ac_ema": ac_ema.state_dict(),
                         "planner": planner.state_dict(),
+                        "opt_pods": opt_pods.state_dict(),
+                        "opt_critic": opt_critic.state_dict(),
+                        "opt_planner": opt_planner.state_dict(),
+                        "sampler_fail_ema": sampler.fail_ema.detach().cpu(),
                         "meta_path": str(meta_path),
                     },
                     ck_p,
@@ -1657,15 +2466,25 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     best_pct = mean_pct
                     torch.save(
                         {
-                            "stage": f"dual_s{phase_stage}",
+                            "format_version": CKPT_FORMAT_VERSION,
+                            "stage": phase_stage,
+                            "has_planner": phase_stage == 2,
                             "it": it,
+                            "iteration": it,
                             "best_pct": best_pct,
                             "best_tag": tag,
+                            "eta_gate_it": eta_gate_it,
+                            "freeze_until": freeze_until,
+                            "total_hindsight_samples": recorder.total_samples if recorder is not None else 0,
                             "cfg": asdict(cfg),
                             "ac": ac_ema.state_dict() if use_ema else ac.state_dict(),
                             "ac_raw": ac.state_dict(),
                             "ac_ema": ac_ema.state_dict(),
                             "planner": planner.state_dict(),
+                            "opt_pods": opt_pods.state_dict(),
+                            "opt_critic": opt_critic.state_dict(),
+                            "opt_planner": opt_planner.state_dict(),
+                            "sampler_fail_ema": sampler.fail_ema.detach().cpu(),
                             "meta_path": str(meta_path),
                         },
                         best_path,
@@ -1684,10 +2503,11 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             ck1 = torch.load(best_s1, map_location=device, weights_only=False)
             ac.load_state_dict(ck1["ac"])
             ac_ema.load_state_dict(ck1["ac"])
+            resume_ck = None
+            cross_stage_loaded = True
             _run_phase(2, cfg.s2_iters)
     else:
         _run_phase(2, cfg.s2_iters)
-
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)

@@ -365,3 +365,77 @@ register_instinct_task(
     env_entry_point=ACP_ENV_ENTRY_POINT,
     runner_entry_point=ACP_STAGE3_NABLA_RUNNER_ENTRY_POINT,
 )
+
+
+# ---- ARX 29-DOF + motorized X5 gripper interactive ACP Nabla tasks ----
+ARX_ENV_ENTRY_POINT = "instinct_mj.tasks.acp.arx_env:AcpArxEnv"
+ARX_VECENV_ENTRY_POINT = "instinct_mj.tasks.acp.arx_env:AcpArxVecEnvWrapper"
+ACP_NABLA_ARX_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.arx_nabla_runner:ACPNablaArxRunner"
+ACP_STAGE3_NABLA_ARX_RUNNER_ENTRY_POINT = "instinct_mj.rl.acp.arx_nabla_runner:ACPStage3NablaArxRunner"
+
+
+def _acp_arx_track_env_cfg():
+    from .acp_arx_cfg import G1AcpArxTrackV1EnvCfg
+
+    return G1AcpArxTrackV1EnvCfg()
+
+
+def _acp_arx_stage2_env_cfg():
+    from .acp_arx_cfg import G1AcpArxStage2V1EnvCfg
+
+    return G1AcpArxStage2V1EnvCfg()
+
+
+def _acp_arx_stage3_env_cfg():
+    from .acp_arx_cfg import G1AcpArxStage3V1EnvCfg
+
+    return G1AcpArxStage3V1EnvCfg()
+
+
+def g1_acp_arx_track_nabla_instinct_rl_cfg():
+    from .acp_arx_cfg import G1AcpArxTrackNablaRunnerCfg
+
+    return G1AcpArxTrackNablaRunnerCfg()
+
+
+def g1_acp_arx_stage2_nabla_instinct_rl_cfg():
+    from .acp_arx_cfg import G1AcpArxStage2NablaRunnerCfg
+
+    return G1AcpArxStage2NablaRunnerCfg()
+
+
+def g1_acp_arx_stage3_nabla_instinct_rl_cfg():
+    from .acp_arx_cfg import G1AcpArxStage3NablaRunnerCfg
+
+    return G1AcpArxStage3NablaRunnerCfg()
+
+
+register_instinct_task(
+    task_id="Instinct-ACP-ARX-Track-Nabla-G1-v1",
+    env_cfg_factory=_acp_arx_track_env_cfg,
+    play_env_cfg_factory=_acp_arx_track_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_arx_track_nabla_instinct_rl_cfg,
+    env_entry_point=ARX_ENV_ENTRY_POINT,
+    vecenv_entry_point=ARX_VECENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_ARX_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-ARX-Stage2-Nabla-G1-v1",
+    env_cfg_factory=_acp_arx_stage2_env_cfg,
+    play_env_cfg_factory=_acp_arx_stage2_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_arx_stage2_nabla_instinct_rl_cfg,
+    env_entry_point=ARX_ENV_ENTRY_POINT,
+    vecenv_entry_point=ARX_VECENV_ENTRY_POINT,
+    runner_entry_point=ACP_NABLA_ARX_RUNNER_ENTRY_POINT,
+)
+
+register_instinct_task(
+    task_id="Instinct-ACP-ARX-Stage3-Nabla-G1-v1",
+    env_cfg_factory=_acp_arx_stage3_env_cfg,
+    play_env_cfg_factory=_acp_arx_stage3_env_cfg,
+    instinct_rl_cfg_factory=g1_acp_arx_stage3_nabla_instinct_rl_cfg,
+    env_entry_point=ARX_ENV_ENTRY_POINT,
+    vecenv_entry_point=ARX_VECENV_ENTRY_POINT,
+    runner_entry_point=ACP_STAGE3_NABLA_ARX_RUNNER_ENTRY_POINT,
+)

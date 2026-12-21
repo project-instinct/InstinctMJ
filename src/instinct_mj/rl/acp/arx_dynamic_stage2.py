@@ -127,6 +127,33 @@ def _heading(R: torch.Tensor) -> torch.Tensor:
     return torch.atan2(R[..., 1, 0], R[..., 0, 0])
 
 
+def make_delayed_ctrl(
+    ctrl_prev: torch.Tensor,
+    ctrl_now: torch.Tensor,
+    lag: torch.Tensor,
+    substeps: int = 4,
+) -> torch.Tensor:
+    """Build ``(B, substeps, nu)`` controls switching from ``ctrl_prev`` to ``ctrl_now`` at substep ``lag``.
+
+    Matches ``nabla_physics.py`` integer substep delay semantics and is CUDA-Graph safe.
+    """
+    lag_col = lag.unsqueeze(-1)
+    return torch.stack([torch.where(lag_col > s, ctrl_prev, ctrl_now) for s in range(substeps)], dim=1).contiguous()
+
+
+def _yaw_to_rot(yaw: torch.Tensor) -> torch.Tensor:
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    z0, o1 = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack(
+        [
+            torch.stack([c, -s, z0], dim=-1),
+            torch.stack([s, c, z0], dim=-1),
+            torch.stack([z0, z0, o1], dim=-1),
+        ],
+        dim=-2,
+    )
+
+
 class PlannerHeightMapGPU:
     """Exact analytic 17x11 wider ACP planner height scan (1.6 m x 1.0 m, 0.1 m spacing) over the 15 static boxes."""
 
@@ -594,12 +621,47 @@ class GenericArxEnvHelper:
             "phys": phys,
         }
 
+    def finger_pad_positions(
+        self,
+        bp: torch.Tensor,
+        bR: torch.Tensor,
+        finger_q: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return ``(B, 4, 3)`` world positions for ``[left_inner, left_outer, right_inner, right_outer]`` pads.
+
+        Applies the exact ARX palm mounting transform from ``assets/acp_gripper.py``
+        (``pos=[0.0415, 0, 0]``, ``quat=[sqrt(0.5), sqrt(0.5), 0, 0]``: +90 deg around wrist X so
+        jaw-local Y maps to wrist-local Z) and individual finger slide coordinates ``finger_q[:, 0..3]``.
+        Verified to < 0.01 mm against MuJoCo ``mj_kinematics`` on ``{left,right}_finger_{1,2}_pad``
+        and < 1 mm against ``edge_grip`` dataset inner-region labels.
+        """
+
+        def _side(body_idx: int, q1: torch.Tensor, q2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            p = bp[:, body_idx]
+            R = bR[:, body_idx]
+            x = torch.full_like(q1, 0.17807)
+            y = torch.full_like(q1, 0.0002436)
+            z1 = 0.004006 + q1
+            z2 = -0.00401 - q2
+            p1 = p + mv(R, torch.stack((x, y, z1), dim=-1))
+            p2 = p + mv(R, torch.stack((x, y, z2), dim=-1))
+            # Dataset inner region matches the pinch midpoint of both pad centers (< 1 mm on edge_grip);
+            # outer tracks finger_1 outer pad face along wrist-local Z (the true jaw-opening axis).
+            inner = 0.5 * (p1 + p2)
+            outer = p1 + 0.004 * R[:, :, 2]
+            return inner, outer
+
+        l_in, l_out = _side(LEFT_HAND_IDX, finger_q[:, 0], finger_q[:, 1])
+        r_in, r_out = _side(RIGHT_HAND_IDX, finger_q[:, 2], finger_q[:, 3])
+        return torch.stack((l_in, l_out, r_in, r_out), dim=1)
+
     def proprio_step(
         self,
         qpos: torch.Tensor,
         qvel: torch.Tensor,
         a_prev: torch.Tensor,
         enc_bias: torch.Tensor | None = None,
+        obs_noise: dict[str, float] | None = None,
     ) -> torch.Tensor:
         R = quat_to_mat(qpos[:, 3:7])
         w_b = qvel[:, 3:6]
@@ -613,6 +675,21 @@ class GenericArxEnvHelper:
         grip_ap = torch.stack([fq[:, 0] + fq[:, 1], fq[:, 2] + fq[:, 3]], dim=-1)
         grip_v = torch.stack([fv[:, 0] + fv[:, 1], fv[:, 2] + fv[:, 3]], dim=-1)
         qd_j = qvel[:, self.robot_v_idx]
+        if obs_noise is not None:
+            n_w = float(obs_noise.get("ang_vel", 0.0))
+            n_g = float(obs_noise.get("projected_gravity", 0.0))
+            n_q = float(obs_noise.get("joint_pos", 0.0))
+            n_qd = float(obs_noise.get("joint_vel", 0.0))
+            if n_w > 0.0:
+                w_b = w_b + (2.0 * torch.rand_like(w_b) - 1.0) * n_w
+            if n_g > 0.0:
+                g_b = g_b + (2.0 * torch.rand_like(g_b) - 1.0) * n_g
+            if n_q > 0.0:
+                q_rel = q_rel + (2.0 * torch.rand_like(q_rel) - 1.0) * n_q
+                grip_ap = grip_ap + (2.0 * torch.rand_like(grip_ap) - 1.0) * n_q
+            if n_qd > 0.0:
+                qd_j = qd_j + (2.0 * torch.rand_like(qd_j) - 1.0) * n_qd
+                grip_v = grip_v + (2.0 * torch.rand_like(grip_v) - 1.0) * n_qd
         return torch.cat([w_b, g_b, q_rel, grip_ap, qd_j, grip_v, a_prev], dim=-1)
 
     def build_generic_obj_obs_and_tokens(
@@ -622,14 +699,16 @@ class GenericArxEnvHelper:
         locked: torch.Tensor,
         frame_idx: torch.Tensor,
         noise_scale: float = 0.0,
+        odom_pos: torch.Tensor | None = None,
+        odom_yaw: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build 46-D generic object observation + 16 live 3D object surface/handle tokens in pelvis yaw frame."""
         ds = self.ds
         B = qpos.shape[0]
 
-        p = qpos[:, 0:3]
+        p = odom_pos if odom_pos is not None else qpos[:, 0:3]
         R = quat_to_mat(qpos[:, 3:7])
-        RyT = yaw_mat(R).transpose(-1, -2)
+        RyT = (_yaw_to_rot(odom_yaw) if odom_yaw is not None else yaw_mat(R)).transpose(-1, -2)
 
         kind = ds.frame_obj_kind[frame_idx]
         st = self.extract_generic_object_state(qpos, qvel, kind)
@@ -699,13 +778,21 @@ class GenericArxEnvHelper:
 
         return obj_obs, obj_pts
 
-    def reference_contact_cond(self, qpos: torch.Tensor, frame_idx: torch.Tensor, noise_scale: float = 0.0):
+    def reference_contact_cond(
+        self,
+        qpos: torch.Tensor,
+        frame_idx: torch.Tensor,
+        noise_scale: float = 0.0,
+        odom_pos: torch.Tensor | None = None,
+        odom_yaw: torch.Tensor | None = None,
+        contact_noise: float | None = None,
+    ):
         """Ground-truth Stage 1 67-D contact conditioning + targets for planner supervision."""
         ds = self.ds
         B = qpos.shape[0]
-        p = qpos[:, 0:3]
+        p = odom_pos if odom_pos is not None else qpos[:, 0:3]
         R = quat_to_mat(qpos[:, 3:7])
-        RyT = yaw_mat(R).transpose(-1, -2)
+        RyT = (_yaw_to_rot(odom_yaw) if odom_yaw is not None else yaw_mat(R)).transpose(-1, -2)
 
         ntgt_w = ds.next_target_w[frame_idx]  # (B, 13, 3)
         nval = ds.next_target_valid[frame_idx]  # (B, 13)
@@ -730,9 +817,10 @@ class GenericArxEnvHelper:
             dim=-1,
         )
 
+        c_amp = (0.03 * noise_scale) if contact_noise is None else float(contact_noise)
         ntgt_noisy = ntgt_b
-        if noise_scale > 0.0:
-            ntgt_noisy = ntgt_b + (2.0 * torch.rand_like(ntgt_b) - 1.0) * (0.03 * noise_scale)
+        if c_amp > 0.0:
+            ntgt_noisy = ntgt_b + (2.0 * torch.rand_like(ntgt_b) - 1.0) * c_amp
             ntgt_noisy = torch.where(nval.unsqueeze(-1), ntgt_noisy, torch.zeros_like(ntgt_noisy))
 
         cond = torch.cat([ntgt_noisy.reshape(B, -1), rflag_now, ndt_now, ref_grip_cmd], dim=-1)  # (B, 67)
@@ -861,6 +949,7 @@ class GenericArxEnvHelper:
         planned_mask: torch.Tensor | None = None,
         eta_rew: float | torch.Tensor = 0.0,
         action_scale: float = 0.25,
+        stopgrad_contact_acc: bool = False,
     ):
         ds = self.ds
         q_ref = ds.qpos[frame_idx]
@@ -963,7 +1052,9 @@ class GenericArxEnvHelper:
         r_vel_lim = -1.0 * torch.relu(qd_j.abs() - 0.9 * self.dof_vel_limit).clamp(max=1.0).sum(-1)
 
         if bv_prev is not None:
-            acc_b = (bv - bv_prev) / self.dt
+            bv_cur = bv.detach() if stopgrad_contact_acc else bv
+            bv_p = bv_prev.detach() if stopgrad_contact_acc else bv_prev
+            acc_b = (bv_cur - bv_p) / self.dt
             c_acc = torch.sqrt((acc_b ** 2).sum(-1) + 1e-4).sum(-1).clamp(max=500.0)
             r_contact_acc = -0.01 * c_acc
         else:

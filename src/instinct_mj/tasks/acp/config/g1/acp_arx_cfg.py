@@ -1,0 +1,153 @@
+"""ARX 29-DOF + motorized X5 gripper interactive ACP task configs.
+
+Inherits directly from ``G1AcpDepth*V1EnvCfg`` and ``G1AcpDepth*NablaRunnerCfg``
+so Table S2 DR, ``reset_robot`` pose/vel/joint randomization, ``ankle_zero_bias``,
+``odometry`` drift, and NablaEngine PODS/CUDA-Graph defaults have a single source
+of truth in ``acp_env_cfg.py`` and ``rl_cfg.py``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from instinct_mj.tasks.acp import scene_cfg
+from instinct_mj.tasks.acp.acp_stage3_env_cfg import AcpStage3SceneCfg
+from instinct_mj.tasks.acp.config.g1.acp_stage3_cfg import G1AcpDepthStage3V1EnvCfg
+from instinct_mj.tasks.acp.config.g1.acp_tracking_cfg import (
+    G1AcpDepthStage2V1EnvCfg,
+    G1AcpDepthTrackV1EnvCfg,
+    make_scene_cfg,
+)
+from instinct_mj.tasks.acp.config.g1.rl_cfg import (
+    G1AcpDepthStage2NablaRunnerCfg,
+    G1AcpDepthTrackNablaRunnerCfg,
+    _default_run_name,
+)
+from instinct_mj.tasks.acp.config.g1.rl_stage3_cfg import G1AcpDepthStage3NablaRunnerCfg
+
+DEFAULT_ARX_DATASET = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts_stride_no_ajar"
+
+
+@dataclass(kw_only=True)
+class G1AcpArxTrackV1EnvCfg(G1AcpDepthTrackV1EnvCfg):
+    """Stage 1 ARX interactive tracker env cfg inheriting standard ACP Table S2 events."""
+
+    scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=1024))
+    dataset: str = DEFAULT_ARX_DATASET
+
+    def __post_init__(self):
+        # Keep acp_env_cfg.make_events() (Table S2 DR, reset_robot, odometry) intact;
+        # avoid compiling a static-terrain MJWarp scene since ARX uses multi-tree NablaEngine.
+        pass
+
+
+@dataclass(kw_only=True)
+class G1AcpArxStage2V1EnvCfg(G1AcpDepthStage2V1EnvCfg):
+    """Stage 2 ARX dual-camera planner + tracker env cfg inheriting standard ACP Table S2 events."""
+
+    scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=1024))
+    dataset: str = DEFAULT_ARX_DATASET
+
+    def __post_init__(self):
+        pass
+
+
+@dataclass(kw_only=True)
+class G1AcpArxStage3V1EnvCfg(G1AcpDepthStage3V1EnvCfg):
+    """Stage 3 ARX sealed-corridor gauntlet env cfg inheriting standard ACP Stage 3 events."""
+
+    scene: AcpStage3SceneCfg = field(default_factory=lambda: make_scene_cfg(AcpStage3SceneCfg, num_envs=1024))
+    dataset: str = DEFAULT_ARX_DATASET
+
+    def __post_init__(self):
+        pass
+
+
+@dataclass(kw_only=True)
+class G1AcpArxTrackNablaRunnerCfg(G1AcpDepthTrackNablaRunnerCfg):
+    """Stage 1 ARX Nabla runner cfg inheriting ``G1AcpDepthTrackNablaRunnerCfg``."""
+
+    experiment_name: str = "g1AcpArxTrackNablaV1"
+    run_name: str = field(default_factory=lambda: _default_run_name("arx_nabla_s1"))
+    max_iterations: int = 4000
+    save_interval: int = 500
+    eval_interval: int = 500
+    log_interval: int = 25
+    auto_stage2: bool = False
+    s2_iters: int = 4000
+    islands: bool = True
+    use_compile: bool = True
+    use_bf16: bool = True
+    horizon: int = 16
+    dr_scale: float = 1.0
+    obs_noise_scale: float = 0.5
+    action_noise: float = 0.04
+    imagine_action_noise: float = 0.04
+    pods_step_rms: float = 0.03
+    pods_step_floor: float = 0.08
+    pods_lr: float = 6e-4
+    verify: bool = False
+
+
+@dataclass(kw_only=True)
+class G1AcpArxStage2NablaRunnerCfg(G1AcpDepthStage2NablaRunnerCfg):
+    """Stage 2 ARX Nabla runner cfg inheriting ``G1AcpDepthStage2NablaRunnerCfg``."""
+
+    experiment_name: str = "g1AcpArxStage2NablaV1"
+    run_name: str = field(default_factory=lambda: _default_run_name("arx_nabla_s2"))
+    max_iterations: int = 10000
+    save_interval: int = 500
+    eval_interval: int = 500
+    log_interval: int = 25
+    islands: bool = True
+    use_compile: bool = True
+    use_bf16: bool = True
+    horizon: int = 16
+    dr_scale: float = 1.0
+    obs_noise_scale: float = 0.5
+    action_noise: float = 0.04
+    imagine_action_noise: float = 0.04
+    pods_step_rms: float = 0.03
+    pods_step_floor: float = 0.08
+    pods_lr: float = 6e-4
+    s2_pretrain_collect_steps: int = 40
+    s2_pretrain_steps: int = 1500
+    s2_eta_start: float = 0.0
+    s2_eta_warmup_iters: int = 1500
+    planner_buffer_cap: int = 32_000
+    planner_grad_accum: int = 2
+    planner_min_replay: int = 1000
+    hindsight_enabled: bool = True
+    verify: bool = False
+
+
+@dataclass(kw_only=True)
+class G1AcpArxStage3NablaRunnerCfg(G1AcpDepthStage3NablaRunnerCfg):
+    """Stage 3 ARX Nabla corridor runner cfg inheriting ``G1AcpDepthStage3NablaRunnerCfg``."""
+
+    experiment_name: str = "g1AcpArxStage3NablaV1"
+    run_name: str = field(default_factory=lambda: _default_run_name("arx_nabla_s3"))
+    max_iterations: int = 4000
+    save_interval: int = 500
+    log_interval: int = 25
+    islands: bool = True
+    use_compile: bool = True
+    use_bf16: bool = True
+    horizon: int = 16
+    dr_scale: float = 1.0
+    obs_noise_scale: float = 0.5
+    free_frac: float = 0.70
+    action_blend: float = 0.95
+    anchor: float = 0.08
+    rate: float = 0.08
+    acceleration: float = 0.04
+    action_noise: float = 0.025
+    imagine_action_noise: float = 0.025
+    pods_step_rms: float = 0.025
+    collect_steps: int = 4
+    max_ep_steps: int = 900
+    stall_steps: int = 450
+    stage_fractions: tuple[float, float, float, float] = (0.25, 0.40, 0.175, 0.175)
+    interaction_start: float = 0.5
+    bridge_start: float = 0.5
+    verify: bool = False

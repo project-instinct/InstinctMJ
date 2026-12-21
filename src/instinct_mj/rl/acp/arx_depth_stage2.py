@@ -27,8 +27,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from instinct_mj.rl.acp.arx_dynamic_scene import (
     DOOR_RELOCK_RAD,
@@ -46,9 +46,7 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
 from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     ACT_DIM,
     ACTOR_OBS_DIM,
-    CONTACT_COND_DIM,
     CRITIC_OBS_DIM,
-    GENERIC_OBJ_DIM,
     GOAL_DIM,
     NUM_REGIONS,
     PROPRIO_FLAT_DIM,
@@ -80,8 +78,10 @@ DEPTH_PITCH_DEG = 22.0  # Forward-tilted: covers -54.5 deg (feet/ground) to +10.
 CAM_OFFSET_TORSO = (0.05, 0.015, 0.44)  # RealSense D435i head mount in torso_link frame
 
 # 3 strided depth frames: [t, t-6 (0.12s), t-15 (0.30s)] -> instantaneous motion & brief turn-around memory!
+# Callers pass the current frame `t` separately and index into the oldest-first *previous-frame* ring [t-16 .. t-1]:
+# index 15 = t-1, index 10 = t-6, index 1 = t-15.
 DEPTH_HIST_LEN = 16
-DEPTH_HIST_TAPS = (15, 9, 0)  # indices into oldest-first ring [0..15]: newest=15, t-6=9, t-15=0
+DEPTH_HIST_TAPS = (15, 10, 1)
 OBJ_STATE_DIM = 40  # first 40 dims of GENERIC_OBJ_DIM (46) are live object state; last 6 are deployable task goal!
 OBJ_GOAL_DIM = 6
 TASK_GOAL_DIM = GOAL_DIM + OBJ_GOAL_DIM  # 9 (pelvis lookahead 3 + coarse object task goal 6)
@@ -93,8 +93,9 @@ class ForwardDepthCameraGPU:
     def __init__(self, meta: dict, ds: ArxDynamicDataset, device: torch.device | str = "cuda"):
         if Path("/usr/local/cuda-12.6/bin").exists() and "/usr/local/cuda-12.6/bin" not in os.environ.get("PATH", ""):
             os.environ["PATH"] = "/usr/local/cuda-12.6/bin:" + os.environ.get("PATH", "")
-        from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
         from nablaengine.sensors.torch_rays import SceneRays
+
+        from instinct_mj.assets.acp_g1 import write_acp_g1_mjcf
 
         self.device = torch.device(device)
         self.sr = SceneRays(device=str(self.device), terrain=make_nabla_terrain(), cell=1.0)
@@ -778,8 +779,9 @@ def evaluate_real_mujoco_depth_s2(
 
 
 def train_depth_stage2(cfg: DepthStage2Config) -> None:
-    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
     from nablaengine import torch_ffi
+
+    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
 
     assert cfg.load_stage1, "--load-stage1 checkpoint is required for Depth Stage 2!"
     torch.manual_seed(cfg.seed)
@@ -899,7 +901,7 @@ def train_depth_stage2(cfg: DepthStage2Config) -> None:
     # ----------------------------------------------------------------------
     # Phase 1: Collect on-policy Stage 1 rollouts & Pre-train 60x80 Depth Planner
     # ----------------------------------------------------------------------
-    print(f"\n========== PRE-TRAINING 60x80 DEPTH ATTENTION PLANNER ==========", flush=True)
+    print("\n========== PRE-TRAINING 60x80 DEPTH ATTENTION PLANNER ==========", flush=True)
     with torch.no_grad():
         for sc in range(cfg.pretrain_collect_steps):
             obs_c, _, vpack = assemble_depth_stage2_obs(
