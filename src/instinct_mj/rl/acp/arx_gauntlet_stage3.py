@@ -374,21 +374,26 @@ class Course:
             self.pick.expand(len(q), -1),
             working[:, None],
         )
-        # Stage the walking goal at the handle-press station (hx+0.50, -0.78)
-        # while a handle door is still closed (d_ang < 0.05), so g_cmd slows to
-        # ~0.04 m just like Stage 2's open_go_* demos instead of ramming past it.
+        # Stage the walking goal lightly at (hx+0.38, -0.78) while a handle door
+        # is still closed & unpressed, keeping gentle forward momentum and
+        # releasing immediately once the handle is pressed (h > 0.20) or door moves.
         idx = scene.door_index(x, self.hinges)
         hx = self.hinges[idx]
         d_ang = q[:, self.angles].gather(1, idx[:, None]).squeeze(1)
+        h_ang = handle_columns(q, self.handles).gather(1, idx[:, None]).squeeze(1)
         gap = scene.course_stage(x, self.hinges) == 1
+        released = torch.maximum(
+            torch.sigmoid((d_ang - 0.02) / 0.01),
+            torch.sigmoid((h_ang - 0.20) / 0.05),
+        )
         closed = (
-            torch.sigmoid((0.05 - d_ang) / 0.015)
+            (1.0 - released)
             * (x > hx - 0.05).float()
             * (~gap).float()
             * self.has_handle[idx].float()
         )
         station = torch.stack(
-            (hx + 0.50, torch.full_like(hx, -0.78), torch.full_like(hx, 0.76)), -1
+            (hx + 0.38, torch.full_like(hx, -0.78), torch.full_like(hx, 0.76)), -1
         )
         goal = torch.lerp(goal, station, closed[:, None])
         # Face the cradle until the plank has been lifted, then turn toward the sills.
@@ -470,7 +475,7 @@ class Course:
         hx = self.hinges[idx]
         d_ang = q[:, self.angles].gather(1, idx[:, None]).squeeze(1)
         dx = q[:, 0] - hx
-        swinging = torch.sigmoid((d_ang - 0.05) / 0.015)
+        swinging = torch.sigmoid((d_ang - 0.025) / 0.01)
         in_press = torch.sigmoid((0.68 - dx) / 0.06) * torch.sigmoid((dx - 0.15) / 0.06)
         pressing = in_press * (1.0 - swinging) * self.has_handle[idx].float()
         rem = ((1.55 - d_ang) / 0.50).clamp(0.0, 1.0)
@@ -507,10 +512,10 @@ class Course:
             goal,
             yaw,
             noise_scale=noise,
-            # Half-second walking command. Brake near the handle to match
-            # the displacements seen in Stage 2's opening sequences.
-            lookahead=0.12
-            + 0.23
+            # Half-second walking command with light deceleration near the handle
+            # (avoid double-braking with the staged handle-press waypoint).
+            lookahead=0.22
+            + 0.16
             * (
                 1
                 - torch.exp(
