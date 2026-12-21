@@ -25,7 +25,7 @@ from instinct_mj.rl.acp.arx_dynamic_scene import (
 )
 
 DOORS = (48.0, 40.8, 37.8)
-DOOR_HAS_HANDLE = (True, False, True)
+DOOR_HAS_HANDLE = (True, True, True)
 HANDLE_DOORS = tuple(i for i, has in enumerate(DOOR_HAS_HANDLE) if has)
 GAP = (44.4, -0.50, 0.0)
 FINISH = DOORS[-1] - 1.65
@@ -41,6 +41,7 @@ FRAME = (0.14, 0.24, 0.31, 1.0)
 BOXES = [
     (name, (GAP[0] - p[0], GAP[1] - p[1], p[2]), tuple(r), tuple(color))
     for name, p, r, _, color in TILE_STATIC_BOXES[2]
+    if not name.endswith("_wall")
 ]
 start, end = 50.6, 34.6
 center, half = (start + end) / 2, (start - end) / 2
@@ -58,18 +59,18 @@ for name, lo, hi in (
     )
 BOXES.extend(
     [
-        ("near_wall", (center, -1.76, 0.85), (half + 0.05, 0.06, 1.85), WALL),
-        ("far_wall", (center, 0.76, 0.85), (half + 0.05, 0.06, 1.85), WALL),
-        ("start_wall", (start, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
-        ("end_wall", (end, -0.5, 1.35), (0.06, 1.3, 1.35), WALL),
+        ("near_wall", (center, -2.11, 0.85), (half + 0.05, 0.06, 1.85), WALL),
+        ("far_wall", (center, 0.91, 0.85), (half + 0.05, 0.06, 1.85), WALL),
+        ("start_wall", (start, -0.60, 1.35), (0.06, 1.55, 1.35), WALL),
+        ("end_wall", (end, -0.60, 1.35), (0.06, 1.55, 1.35), WALL),
     ]
 )
 for x, s in zip(DOORS, SUFFIX, strict=True):
     BOXES.extend(
         [
-            ("left" + s, (x, -1.37, 1.05), (0.065, 0.33, 1.05), FRAME),
-            ("right" + s, (x, 0.36, 1.05), (0.065, 0.34, 1.05), FRAME),
-            ("lintel" + s, (x, -0.5, 2.4), (0.065, 1.215, 0.3), FRAME),
+            ("left" + s, (x, -1.54, 1.05), (0.065, 0.51, 1.05), FRAME),
+            ("right" + s, (x, 0.4375, 1.05), (0.065, 0.4125, 1.05), FRAME),
+            ("lintel" + s, (x, -0.60, 2.40), (0.065, 1.45, 0.30), FRAME),
         ]
     )
 
@@ -338,13 +339,8 @@ def waypoint(q, hinges):
     gx = hinges[0] - 1.05 + (hinges[1] - hinges[0]) * cleared[:, 0]
     gx = gx + (hinges[2] - hinges[1]) * cleared[:, 1] - 1.15 * cleared[:, 2]
     # Align the right-hand shoulder with the brass lever (y=-0.82) when
-    # approaching locked doors 1 & 3, and center at y=-0.68 for push door 2.
-    near_lock1 = torch.sigmoid((x - (hinges[0] - 0.05)) * 6)
-    near_lock3 = torch.sigmoid((hinges[1] - 0.65 - x) * 4) * torch.sigmoid(
-        (x - (hinges[2] - 0.05)) * 6
-    )
-    lock_bias = -0.18 * torch.clamp(near_lock1 + near_lock3, 0.0, 1.0)
-    gy = -0.70 + lock_bias + 0.20 * lane + 0.10 * cleared[:, 2]
+    # approaching any locked door, and center at y=-0.50 on the bridge lane.
+    gy = -0.88 + 0.38 * lane + 0.18 * cleared[:, 2]
     return torch.stack((gx, gy, torch.full_like(x, 0.76)), dim=-1)
 
 

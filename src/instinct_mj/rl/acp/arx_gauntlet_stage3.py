@@ -181,7 +181,10 @@ class Course:
             boxes[:, 2] + boxes[:, 14], device="cuda", dtype=torch.float32
         )
         clips = _opening_clips(ds)
-        self.stand = ds.qpos[ds.clip_starts[clips[2]]].clone()
+        stand_idx = next(
+            (i for i in clips if ds.clip_names[i].startswith("open_go")), clips[0]
+        )
+        self.stand = ds.qpos[ds.clip_starts[stand_idx]].clone()
         self.door_demo = torch.cat(
             [
                 torch.arange(
@@ -273,25 +276,29 @@ class Course:
         q[:, self.handles] = 0.0
         q[:, self.plank] = self.rest
         warm = rand(n)
-        reach = ~ref & ((stage == 0) | last) & (warm < self.cfg.interaction_start)
+        mid = stage == 2
+        can_reach = (stage == 0) | last | (mid & bool(scene.DOOR_HAS_HANDLE[1]))
+        reach = ~ref & can_reach & (warm < self.cfg.interaction_start)
         pickup = gap & (warm < self.cfg.bridge_start)
         for pool, ids in ((self.reach, reach), (self.pickup, pickup)):
             if len(pool):
                 src = pool[torch.randint(len(pool), (n,), device=q.device)][ids]
                 q[ids] = self.ds.qpos[src]
                 v[ids] = self.ds.qvel[src]
-        # The final lock has identical hardware. Translate the entire stance
+        # Downstream locks have identical hardware. Translate the entire stance
         # and joint state, including the lever velocity, to that doorway.
-        moved = last & reach
-        q[moved, 0] += self.hinges[2] - self.hinges[0]
-        for state, doors, handles in (
-            (q, self.angles, self.handles),
-            (v, self.vel, self.handle_vel),
-        ):
-            state[moved, doors[2]] = state[moved, doors[0]]
-            state[moved, handles[1]] = state[moved, handles[0]]
-            state[moved, handles[0]] = 0
-            state[moved, doors[0]] = 0
+        for door_i, mask in ((1, mid & reach), (2, last & reach)):
+            if door_i in scene.HANDLE_DOORS:
+                h_slot = scene.HANDLE_DOORS.index(door_i)
+                q[mask, 0] += self.hinges[door_i] - self.hinges[0]
+                for state, doors, handles in (
+                    (q, self.angles, self.handles),
+                    (v, self.vel, self.handle_vel),
+                ):
+                    state[mask, doors[door_i]] = state[mask, doors[0]]
+                    state[mask, handles[h_slot]] = state[mask, handles[0]]
+                    state[mask, handles[0]] = 0
+                    state[mask, doors[0]] = 0
         q[ref] = self.ds.qpos[f[ref]]
         v[ref] = self.ds.qvel[f[ref]]
         kind = self.ds.frame_obj_kind[f]
@@ -302,6 +309,7 @@ class Course:
         q[last, self.angles[1]] = 1.50
         locked = self.has_handle.expand(n, -1).clone()
         locked[:, 0] = ~after_first & (~ref | self.ds.locked[f])
+        locked[last, 1] = False
         resumed = ref | reach | pickup
         return q, v, locked, f, resumed
 
@@ -716,7 +724,7 @@ class Trainer:
         self.crossings += (through & ~s["passed"])[: self.nfree].sum(0)
         nxt["passed"] = s["passed"] | through
         done |= invalid
-        done |= (q[:, 1] < -1.7) | (q[:, 1] > 0.7)
+        done |= (q[:, 1] < -2.0) | (q[:, 1] > 0.8)
         done[self.nfree :] |= nxt["frame"][self.nfree :] >= nxt["end"][self.nfree :]
         ids = done.nonzero().flatten()
         if len(ids):
