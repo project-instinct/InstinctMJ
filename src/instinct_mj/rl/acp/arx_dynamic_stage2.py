@@ -988,7 +988,10 @@ class GenericArxEnvHelper:
         r_in = rf_now[:, 11].float()
         e_lg = ((l_grasp - l_grasp_ref) ** 2).sum(-1)
         e_rg = ((r_grasp - r_grasp_ref) ** 2).sum(-1)
-        r_grasp = 2.0 * torch.exp(-(e_lg + e_rg) / (0.10**2))
+        r_grasp = (
+            1.5 * torch.exp(-(e_lg + e_rg) / (0.25**2))
+            + 2.0 * torch.exp(-(e_lg + e_rg) / (0.10**2))
+        )
         # High-precision inner-grasp alignment bonus (locks left gripper onto lever_back & jaws onto bridge plank!)
         r_grasp = r_grasp + 1.5 * (l_in * torch.exp(-e_lg / (0.04**2)) + r_in * torch.exp(-e_rg / (0.04**2)))
 
@@ -1021,7 +1024,11 @@ class GenericArxEnvHelper:
 
         e_brg_pos = ((st["p_brg"] - st_ref["p_brg"]) ** 2).sum(-1)
         e_brg_ori = rot_angle_sq(st["R_brg"], st_ref["R_brg"])
-        r_brg = m_brg * (4.5 * torch.exp(-e_brg_pos / (0.08**2)) + 1.5 * torch.exp(-e_brg_ori / (0.25**2)))
+        r_brg = m_brg * (
+            2.0 * torch.exp(-e_brg_pos / (0.30**2))
+            + 4.5 * torch.exp(-e_brg_pos / (0.08**2))
+            + 1.5 * torch.exp(-e_brg_ori / (0.25**2))
+        )
 
         e_door = (st["d_q"] - st_ref["d_q"]) ** 2
         e_handle = (st["h_q"] - st_ref["h_q"]) ** 2
@@ -1038,7 +1045,8 @@ class GenericArxEnvHelper:
         #   dof_vel_limits (-1.0), contact_acc (-0.01 * sum |dv_b/dt|), plus Stage 2 track_planned_contact (+1.5 * eta_rew).
         da_robot_sum = ((a[:, :29] - a_prev[:, :29]) ** 2).sum(-1)
         da_grip_sum = ((a[:, 29:31] - a_prev[:, 29:31]) ** 2).sum(-1)
-        r_act_rate = -0.10 * da_robot_sum - 0.05 * da_grip_sum
+        # Gentle gripper anti-saturation penalty prevents a_grip from drifting to +5.6 where tanh' vanishes.
+        r_act_rate = -0.10 * da_robot_sum - 0.05 * da_grip_sum - 0.002 * (a[:, 29:31] ** 2).sum(-1)
 
         if a_prev2 is not None:
             dda_robot_sum = ((a[:, :29] - 2.0 * a_prev[:, :29] + a_prev2[:, :29]) ** 2).sum(-1)

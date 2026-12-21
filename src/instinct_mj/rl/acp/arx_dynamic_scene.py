@@ -919,6 +919,11 @@ def load_arx_dynamic_dataset(
     jrange = np.asarray(meta["robot_jnt_range"], dtype=np.float32)
     jmid = 0.5 * (jrange[:, 0] + jrange[:, 1])
     jhalf = 0.5 * (jrange[:, 1] - jrange[:, 0]) * 0.9
+    q_all_np = np.concatenate(qpos_all)
+    r_q_idx = np.asarray(meta["robot_q_idx"], dtype=np.int64)
+    # Never penalize feasible dataset reference poses (e.g., edge_grip deep squat) as joint-limit violations.
+    jnt_lo = np.maximum(jrange[:, 0], np.minimum(jmid - jhalf, q_all_np[:, r_q_idx].min(axis=0) - 0.02))
+    jnt_hi = np.minimum(jrange[:, 1], np.maximum(jmid + jhalf, q_all_np[:, r_q_idx].max(axis=0) + 0.02))
 
     dev = torch.device(device)
     return ArxDynamicDataset(
@@ -930,7 +935,7 @@ def load_arx_dynamic_dataset(
         frame_clip_id=torch.tensor(np.concatenate(f_cid_all), dtype=torch.long, device=dev),
         frame_tile_origin=torch.tensor(np.concatenate(f_orig_all), dtype=torch.float32, device=dev),
         frame_obj_kind=torch.tensor(np.concatenate(f_kind_all), dtype=torch.long, device=dev),
-        qpos=torch.tensor(np.concatenate(qpos_all), dtype=torch.float32, device=dev),
+        qpos=torch.tensor(q_all_np, dtype=torch.float32, device=dev),
         qvel=torch.tensor(np.concatenate(qvel_all), dtype=torch.float32, device=dev),
         locked=torch.tensor(np.concatenate(locked_all), dtype=torch.bool, device=dev),
         ref_body_pos=torch.tensor(np.concatenate(bpos_all), dtype=torch.float32, device=dev),
@@ -943,7 +948,7 @@ def load_arx_dynamic_dataset(
         goal_pos_w=torch.tensor(np.concatenate(gpos_all), dtype=torch.float32, device=dev),
         goal_yaw=torch.tensor(np.concatenate(gyaw_all), dtype=torch.float32, device=dev),
         default_q=torch.tensor(def_q, dtype=torch.float32, device=dev),
-        jnt_lo=torch.tensor(jmid - jhalf, dtype=torch.float32, device=dev),
-        jnt_hi=torch.tensor(jmid + jhalf, dtype=torch.float32, device=dev),
+        jnt_lo=torch.tensor(jnt_lo, dtype=torch.float32, device=dev),
+        jnt_hi=torch.tensor(jnt_hi, dtype=torch.float32, device=dev),
         contact_links=list(CONTACT_LINKS),
     )
