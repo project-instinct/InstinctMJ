@@ -140,7 +140,7 @@ def assemble_stage3_free_obs(
     g_xy = g_rel[:, :2]
     g_dist = g_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
     g_xy_c = g_xy * (g_dist.clamp(max=lookahead) / g_dist)
-    dyaw = torch.atan2(torch.sin(goal_yaw - yaw), torch.cos(goal_yaw - yaw))
+    dyaw = torch.atan2(torch.sin(goal_yaw - yaw), torch.cos(goal_yaw - yaw)).clamp(-0.30, 0.30)
     g_cmd = torch.stack([g_xy_c[:, 0], g_xy_c[:, 1], dyaw], dim=-1)
     if noise_scale > 0.0:
         g_cmd = g_cmd + (2.0 * torch.rand_like(g_cmd) - 1.0) * (0.04 * noise_scale)

@@ -455,17 +455,21 @@ class Course:
             self.rest[:3].expand(len(q), -1),
             on_rack[:, None],
         )
-        # Follow edge_grip's lift, carry at ~0.75 m, then lower onto the
-        # sills. Break the crouch-lift deadlock by commanding lift height once
-        # the robot has crouched to grip the plank OR once the plank rises.
+        # Follow edge_grip's grasp -> lift -> carry -> lower sequence:
+        # slight +0.10 m bias once crouched prompts gripper closure (matching
+        # edge_grip f=140), then full 0.75 m lift once gripped or lifted.
         lifted = ((plank[:, 2] - self.rest[2]) / 0.12).clamp(0, 1)
-        crouched = ((0.56 - q[:, 2]) / 0.08).clamp(0, 1) * (
+        fq = q[:, self.helper.finger_q_idx]
+        grip_ap = 0.5 * (fq[:, 0] + fq[:, 1] + fq[:, 2] + fq[:, 3])
+        crouched = ((0.54 - q[:, 2]) / 0.06).clamp(0, 1) * (
             (q[:, :2] - self.pick[:2]).norm(dim=-1) < 0.45
         ).float()
-        lift_cmd = torch.maximum(lifted, crouched)
+        gripped = ((0.068 - grip_ap) / 0.020).clamp(0, 1) * crouched
+        lift_cmd = torch.maximum(lifted, gripped)
         remaining = (plank[:, :2] - self.target[:2]).norm(dim=-1)
         carry = lift_cmd * ((remaining - 0.04) / 0.18).clamp(0, 1)
-        dest[:, 2] = self.target[2] + (0.75 - self.target[2]) * carry
+        pre_lift = 0.10 * crouched * on_rack
+        dest[:, 2] = self.target[2] + pre_lift + (0.75 - self.target[2] - pre_lift) * carry
         delta = dest - plank[:, :3]
         step = delta * (0.24 / delta.norm(dim=-1, keepdim=True).clamp_min(0.24))
         rel = mv(RyT, plank[:, :3] + step - q[:, :3])
@@ -881,8 +885,18 @@ class Trainer:
         p_rot = quat_to_mat(plank[:, 3:])
         p_align = p_rot[:, 0, 0].square() * p_rot[:, 2, 2].clamp_min(0)
         seated = scene.bridge_ready(plank)
+        # When the Planner's 1 s hand lookahead has not activated yet (has4=0),
+        # keep a gentle generic hand-to-object pull so RL does not unlearn crouching.
+        hand_obj_d2 = 0.5 * (
+            (l_grasp - plank[:, :3]).square().sum(-1)
+            + (r_grasp - plank[:, :3]).square().sum(-1)
+        )
+        r_pre_grasp = (1.0 - has4) * (~seated).float() * 3.0 * torch.exp(
+            -hand_obj_d2 / (0.75**2)
+        )
         r_free_obj = gap * (
-            5.0 * ((p_dist_prev - p_dist) / dt).clamp(-1.0, 1.5)
+            r_pre_grasp
+            + 5.0 * ((p_dist_prev - p_dist) / dt).clamp(-1.0, 1.5)
             + 5.0 * torch.exp(-(p_dist**2) / (0.55**2))
             + 8.0 * torch.exp(-(p_dist**2) / (0.08**2)) * p_align
             + 6.0 * ((plank[:, 2] - c.rest[2]) / 0.45).clamp(0.0, 1.0) * (~seated).float()
