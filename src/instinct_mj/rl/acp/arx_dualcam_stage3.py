@@ -366,9 +366,14 @@ class Stage3Config:
 
 
 def _opening_clips(ds: ArxDynamicDataset) -> list[int]:
-    """Use the two opening sequences in either ARX dataset, excluding closing demos."""
+    """Use the opening sequences present in the ARX dataset, excluding closing demos."""
     prefix = "push_right" if "push_right_729" in ds.clip_names else "open_go"
-    return [ds.clip_names.index(f"{task}_{seed}") for task in ("ajar_walk", prefix) for seed in (729, 2268)]
+    return [
+        ds.clip_names.index(name)
+        for task in ("ajar_walk", prefix)
+        for seed in (729, 2268)
+        if (name := f"{task}_{seed}") in ds.clip_names
+    ]
 
 
 @torch.no_grad()
