@@ -370,6 +370,9 @@ class ACPNablaArxRunner(_BaseArxNablaRunner):
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         del init_at_random_ep_len
+        # PyTorch 2.10 Inductor bmm.py reads legacy allow_tf32 after mjlab sets fp32_precision.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         cfg = self.build_config(num_learning_iterations)
         run_dualcam_training(cfg)
 
@@ -451,6 +454,9 @@ class ACPStage3NablaArxRunner(_BaseArxNablaRunner):
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         del init_at_random_ep_len
+        # PyTorch 2.10 Inductor bmm.py reads legacy allow_tf32 after mjlab sets fp32_precision.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         cfg = self.build_config(num_learning_iterations)
         torch.manual_seed(cfg.seed)
         GauntletStage3Trainer(cfg).train()
