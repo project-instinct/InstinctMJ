@@ -19,7 +19,6 @@ import torch
 from instinct_mj.rl.acp import arx_gauntlet_scene as scene
 from instinct_mj.rl.acp.arx_gauntlet_stage3 import (
     ACT_DIM,
-    DEFAULT_CKPT,
     DEFAULT_DATA,
     Config,
     Course,
@@ -250,7 +249,7 @@ def evaluate(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", default=DEFAULT_CKPT)
+    parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--dataset", default=DEFAULT_DATA)
     parser.add_argument("--steps", type=int, default=Config.max_ep_steps)
     parser.add_argument(
