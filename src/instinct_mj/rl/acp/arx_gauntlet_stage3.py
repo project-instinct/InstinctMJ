@@ -796,7 +796,7 @@ class Trainer:
         # the brass lever instead of stalling at the door leaf.
         from instinct_mj.rl.acp.arx_dualcam_stage3 import _extract_door_front_handle_w
 
-        p_hdl, _, _ = _extract_door_front_handle_w(c.helper, lq)
+        p_hdl, _, h_q = _extract_door_front_handle_w(c.helper, lq)
         _, _, _, _, _, _, bp_f, bR_f, _, _ = c.helper.extract_robot_fk(lq, lv)
         r_grasp = bp_f[:, RIGHT_HAND_IDX] + mv(
             bR_f[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0)
@@ -808,9 +808,14 @@ class Trainer:
             torch.linalg.norm(r_grasp - p_hdl, dim=-1),
             torch.linalg.norm(l_grasp - p_hdl, dim=-1),
         )
+        # Unlock-first shaping: reward handle reach/press & penalize ramming the
+        # pelvis into a still-locked door leaf (x < hinge + 0.38).
+        ram_locked = torch.sigmoid((c.hinges[0] + 0.38 - lq[:, 0]) / 0.05)
         rf = rf + c.helper.dt * lock.float() * (
             2.2 * torch.exp(-(d_hand_hdl**2) / (0.85**2))
             + 1.5 * torch.exp(-((lq[:, 1] - (-0.88)) ** 2) / (0.28**2))
+            + 5.0 * (h_q / 0.34).clamp(0.0, 1.3)
+            - 2.5 * ram_locked
         )
 
         # Keep credit for cleared doors when the local task switches back
