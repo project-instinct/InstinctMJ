@@ -374,6 +374,23 @@ class Course:
             self.pick.expand(len(q), -1),
             working[:, None],
         )
+        # Stage the walking goal at the handle-press station (hx+0.50, -0.78)
+        # while a handle door is still closed (d_ang < 0.05), so g_cmd slows to
+        # ~0.04 m just like Stage 2's open_go_* demos instead of ramming past it.
+        idx = scene.door_index(x, self.hinges)
+        hx = self.hinges[idx]
+        d_ang = q[:, self.angles].gather(1, idx[:, None]).squeeze(1)
+        gap = scene.course_stage(x, self.hinges) == 1
+        closed = (
+            torch.sigmoid((0.05 - d_ang) / 0.015)
+            * (x > hx - 0.05).float()
+            * (~gap).float()
+            * self.has_handle[idx].float()
+        )
+        station = torch.stack(
+            (hx + 0.50, torch.full_like(hx, -0.78), torch.full_like(hx, 0.76)), -1
+        )
+        goal = torch.lerp(goal, station, closed[:, None])
         # Face the cradle until the plank has been lifted, then turn toward the sills.
         on_rack = torch.sigmoid((0.43 - plank[:, 2]) * 16) * torch.sigmoid(
             (self.target[1] - 0.27 - plank[:, 1]) * 16
@@ -446,8 +463,28 @@ class Course:
         bridge_token = torch.cat(
             (rel, torch.stack((turn.sin(), turn.cos(), torch.zeros_like(turn)), -1)), -1
         )
-        token = self.token.expand(len(q), -1).clone()
-        token[:, 5] *= self.has_handle[idx].float()
+        # Match Stage 2's 3-phase dynamic door obj_goal:
+        # 1) approach (dx > 0.68): g_hq=0, dyaw=0
+        # 2) press handle (d_ang < 0.05): g_hq=0.50, dyaw=-0.04
+        # 3) swing open & walk through (d_ang >= 0.05): g_hq=0, dyaw=-0.24
+        hx = self.hinges[idx]
+        d_ang = q[:, self.angles].gather(1, idx[:, None]).squeeze(1)
+        dx = q[:, 0] - hx
+        swinging = torch.sigmoid((d_ang - 0.05) / 0.015)
+        in_press = torch.sigmoid((0.68 - dx) / 0.06) * torch.sigmoid((dx - 0.15) / 0.06)
+        pressing = in_press * (1.0 - swinging) * self.has_handle[idx].float()
+        rem = ((1.55 - d_ang) / 0.50).clamp(0.0, 1.0)
+        dyaw = -0.04 * pressing - 0.24 * swinging * rem
+        g_hq = 0.50 * pressing
+        d_fut = (d_ang - dyaw).clamp(0.0, 1.65)
+        com_w = torch.stack(
+            (hx - 0.507 * d_fut.sin(), -0.507 * d_fut.cos(), torch.full_like(hx, 1.04)),
+            -1,
+        )
+        door_rel = mv(RyT, com_w - q[:, :3])
+        token = torch.cat(
+            (door_rel, torch.stack((dyaw.sin(), dyaw.cos(), g_hq), -1)), -1
+        )
         gap = scene.course_stage(q[:, 0], self.hinges) == 1
         return torch.where(gap[:, None], bridge_token, token)
 
@@ -808,14 +845,10 @@ class Trainer:
             torch.linalg.norm(r_grasp - p_hdl, dim=-1),
             torch.linalg.norm(l_grasp - p_hdl, dim=-1),
         )
-        # Unlock-first shaping: reward handle reach/press & penalize ramming the
-        # pelvis into a still-locked door leaf (x < hinge + 0.38).
-        ram_locked = torch.sigmoid((c.hinges[0] + 0.38 - lq[:, 0]) / 0.05)
+        # Gentle handle-reach & strong handle-press shaping without a stand-still trap.
         rf = rf + c.helper.dt * lock.float() * (
-            2.2 * torch.exp(-(d_hand_hdl**2) / (0.85**2))
-            + 1.5 * torch.exp(-((lq[:, 1] - (-0.88)) ** 2) / (0.28**2))
-            + 5.0 * (h_q / 0.34).clamp(0.0, 1.3)
-            - 2.5 * ram_locked
+            1.2 * torch.exp(-(d_hand_hdl**2) / (0.65**2))
+            + 6.0 * (h_q / 0.34).clamp(0.0, 1.3)
         )
 
         # Keep credit for cleared doors when the local task switches back
