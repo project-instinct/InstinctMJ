@@ -88,6 +88,8 @@ def render_clips(
     steps: int | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     ck = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = ck["cfg"]
     meta = json.loads(Path(ck["meta_path"]).read_text())

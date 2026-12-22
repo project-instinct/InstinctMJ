@@ -1870,7 +1870,12 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         lk_env[ids] = ds.locked[f_new]
         a_prev_env[ids] = 0.0
         a_prev2_env[ids] = 0.0
-        ctrl_prev_env[ids] = helper.action_to_ctrl(a_prev_env[ids], action_scale=cfg.action_scale, enc_bias=bias_env[ids])
+        # Hold the actual reset body/finger pose during any action-delay substeps
+        # instead of snapping toward default standing pose (a=0) and dropping mid-air objects.
+        u_hold = torch.zeros((m, 34), dtype=torch.float32, device=device)
+        u_hold[:, :29] = q_new[:, helper.robot_q_idx]
+        u_hold[:, 29:33] = q_new[:, helper.finger_q_idx]
+        ctrl_prev_env[ids] = u_hold
         od_n, odly_n, lag_n = sample_episode_dr(m)
         odom_drift_env[ids] = od_n
         odom_delay_env[ids] = odly_n
