@@ -1692,7 +1692,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         pr = cfg.reset_pose_ranges
         q[:, 0] += _range(pr[0], pose_s)
         q[:, 1] += _range(pr[1], pose_s)
-        q[:, 2] += _range(pr[2], s)
+        q[:, 2] += _range(pr[2], pose_s)
 
         dq = euler_to_quat_wxyz(
             _range(pr[3], pose_s),
@@ -1704,14 +1704,14 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         R_new = quat_to_mat(q[:, 3:7])
 
         j_lo, j_hi = float(cfg.reset_joint_pos_range[0]), float(cfg.reset_joint_pos_range[1])
-        qj = q[:, robot_q_idx] + (j_lo + torch.rand((m, 29), device=device) * (j_hi - j_lo)) * s
+        qj = q[:, robot_q_idx] + (j_lo + torch.rand((m, 29), device=device) * (j_hi - j_lo)) * pose_s.unsqueeze(-1)
         q[:, robot_q_idx] = torch.clamp(qj, jnt_lo.unsqueeze(0), jnt_hi.unsqueeze(0))
 
         vr = cfg.reset_vel_ranges
-        v[:, 0] += _range(vr[0], s)
-        v[:, 1] += _range(vr[1], s)
-        v[:, 2] += _range(vr[2], s)
-        w_noise_w = torch.stack((_range(vr[3], s), _range(vr[4], s), _range(vr[5], s)), dim=-1)
+        v[:, 0] += _range(vr[0], pose_s)
+        v[:, 1] += _range(vr[1], pose_s)
+        v[:, 2] += _range(vr[2], pose_s)
+        w_noise_w = torch.stack((_range(vr[3], pose_s), _range(vr[4], pose_s), _range(vr[5], pose_s)), dim=-1)
         w_world = mv(R_ref, v[:, 3:6]) + w_noise_w
         v[:, 3:6] = mv(R_new.transpose(-1, -2), w_world)
         return q, v

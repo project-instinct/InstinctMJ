@@ -790,13 +790,19 @@ class GenericArxEnvHelper:
         """Ground-truth Stage 1 67-D contact conditioning + targets for planner supervision."""
         ds = self.ds
         B = qpos.shape[0]
-        p = odom_pos if odom_pos is not None else qpos[:, 0:3]
+        p_true = qpos[:, 0:3]
         R = quat_to_mat(qpos[:, 3:7])
-        RyT = (_yaw_to_rot(odom_yaw) if odom_yaw is not None else yaw_mat(R)).transpose(-1, -2)
+        RyT_true = yaw_mat(R).transpose(-1, -2)
+        p_odom = odom_pos if odom_pos is not None else p_true
+        RyT_odom = (_yaw_to_rot(odom_yaw) if odom_yaw is not None else yaw_mat(R)).transpose(-1, -2)
 
         ntgt_w = ds.next_target_w[frame_idx]  # (B, 13, 3)
         nval = ds.next_target_valid[frame_idx]  # (B, 13)
-        ntgt_b = mv(RyT.unsqueeze(1), ntgt_w - p.unsqueeze(1))
+        # Body/foot locomotion targets (0..6) use odometry frame; wrist/gripper manipulation targets (7..12)
+        # are observed in egocentric camera frame without global odometry drift.
+        ntgt_b_loco = mv(RyT_odom.unsqueeze(1), ntgt_w[:, :7] - p_odom.unsqueeze(1))
+        ntgt_b_hand = mv(RyT_true.unsqueeze(1), ntgt_w[:, 7:] - p_true.unsqueeze(1))
+        ntgt_b = torch.cat([ntgt_b_loco, ntgt_b_hand], dim=1)
         ntgt_b = torch.where(nval.unsqueeze(-1), ntgt_b, torch.zeros_like(ntgt_b))
         rflag_now = ds.region_flag[frame_idx].float()
         ndt_now = ds.next_target_dt[frame_idx]
@@ -820,7 +826,11 @@ class GenericArxEnvHelper:
         c_amp = (0.03 * noise_scale) if contact_noise is None else float(contact_noise)
         ntgt_noisy = ntgt_b
         if c_amp > 0.0:
-            ntgt_noisy = ntgt_b + (2.0 * torch.rand_like(ntgt_b) - 1.0) * c_amp
+            # Keep full Table S2 +/-10 cm noise on body/foot targets (0..6), cap fine hand/gripper targets (7..12) at 1.5 cm.
+            hand_amp = min(c_amp, 0.015)
+            amp_vec = ntgt_b.new_full((1, NUM_REGIONS, 1), c_amp)
+            amp_vec[:, 7:, :] = hand_amp
+            ntgt_noisy = ntgt_b + (2.0 * torch.rand_like(ntgt_b) - 1.0) * amp_vec
             ntgt_noisy = torch.where(nval.unsqueeze(-1), ntgt_noisy, torch.zeros_like(ntgt_noisy))
 
         cond = torch.cat([ntgt_noisy.reshape(B, -1), rflag_now, ndt_now, ref_grip_cmd], dim=-1)  # (B, 67)

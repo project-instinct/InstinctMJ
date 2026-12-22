@@ -207,7 +207,9 @@ def extract_table_s2_from_env_cfg(env_cfg: Any) -> dict[str, Any]:
     if fric_params is not None:
         ranges = fric_params.get("ranges") or {}
         f_pair = ranges.get(0) if isinstance(ranges, dict) else ranges
-        out["friction_range"] = _pair(f_pair, (1.0, 1.0))
+        f_lo, f_hi = _pair(f_pair, (1.0, 1.0))
+        # Global NablaEngine friction multiplier also scales ARX gripper pads; keep >= 0.60 so 10 N jaws can lift the 1.35 kg plank.
+        out["friction_range"] = (max(0.60, f_lo), max(0.60, f_hi))
         any_dr = True
 
     com_params = _event_params(events, "base_com") or _event_params(events, "torso_com")
