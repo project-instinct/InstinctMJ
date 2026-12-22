@@ -103,7 +103,7 @@ RIGHT_HAND_IDX = 8
 # [sx, sy, sz, mass_kg, friction, is_free, is_hinged, has_handle]
 OBJ_PHYS_TABLE = [
     [0.260, 0.350, 0.110, 8.00, 0.55, 1.0, 0.0, 0.0],   # kind 0: wooden block
-    [0.270, 0.160, 0.026, 1.35, 1.20, 1.0, 0.0, 0.0],   # kind 1: bridge plank
+    [0.270, 0.160, 0.080, 1.35, 1.20, 1.0, 0.0, 0.0],   # kind 1: bridge plank (16cm thick bilateral hug)
     [0.019, 0.507, 1.040, 18.0, 1.00, 0.0, 1.0, 1.0],   # kind 2: hinged door leaf + handle
     [0.019, 0.507, 1.040, 18.0, 1.00, 0.0, 1.0, 0.0],   # kind 3: passive push leaf
 ]

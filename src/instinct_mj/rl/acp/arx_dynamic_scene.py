@@ -67,10 +67,10 @@ TILE_STATIC_BOXES: dict[int, list[tuple[str, list[float], list[float], float, li
         ("t2_bank_m1", [-1.72, 0.0, -0.46], [1.5, 2.1, 0.46], 1.2, [0.34, 0.44, 0.52, 1.0]),
         ("t2_bank_p1", [1.72, 0.0, -0.46], [1.5, 2.1, 0.46], 1.2, [0.34, 0.44, 0.52, 1.0]),
         ("t2_bottom", [0.0, 0.0, -0.95], [4.0, 3.0, 0.03], 1.2, [0.10, 0.14, 0.18, 1.0]),
-        ("t2_support_m1", [-0.61, 0.38, 0.07], [0.115, 0.035, 0.07], 1.2, [0.46, 0.52, 0.58, 1.0]),
-        ("t2_sill_m1", [-0.245, 0.0, 0.07], [0.025, 0.18, 0.07], 1.2, [0.85, 0.62, 0.22, 1.0]),
-        ("t2_support_p1", [-0.61, 0.84, 0.07], [0.115, 0.035, 0.07], 1.2, [0.46, 0.52, 0.58, 1.0]),
-        ("t2_sill_p1", [0.245, 0.0, 0.07], [0.025, 0.18, 0.07], 1.2, [0.85, 0.62, 0.22, 1.0]),
+        ("t2_support_m1", [-0.61, 0.38, 0.08], [0.115, 0.035, 0.08], 1.2, [0.46, 0.52, 0.58, 1.0]),
+        ("t2_sill_m1", [-0.245, 0.0, 0.016], [0.025, 0.18, 0.016], 1.2, [0.85, 0.62, 0.22, 1.0]),
+        ("t2_support_p1", [-0.61, 0.84, 0.08], [0.115, 0.035, 0.08], 1.2, [0.46, 0.52, 0.58, 1.0]),
+        ("t2_sill_p1", [0.245, 0.0, 0.016], [0.025, 0.18, 0.016], 1.2, [0.85, 0.62, 0.22, 1.0]),
         # Corridor side walls matching Stage 3 gauntlet (rotated 180 deg around Z: y_g = -0.50 - y_t2)
         ("t2_near_wall", [0.0, 1.61, 0.85], [3.5, 0.06, 1.85], 1.0, [0.32, 0.46, 0.54, 1.0]),
         ("t2_far_wall", [0.0, -1.41, 0.85], [3.5, 0.06, 1.85], 1.0, [0.32, 0.46, 0.54, 1.0]),
@@ -105,7 +105,7 @@ GROUP_TO_TILE_KIND = {
 
 # Parked resting poses for inactive dynamic objects (out of way, resting stably on their tiles)
 BLOCK_PARK_QPOS = np.array([0.69, 0.0, 0.11, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-BRIDGE_PARK_QPOS = np.array([TILE_ORIGINS[2, 0] - 0.61, TILE_ORIGINS[2, 1] + 0.61, 0.166, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+BRIDGE_PARK_QPOS = np.array([TILE_ORIGINS[2, 0] - 0.61, TILE_ORIGINS[2, 1] + 0.61, 0.24, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
 
 LATCH_KP = 4000.0
 LATCH_KV = 250.0
@@ -295,7 +295,7 @@ def build_arx_dynamic_spec(
         name="plank",
         type=mujoco.mjtGeom.mjGEOM_BOX,
         pos=[0.0, 0.0, 0.0],
-        size=[0.27, 0.16, 0.026],
+        size=[0.27, 0.16, 0.08],
         mass=1.35,
         friction=[1.2, 0.005, 0.0001],
         solref=[0.005, 1.0],
@@ -308,7 +308,7 @@ def build_arx_dynamic_spec(
         bridge.add_geom(
             name="plank_stripe",
             type=mujoco.mjtGeom.mjGEOM_BOX,
-            pos=[0.0, 0.0, 0.027],
+            pos=[0.0, 0.0, 0.081],
             size=[0.26, 0.025, 0.0015],
             contype=0,
             conaffinity=0,
@@ -458,7 +458,7 @@ def build_or_load_arx_dynamic_nabla(
 
     out_dir = Path(os.path.expanduser(str(out_dir)))
     out_dir.mkdir(parents=True, exist_ok=True)
-    suffix = ("_five_dualcam" if dualcam else "") + ("_dr" if with_dr else "")
+    suffix = ("_five_dualcam_thick" if dualcam else "_thick") + ("_dr" if with_dr else "")
     meta_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}_meta.json"
     xml_path = out_dir / f"acp_g1_29dof_arx_dynamic{suffix}.xml"
 

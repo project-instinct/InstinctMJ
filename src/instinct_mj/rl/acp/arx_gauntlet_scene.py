@@ -29,9 +29,9 @@ DOOR_HAS_HANDLE = (True, True, True)
 HANDLE_DOORS = tuple(i for i, has in enumerate(DOOR_HAS_HANDLE) if has)
 GAP = (44.4, -0.50, 0.0)
 FINISH = DOORS[-1] - 1.65
-# The edge_grip recording begins with the long axis across the two supports.
-PLANK_START = (GAP[0] + 0.61, GAP[1] - 0.61, 0.166, -(0.5**0.5), 0.0, 0.0, 0.5**0.5)
-PLANK_TARGET = (*GAP[:2], 0.166)
+# The edge_grip recording begins with the long axis across the two supports (16cm thick plank).
+PLANK_START = (GAP[0] + 0.61, GAP[1] - 0.61, 0.240, -(0.5**0.5), 0.0, 0.0, 0.5**0.5)
+PLANK_TARGET = (*GAP[:2], 0.112)
 CACHE = Path.home() / ".cache/instinct_mj/arx_gauntlet"
 SUFFIX = ("", "_2", "_3")
 WALL = (0.32, 0.46, 0.54, 1.0)
