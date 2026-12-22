@@ -356,7 +356,8 @@ class ACPNablaArxRunner(_BaseArxNablaRunner):
             critic_minibatches=int(c.get("critic_minibatches", 4)),
             planner_lr=float(c.get("planner_lr", 1e-4 if is_s2 else 1e-3)),
             planner_batch=int(c.get("planner_batch", 4096 if is_s2 else 256)),
-            planner_updates_per_iter=int(c.get("planner_updates_per_iter", 10 if is_s2 else 2)),
+            # Nabla collects 1024*16 = 16k steps/iter (1/6 of PPO's 98k); 3 updates x 4096 matches update-to-data ratio.
+            planner_updates_per_iter=int(c.get("planner_updates_per_iter", 3 if is_s2 else 2)),
             planner_buffer_cap=int(c.get("planner_buffer_cap", 32_000)),
             planner_grad_accum=int(c.get("planner_grad_accum", 2 if is_s2 else 1)),
             planner_min_replay=int(c.get("planner_min_replay", 1000 if is_s2 else 256)),

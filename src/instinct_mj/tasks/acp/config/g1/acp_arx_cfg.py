@@ -152,6 +152,7 @@ class G1AcpArxStage2NablaRunnerCfg(G1AcpDepthStage2NablaRunnerCfg):
     s2_eta_start: float = 0.0
     s2_eta_warmup_iters: int = 1500
     planner_buffer_cap: int = 32_000
+    planner_updates_per_iter: int = 3
     planner_grad_accum: int = 2
     planner_min_replay: int = 1000
     hindsight_enabled: bool = True
