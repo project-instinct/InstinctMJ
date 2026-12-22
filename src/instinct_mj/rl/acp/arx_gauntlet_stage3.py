@@ -276,6 +276,10 @@ class Course:
             (ds.qpos[self.edge, 0] > scene.GAP[0] + 0.4)
             & ~scene.bridge_ready(ds.qpos[self.edge, self.plank])
         ]
+        self.cross_bridge = self.edge[
+            (ds.qpos[self.edge, 0] > scene.GAP[0] + 0.15)
+            & scene.bridge_ready(ds.qpos[self.edge, self.plank])
+        ]
         self.policy = DualCamTrackerAC().to(device=cfg.device)
         self.ema = DualCamTrackerAC().to(device=cfg.device)
         self.planner = DualCamAttentionContactPlanner().to(device=cfg.device)
@@ -380,7 +384,9 @@ class Course:
         warm_scale = max(0.0, 1.0 - self.iter_progress / 0.60)
         reach = ~ref & can_reach & (warm < self.cfg.interaction_start * warm_scale)
         pickup = gap & (warm < self.cfg.bridge_start * warm_scale)
-        for pool, ids in ((self.reach, reach), (self.pickup, pickup)):
+        cross_p = 0.25 * max(0.0, 1.0 - self.iter_progress)
+        cross_warm = gap & (~pickup) & (warm >= 1.0 - cross_p)
+        for pool, ids in ((self.reach, reach), (self.pickup, pickup), (self.cross_bridge, cross_warm)):
             if len(pool):
                 src = pool[torch.randint(len(pool), (n,), device=q.device)][ids]
                 q[ids] = self.ds.qpos[src]
@@ -410,7 +416,7 @@ class Course:
         locked = self.has_handle.expand(n, -1).clone()
         locked[:, 0] = ~after_first & (~ref | self.ds.locked[f])
         locked[last, 1] = False
-        resumed = ref | reach | pickup
+        resumed = ref | reach | pickup | cross_warm
         return q, v, locked, f, resumed
 
     def holding_action(self, q, bias):
@@ -1282,13 +1288,21 @@ class Trainer:
         plank = qf[:, c.plank]
         plank_prev = s["q"][free, c.plank]
         seated = scene.bridge_ready(plank)
+        # Once the bridge is seated on the sills, release finger tracking so the frozen
+        # Stage 2 planner cannot trap the robot's hands crouched on the placed plank.
+        r_plan_finger = r_plan_finger * (1.0 - gap * seated.float())
         l_grasp = bp[:, LEFT_HAND_IDX] + mv(bR[:, LEFT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0))
         r_grasp = bp[:, RIGHT_HAND_IDX] + mv(bR[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0))
         hand_obj_d2 = 0.5 * ((l_grasp - plank[:, :3]).square().sum(-1) + (r_grasp - plank[:, :3]).square().sum(-1))
         r_pre_grasp = (1.0 - has4) * (~seated).float() * 3.0 * torch.exp(-hand_obj_d2 / (0.75**2))
+        r_stand_cross = gap * seated.float() * (
+            2.5 * torch.exp(-((p[:, 2] - 0.76) / 0.15).square())
+            + 1.5 * torch.exp(-((p[:, 1] - scene.GAP[1]) / 0.18).square())
+        )
         r_free_obj = gap * (
             r_pre_grasp
-            + compute_phase_aware_bridge_reward(plank_prev, plank, c.target, c.rest_z, dt)
+            + (~seated).float() * compute_phase_aware_bridge_reward(plank_prev, plank, c.target, c.rest_z, dt)
+            + r_stand_cross
         )
         r_obj = r_hinged + r_free_obj
 
@@ -1321,7 +1335,7 @@ class Trainer:
             rf
             + seat_bonus
             + 2.0 * (progress(after) - progress(before))
-            + (stage == 1).float() * seated.float() * (4.0 * crossed + 2.5 * forward)
+            + (stage == 1).float() * seated.float() * (8.0 * crossed + 4.5 * forward)
             + (stage >= 2).float() * unlk * (1.5 * (d_ang - d_prev) + 1.5 * forward)
         )
 

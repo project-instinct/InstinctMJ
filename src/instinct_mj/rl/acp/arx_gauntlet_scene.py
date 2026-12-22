@@ -352,8 +352,8 @@ def bridge_ready(plank):
     return (
         ((x - GAP[0]).abs() + 0.22 < 0.27 * along)
         & ((y - GAP[1]).abs() < 0.11)
-        & ((z - PLANK_TARGET[2]).abs() < 0.02)
-        & (up > 0.995)
+        & ((z - PLANK_TARGET[2]).abs() < 0.04)
+        & (up > 0.985)
         & (along > 0.98)
     )
 
