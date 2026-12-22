@@ -28,6 +28,38 @@ from instinct_mj.tasks.acp.config.g1.rl_stage3_cfg import G1AcpDepthStage3NablaR
 DEFAULT_ARX_DATASET = "/home/duanxin/DataHHD/datasets/acp/g1_arx_contacts_stride_no_ajar"
 
 
+def _apply_hoi_manipulation_dr(env_cfg) -> None:
+    """Scale reset/odometry perturbations for fine ARX HOI manipulation (inspired by perceptive_hoi).
+
+    Preserves Table S2 dynamics/sensor DR (PD gains, friction >= 0.6, actuator lag, proprio/depth noise)
+    while replacing parkour-scale 0.5 m/s reset kicks that break deep-squat millimeter grasping.
+    """
+    events = getattr(env_cfg, "events", None) or {}
+    rr = events.get("reset_robot")
+    if rr is not None and isinstance(getattr(rr, "params", None), dict):
+        rr.params["randomize_pose_range"] = {
+            "x": (-0.015, 0.015),
+            "y": (-0.015, 0.015),
+            "z": (-0.005, 0.005),
+            "roll": (-0.03, 0.03),
+            "pitch": (-0.03, 0.03),
+            "yaw": (-0.06, 0.06),
+        }
+        rr.params["randomize_velocity_range"] = {
+            "x": (-0.10, 0.10),
+            "y": (-0.10, 0.10),
+            "z": (-0.05, 0.05),
+            "roll": (-0.10, 0.10),
+            "pitch": (-0.10, 0.10),
+            "yaw": (-0.15, 0.15),
+        }
+        rr.params["randomize_joint_pos_range"] = (-0.03, 0.03)
+    odom = events.get("odometry")
+    if odom is not None and isinstance(getattr(odom, "params", None), dict):
+        odom.params["xy_radius"] = 0.02
+        odom.params["z_range"] = 0.02
+
+
 @dataclass(kw_only=True)
 class G1AcpArxTrackV1EnvCfg(G1AcpDepthTrackV1EnvCfg):
     """Stage 1 ARX interactive tracker env cfg inheriting standard ACP Table S2 events."""
@@ -36,9 +68,9 @@ class G1AcpArxTrackV1EnvCfg(G1AcpDepthTrackV1EnvCfg):
     dataset: str = DEFAULT_ARX_DATASET
 
     def __post_init__(self):
-        # Keep acp_env_cfg.make_events() (Table S2 DR, reset_robot, odometry) intact;
+        # Keep acp_env_cfg.make_events() (Table S2 DR, reset_robot, odometry) intact with HOI-appropriate reset bounds;
         # avoid compiling a static-terrain MJWarp scene since ARX uses multi-tree NablaEngine.
-        pass
+        _apply_hoi_manipulation_dr(self)
 
 
 @dataclass(kw_only=True)
@@ -49,7 +81,7 @@ class G1AcpArxStage2V1EnvCfg(G1AcpDepthStage2V1EnvCfg):
     dataset: str = DEFAULT_ARX_DATASET
 
     def __post_init__(self):
-        pass
+        _apply_hoi_manipulation_dr(self)
 
 
 @dataclass(kw_only=True)
@@ -60,7 +92,7 @@ class G1AcpArxStage3V1EnvCfg(G1AcpDepthStage3V1EnvCfg):
     dataset: str = DEFAULT_ARX_DATASET
 
     def __post_init__(self):
-        pass
+        _apply_hoi_manipulation_dr(self)
 
 
 @dataclass(kw_only=True)
