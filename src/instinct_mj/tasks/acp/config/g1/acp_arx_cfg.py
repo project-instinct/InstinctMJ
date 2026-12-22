@@ -121,6 +121,8 @@ class G1AcpArxTrackNablaRunnerCfg(G1AcpDepthTrackNablaRunnerCfg):
     # 8 heterogeneous ARX clips have intrinsic return spread (28..36); steepness=25
     # causes 40x runaway concentration on a single squat/lift bin, starving other clips.
     return_steepness: float = 8.0
+    bridge_clip_weight: float = 2.0
+    clip_start_prob: float = 0.20
     verify: bool = False
 
 
@@ -154,6 +156,8 @@ class G1AcpArxStage2NablaRunnerCfg(G1AcpDepthStage2NablaRunnerCfg):
     planner_min_replay: int = 1000
     hindsight_enabled: bool = True
     return_steepness: float = 8.0
+    bridge_clip_weight: float = 2.0
+    clip_start_prob: float = 0.20
     verify: bool = False
 
 

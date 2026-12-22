@@ -368,6 +368,8 @@ class ACPNablaArxRunner(_BaseArxNablaRunner):
             return_steepness=float(c.get("return_steepness", 25.0)),
             return_explore=float(c.get("return_explore", 0.5)),
             return_keep=float(c.get("return_keep", 0.1)),
+            bridge_clip_weight=float(c.get("bridge_clip_weight", 1.0)),
+            clip_start_prob=float(c.get("clip_start_prob", 0.0)),
             eval_interval=int(c.get("eval_interval", 500)),
             save_interval=int(c.get("save_interval", 500)),
             log_interval=int(c.get("log_interval", 25)),

@@ -1332,6 +1332,8 @@ class DualCamConfig:
     return_steepness: float = 25.0
     return_explore: float = 0.5
     return_keep: float = 0.1
+    bridge_clip_weight: float = 1.0
+    clip_start_prob: float = 0.0
     save_interval: int = 500
     log_interval: int = 25
     seed: int = 42
@@ -1525,14 +1527,28 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 explore=float(cfg.return_explore),
                 keep=float(cfg.return_keep),
             )
+            self.clip_first_bin = torch.zeros(ds.num_clips, dtype=torch.long, device=device)
+            for cid in range(ds.num_clips):
+                self.clip_first_bin[cid] = torch.where(self.bins.bin_clip == cid)[0][0]
 
         @torch.no_grad()
         def sample(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
-            b_idx = torch.multinomial(self.bins.bin_p, n, replacement=True)
+            probs = self.bins.bin_p
+            if float(cfg.bridge_clip_weight) != 1.0:
+                w = torch.ones_like(probs)
+                w[ds.clip_kinds[self.bins.bin_clip] == 1] = float(cfg.bridge_clip_weight)
+                probs = probs * w
+                probs = probs / probs.sum().clamp(min=1e-12)
+            b_idx = torch.multinomial(probs, n, replacement=True)
             c_idx = self.bins.bin_clip[b_idx]
             local_f = self.bins.bin_first[b_idx] + (
                 torch.rand(n, device=device) * self.bins.bin_size[b_idx].float()
             ).long()
+            if float(cfg.clip_start_prob) > 0.0:
+                from_zero = torch.rand(n, device=device) < float(cfg.clip_start_prob)
+                if from_zero.any():
+                    local_f = torch.where(from_zero, torch.zeros_like(local_f), local_f)
+                    b_idx = torch.where(from_zero, self.clip_first_bin[c_idx], b_idx)
             g_frame = ds.clip_starts[c_idx] + local_f
             return g_frame, b_idx
 
