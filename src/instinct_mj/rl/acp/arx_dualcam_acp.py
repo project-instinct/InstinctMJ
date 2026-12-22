@@ -1327,6 +1327,11 @@ class DualCamConfig:
     odom_z_range: float = 0.05
     odom_delay_range_s: tuple[float, float] = (0.05, 0.10)
     eval_interval: int = 500
+    return_horizon: int = 20
+    return_memory: int = 256
+    return_steepness: float = 25.0
+    return_explore: float = 0.5
+    return_keep: float = 0.1
     save_interval: int = 500
     log_interval: int = 25
     seed: int = 42
@@ -1462,7 +1467,6 @@ def evaluate_real_mujoco_dualcam(
 def run_dualcam_training(cfg: DualCamConfig) -> None:
     from nablaengine import torch_ffi
 
-    from instinct_mj.rl.acp.arx_dynamic_train import AdaptiveBinSampler
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size > 1:
@@ -1493,7 +1497,75 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     ds = load_arx_dynamic_dataset(cfg.dataset, meta, device=device)
     helper = GenericArxEnvHelper(ds, meta, device=device)
     cam = DualDepthCameraGPU(meta, ds, device=device)
-    sampler = AdaptiveBinSampler(ds, bin_frames=50, device=device)
+
+    from types import SimpleNamespace
+
+    from instinct_mj.tasks.acp.mdp.reset_bins import ReturnBins
+
+    class _ArxReturnSampler:
+        """Official SuperMimic ``ReturnBins`` adapter for ``ArxDynamicDataset``."""
+
+        def __init__(self) -> None:
+            shim = SimpleNamespace(
+                _all_motion_sequences=SimpleNamespace(
+                    framerate=torch.full((ds.num_clips,), 50.0, dtype=torch.float32, device=device),
+                    buffer_length=ds.clip_lengths.to(device),
+                ),
+                _motion_weights=torch.ones(ds.num_clips, dtype=torch.float32, device=device),
+            )
+            self.bins = ReturnBins(
+                shim,
+                num_envs=cfg.num_envs,
+                device=device,
+                max_return=float(cfg.v_max),
+                gamma=float(cfg.gamma),
+                horizon=int(cfg.return_horizon),
+                memory=int(cfg.return_memory),
+                steepness=float(cfg.return_steepness),
+                explore=float(cfg.return_explore),
+                keep=float(cfg.return_keep),
+            )
+
+        @torch.no_grad()
+        def sample(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+            b_idx = torch.multinomial(self.bins.bin_p, n, replacement=True)
+            c_idx = self.bins.bin_clip[b_idx]
+            local_f = self.bins.bin_first[b_idx] + (
+                torch.rand(n, device=device) * self.bins.bin_size[b_idx].float()
+            ).long()
+            g_frame = ds.clip_starts[c_idx] + local_f
+            return g_frame, b_idx
+
+        @torch.no_grad()
+        def record(
+            self,
+            clip: torch.Tensor,
+            local_frame: torch.Tensor,
+            next_local_frame: torch.Tensor,
+            reward: torch.Tensor,
+            terminated: torch.Tensor,
+            clip_end: torch.Tensor,
+            timed_out: torch.Tensor,
+        ) -> None:
+            self.bins.record(clip, local_frame, next_local_frame, reward, terminated, clip_end, timed_out)
+
+        def state_dict(self) -> dict[str, torch.Tensor]:
+            return {
+                "value": self.bins.value.detach().cpu(),
+                "count": self.bins.count.detach().cpu(),
+                "effort": self.bins.effort.detach().cpu(),
+                "bin_p": self.bins.bin_p.detach().cpu(),
+            }
+
+        def load_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
+            if tuple(sd["value"].shape) != tuple(self.bins.value.shape):
+                return
+            self.bins.value.copy_(sd["value"].to(device))
+            self.bins.count.copy_(sd["count"].to(device))
+            self.bins.effort.copy_(sd["effort"].to(device))
+            self.bins.bin_p.copy_(sd["bin_p"].to(device))
+
+    sampler = _ArxReturnSampler()
     has_contacts = bool(info.get("contact_forces"))
     if cfg.stage == 2 and cfg.hindsight_enabled and not has_contacts:
         raise RuntimeError(
@@ -1542,8 +1614,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             planner.load_state_dict(resume_ck["planner"])
         if "opt_planner" in resume_ck:
             opt_planner.load_state_dict(resume_ck["opt_planner"])
-        if "sampler_fail_ema" in resume_ck and tuple(resume_ck["sampler_fail_ema"].shape) == tuple(sampler.fail_ema.shape):
-            sampler.fail_ema.copy_(resume_ck["sampler_fail_ema"].to(device))
+        if "return_bins" in resume_ck:
+            sampler.load_state_dict(resume_ck["return_bins"])
         print(
             f"[RESUME] Same-stage Stage {cfg.stage} checkpoint restored from {cfg.resume_path} "
             f"(it={resume_ck.get('iteration', resume_ck.get('it', 0))})",
@@ -2210,10 +2282,21 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 clip_end = clip_start + clip_len - 1
                 phase_now = ((frame_env - clip_start).float() / (clip_len - 1).float()).clamp(0.0, 1.0)
                 timeout = frame_env >= clip_end
-                _, _, failed, _ = helper.compute_reward_and_done(
+                rew_c, _, failed, _ = helper.compute_reward_and_done(
                     q_env, v_env, lk_env, a_exec, a_prev_env, torch.minimum(frame_env, clip_end),
                     term_penalty_w=cfg.term_penalty, soft_term_softness=cfg.soft_term_softness,
                     action_scale=cfg.action_scale,
+                )
+                f_prev_local = (frame_env - 1 - clip_start).clamp(min=0)
+                f_next_local = (torch.minimum(frame_env, clip_end) - clip_start).clamp(min=0)
+                sampler.record(
+                    cid,
+                    f_prev_local,
+                    f_next_local,
+                    rew_c,
+                    failed & ~timeout,
+                    timeout,
+                    torch.zeros_like(timeout),
                 )
 
                 a_prev2_env = a_prev_env
@@ -2253,7 +2336,6 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     d_ids = done.nonzero(as_tuple=False).squeeze(-1)
                     if phase_stage == 2 and recorder is not None and plan_buf is not None:
                         recorder.finish(d_ids, failed[d_ids], plan_buf, cam=cam)
-                    sampler.update(bin_env[d_ids], failed[d_ids])
                     ep_lens_hist.extend(ep_len_env[d_ids].float().cpu().tolist())
                     ep_fail_hist.extend(failed[d_ids].float().cpu().tolist())
                     if len(ep_lens_hist) > 2000:
@@ -2432,7 +2514,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                         "opt_pods": opt_pods.state_dict(),
                         "opt_critic": opt_critic.state_dict(),
                         "opt_planner": opt_planner.state_dict(),
-                        "sampler_fail_ema": sampler.fail_ema.detach().cpu(),
+                        "return_bins": sampler.state_dict(),
                         "meta_path": str(meta_path),
                     },
                     ck_p,
@@ -2484,7 +2566,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                             "opt_pods": opt_pods.state_dict(),
                             "opt_critic": opt_critic.state_dict(),
                             "opt_planner": opt_planner.state_dict(),
-                            "sampler_fail_ema": sampler.fail_ema.detach().cpu(),
+                            "return_bins": sampler.state_dict(),
                             "meta_path": str(meta_path),
                         },
                         best_path,

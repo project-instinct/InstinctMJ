@@ -69,7 +69,7 @@ class G1AcpArxTrackNablaRunnerCfg(G1AcpDepthTrackNablaRunnerCfg):
 
     experiment_name: str = "g1AcpArxTrackNablaV1"
     run_name: str = field(default_factory=lambda: _default_run_name("arx_nabla_s1"))
-    max_iterations: int = 4000
+    max_iterations: int = 8000
     save_interval: int = 500
     eval_interval: int = 500
     log_interval: int = 25
