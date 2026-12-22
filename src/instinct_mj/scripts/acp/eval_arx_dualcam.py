@@ -109,6 +109,11 @@ def render_clips(
         eta_obs = 1.0
 
     m = make_eval_mj_model(dt=float(meta["timestep"]))
+    # Make corridor side walls semi-transparent for spectator rendering only (depth cameras use NablaEngine BVH).
+    for g in range(m.ngeom):
+        gname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+        if "wall" in gname:
+            m.geom_rgba[g, 3] = 0.08
     d = mujoco.MjData(m)
     renderer = mujoco.Renderer(m, height=height, width=width)
     latch_id = int(meta["latch_act_id"])
