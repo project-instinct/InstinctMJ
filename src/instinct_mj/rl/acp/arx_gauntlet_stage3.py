@@ -1239,6 +1239,16 @@ class Trainer:
         yaw = torch.atan2(R[:, 1, 0], R[:, 0, 0])
 
         # 1. Full 13-region track_planned_contact with DISTINCT finger pad positions + active gating
+        idx = scene.door_index(s["q"][free, 0].detach(), c.hinges)
+        stage = scene.course_stage(s["q"][free, 0].detach(), c.hinges)
+        gap = (stage == 1).float()
+        plank = qf[:, c.plank]
+        plank_prev = s["q"][free, c.plank]
+        seated = scene.bridge_ready(plank)
+        # Once the bridge is seated on the sills, release BOTH elbow/hand (5..8) and finger (9..12)
+        # planner tracking so the frozen Stage 2 planner cannot glue the arms onto the placed plank.
+        arm_release_mask = 1.0 - gap * seated.float()
+
         pw13 = pack["plan_pos_w13"][free]
         pv13 = pack["plan_valid13"][free]
         pa13 = pack["plan_active13"][free]
@@ -1246,13 +1256,13 @@ class Trainer:
         pgrip = pack["plan_grip"][free]
         w13 = pv13 * (0.15 + 0.85 * pa13) * (1.0 - 0.5 * pdt13)
 
-        w9 = w13[:, :9]
+        w9 = torch.cat((w13[:, :5], w13[:, 5:9] * arm_release_mask[:, None]), dim=-1)
         has9 = (w9.sum(-1) > 0.1).float()
         e9 = ((bp - pw13[:, :9]).square().sum(-1) * w9).sum(-1) / w9.sum(-1).clamp_min(1e-4)
         r_plan_body = 4.5 * has9 * torch.exp(-e9 / (0.18**2))
 
         fg_pos = c.helper.finger_pad_positions(bp, bR, qf[:, c.helper.finger_q_idx])
-        w4 = w13[:, 9:13]
+        w4 = w13[:, 9:13] * arm_release_mask[:, None]
         has4 = (w4.sum(-1) > 0.1).float()
         e4 = ((fg_pos - pw13[:, 9:13]).square().sum(-1) * w4).sum(-1) / w4.sum(-1).clamp_min(1e-4)
         r_plan_finger = 4.0 * has4 * torch.exp(-e4 / (0.14**2))
@@ -1274,9 +1284,6 @@ class Trainer:
         )
 
         # 3. Monotonic hinged-door reward & phase-aware lift -> carry -> seat bridge reward
-        idx = scene.door_index(s["q"][free, 0].detach(), c.hinges)
-        stage = scene.course_stage(s["q"][free, 0].detach(), c.hinges)
-        gap = (stage == 1).float()
         lock = nxt["locked"][free].gather(1, idx[:, None]).squeeze(1)
         d_ang = qf[:, c.angles].gather(1, idx[:, None]).squeeze(1)
         d_prev = s["q"][free, c.angles].gather(1, idx[:, None]).squeeze(1)
@@ -1285,12 +1292,6 @@ class Trainer:
 
         r_hinged = (1.0 - gap) * compute_monotonic_door_reward(lock, h_ang, d_ang, unlock_rad=HANDLE_UNLOCK_RAD)
 
-        plank = qf[:, c.plank]
-        plank_prev = s["q"][free, c.plank]
-        seated = scene.bridge_ready(plank)
-        # Once the bridge is seated on the sills, release finger tracking so the frozen
-        # Stage 2 planner cannot trap the robot's hands crouched on the placed plank.
-        r_plan_finger = r_plan_finger * (1.0 - gap * seated.float())
         l_grasp = bp[:, LEFT_HAND_IDX] + mv(bR[:, LEFT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0))
         r_grasp = bp[:, RIGHT_HAND_IDX] + mv(bR[:, RIGHT_HAND_IDX], c.helper.hand_grasp_local.unsqueeze(0))
         hand_obj_d2 = 0.5 * ((l_grasp - plank[:, :3]).square().sum(-1) + (r_grasp - plank[:, :3]).square().sum(-1))
@@ -1298,6 +1299,7 @@ class Trainer:
         r_stand_cross = gap * seated.float() * (
             2.5 * torch.exp(-((p[:, 2] - 0.76) / 0.15).square())
             + 1.5 * torch.exp(-((p[:, 1] - scene.GAP[1]) / 0.18).square())
+            + 2.0 * (1.0 - torch.exp(-hand_obj_d2 / (0.35**2)))
         )
         r_free_obj = gap * (
             r_pre_grasp
