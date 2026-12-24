@@ -27,6 +27,7 @@ class G1AcpStage3RunnerCfg(G1AcpTrackRunnerCfg, ACPStage3Cfg):
     planner_updates_per_iter: int = 1  # one planner optimizer step per iteration, as Stage 2
     wm_only_iters: int = 0  # the world model comes from Stage 2 (it keeps training on all data)
     lazy_exact_heightmap: bool = False  # Stage 3 keeps the eager auxiliary heightmap (the global default is True)
+    start_sampling: str = "uniform"  # Stage 3 returns do not implement Track-only start_sampling modes
 
     run_name: str = field(default_factory=lambda: _default_run_name("stage3"))
 

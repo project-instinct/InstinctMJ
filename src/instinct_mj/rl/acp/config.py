@@ -221,6 +221,12 @@ class ACPRunnerCfg:
     default 0, Stage 2 sets it)."""
     eta_ann_iters: int = 1
     """N_ann of Eq. (3): shared transition duration in iterations (ACP-unspecified; default 1, Stage 2 sets it)."""
+    eta_obs_max: float = 1.0
+    """ACP-unspecified ("mixed" only): cap of ``eta_obs``. 1.0 = the paper's schedule; 0.85 keeps 15 % on the reference contacts for good, so that the tracker does not
+    forget them and the planner replay keeps receiving clean successful episodes."""
+    eta_obs_per_episode: bool = False
+    """"mixed" only. False (the paper): every env draws planner / reference contacts anew at every control step. True (ACP-unspecified): one draw per episode (real envs) /
+    per imagined rollout, i.e. closed loop on ONE source of contacts; the planned-contact reward then scores the contacts the env was given."""
     planner_checkpoint: str = ""
     """Initial weights (``AttentionContactPlanner`` state dict) of the planner when the runner has one ("" = random init, default "")."""
     train_planner: bool = False
@@ -251,6 +257,10 @@ class ACPRunnerCfg:
     planner_success_any_start: bool = True
     """ACP-unspecified: a reference episode is successful from ANY start phase if it reaches 90 % of the clip without a failure termination
     (False: the old rule, start phase <= 0.1 and end >= 0.9, which with reset-bin starts starves the planner replay)."""
+    planner_success_xy: float = 0.5
+    """A reference episode is a planner success only if the pelvis stays within this horizontal distance [m] of the reference pelvis for the whole episode (the success radius of the
+    paper's evaluation; 0 = not checked). The phase of a reference episode is a clock: without the check a robot that stops in front of an obstacle and survives
+    to the clip end counts as a success and teaches the planner to plan no further contacts there."""
     resume_actor_freeze_iters: int = 0
     """ACP-unspecified (NablaEngine runners): after loading a checkpoint (resume or the start of the next stage) the first N iterations
     collect and fit the critic only, the actor is not updated. The rollout buffer restarts with post-reset states only and the critic

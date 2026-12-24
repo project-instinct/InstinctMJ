@@ -44,13 +44,16 @@ class FrozenTeacher:
         return net.eval().requires_grad_(False)
 
     @torch.no_grad()
-    def labels(self, runner, s: dict, x_all: torch.Tensor, w: torch.Tensor):
-        """Rows of the mastered clips. ``x_all`` (HZ, B, D): the student's actor inputs, ``w`` (HZ, B): row weights.
+    def labels(self, runner, s: dict, x_all: torch.Tensor, w: torch.Tensor, ref_targets: torch.Tensor | None = None):
+        """Rows of the mastered clips. ``x_all`` (HZ, B, D): the student's actor inputs, ``w`` (HZ, B): row weights, ``ref_targets`` (HZ, B, 27): contact
+        targets the teacher reads instead of the student's (raw policy observation).
         Returns the student inputs (N, D), the teacher's actions (N, nu) and the weights (N,)."""
         m = self.mastered[runner.motion.clip_id[s["f"]]].nonzero().squeeze(-1)
         x = x_all[:, m]
         n = runner.pol_norm
         obs = x[..., : self.nd] * (n._std[:, : self.nd] + n.eps) + n._mean[:, : self.nd]
+        if ref_targets is not None:
+            obs[..., runner.targets_slice] = ref_targets[:, m]
         inp = (obs - self.mean[:, : self.nd]) / self.std[:, : self.nd]
         if self.enc is not None and len(m):
             z, stride = self._encode(s["depth"][m]).unsqueeze(0), len(x)

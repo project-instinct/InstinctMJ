@@ -298,6 +298,9 @@ class G1AcpStage2V1EnvCfg(G1AcpTrackV1EnvCfg):
 
     scene: scene_cfg.AcpSceneCfg = field(default_factory=lambda: make_scene_cfg(scene_cfg.AcpSceneCfg, num_envs=2048))
     episode_length_s: float = 20.0
+    base_xy_limit: float | None = None
+    """Terminate when the pelvis is horizontally further than this [m] from the reference pelvis (None: off). Without it a robot that stops in front of an
+    obstacle stays alive to the clip end."""
     run_name: str = "g1AcpStage2V1"
 
     def __post_init__(self):
@@ -311,6 +314,9 @@ class G1AcpStage2V1EnvCfg(G1AcpTrackV1EnvCfg):
         self.terminations.pop("foot_pos_too_far", None)
         # Stage 2 has no reference clock once the planner takes over: keep only pelvis height (speed-relaxed, InstinctLab feat/acp-stage2 75fd03d) and tilt.
         self.terminations.pop("base_xy_too_far", None)
+        if self.base_xy_limit is not None:
+            self.terminations["base_xy_too_far"] = acp_cfg.make_terminations()["base_xy_too_far"]
+            self.terminations["base_xy_too_far"].params["distance_threshold"] = self.base_xy_limit
         if "base_pos_too_far" in self.terminations:
             self.terminations["base_pos_too_far"].params["distance_threshold"] = 0.25
             self.terminations["base_pos_too_far"].params["vel_scale"] = 0.5

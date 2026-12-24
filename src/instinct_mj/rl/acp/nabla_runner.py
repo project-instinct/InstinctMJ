@@ -103,6 +103,9 @@ class ACPNablaCfg:
     """``model_<it>.pt`` of an earlier tracker with the same network: a frozen reference on the clips it tracked to the end (Extreme-RGMT's consolidation, empty = off)."""
     teacher_rollouts: str = ""
     """``rollouts.yaml`` of ``record_rollouts`` for that checkpoint (which clips it tracked to the end)."""
+    teacher_ref_contacts: bool = False
+    """The frozen reference reads the reference contact targets, whatever the student reads (Stage 2: the planner's), so wrong planner commands do not teach the
+    tracker to give up a motion it knew."""
     teacher_weight: float = 0.3
     """Weight of the squared action distance to the frozen reference in the PODS regression."""
     s2_anchor_weight: float = 0.0
@@ -458,6 +461,7 @@ class ACPNablaMixin:
         else:
             eta_obs, eta_rew, mode = graph_eta
             use_planner, plan_rew = mode >= 1, mode >= 2
+        ep_use = self.rollout_choice(S[0].shape[0], eta_obs) if use_planner else None
 
         with torch.no_grad():
             B = S[0].shape[0]
@@ -486,8 +490,9 @@ class ACPNablaMixin:
         Su, Reps = [], []
         clip_end = self.motion.clip_end[self.motion.clip_id[f0]]
         Ss, As, Aps, Aps2, Fs, Ls, Gs, Ptgt, Hard = [], [], [], [], [], [], [], [], []
-        ActorIns, APis = [], []
+        ActorIns, APis, RefTgts = [], [], []
         use_pods = bool(c.get("use_pods", True)) and torch.is_grad_enabled()
+        teacher_ref = self.teacher is not None and bool(c.get("teacher_ref_contacts", False))
         delta = torch.zeros((HZ, B, self.mdp.act_ids.numel()), device=self.device, requires_grad=True) if use_pods else None
         fk = fk0 = self.fk_all(S)
         Fk, Fkc = [], []
@@ -506,10 +511,13 @@ class ACPNablaMixin:
             goal_noisy = mdp.noisy_goal(goal)
             if use_planner:
                 d_pl = depth_stacks[t // z_stride] if self.planner_is_depth else None
-                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None, depth=d_pl)
-                Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
+                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None, depth=d_pl, use=ep_use)
+                cmd_tgt, cmd_valid = (ptgt, pvalid) if ep_use is None else self.commanded_contacts(use, (ptgt, pvalid), (tgt, valid))
+                Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), cmd_tgt), cmd_valid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
+            if teacher_ref:
+                RefTgts.append(mdp.noisy_targets(tgt, valid).detach())
             x_in = self.normalize_non_depth(obs)
             if self.has_depth:
                 x_in = torch.cat((x_in, zs[t // z_stride]), -1)
@@ -545,11 +553,13 @@ class ACPNablaMixin:
         Gs.append(torch.cat((gpos, gyaw.unsqueeze(-1), gt.unsqueeze(-1)), -1))
         if use_planner and plan_rew:
             o_hist = self.push(o_hist, S, fk, a_prev, xi)
-            _, _, _, scan, _, _, goal, _, _, _, pelvis_hist = self.observe(
+            _, _, _, scan, tgt, valid, goal, _, _, _, pelvis_hist = self.observe(
                 fk, f, phase, origin, gpos, gyaw, gt, pelvis_hist, odo_delay, odo_drift, True
             )
             d_pl = depth_stacks[-1] if self.planner_is_depth else None
-            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs, depth=d_pl)
+            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs, depth=d_pl, use=ep_use)
+            if ep_use is not None:
+                ptgt, pvalid = self.commanded_contacts(ep_use, (ptgt, pvalid), (tgt, valid))
             Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
 
         return {
@@ -557,7 +567,7 @@ class ACPNablaMixin:
             "Ss": Ss, "As": As, "Aps": Aps, "Aps2": Aps2, "Fs": Fs, "Ls": Ls, "Gs": Gs, "Ptgt": Ptgt,
             "Hard": Hard, "lp_hist": lp_hist, "ep0": ep0, "eta_rew": eta_rew, "plan_rew": plan_rew,
             "Su": Su, "Reps": Reps, "fk0": fk0, "Fk": Fk, "Fkc": Fkc,
-            "delta": delta, "ActorIns": ActorIns, "APis": APis,
+            "delta": delta, "ActorIns": ActorIns, "APis": APis, "RefTgts": RefTgts,
         }
 
     def _bptt(self, x):
@@ -628,6 +638,8 @@ class ACPNablaMixin:
         loss = -J.mean()
 
         result = self._actor_vjp(loss, im)
+        if im["RefTgts"]:
+            result["ref_targets"] = torch.stack(im["RefTgts"])
         with torch.no_grad():
             if not c["no_critic"]:
                 X0 = self.critic_input(S0, f0, phase, origin, xi_n, Gs[0][:, :3], Gs[0][:, 3], im["fk0"])
@@ -686,7 +698,7 @@ class ACPNablaMixin:
             gn = torch.zeros((), device=dev)
             anchor, t_loss = None, torch.zeros((), device=dev)
             if self.teacher is not None:
-                anchor = finite_pods_rows(*self.teacher.labels(self, s, x_all, w_rows))
+                anchor = finite_pods_rows(*self.teacher.labels(self, s, x_all, w_rows, data.get("ref_targets")))
                 anchor = anchor if len(anchor[0]) else None
             for _ in range(int(c.get("pods_steps", 8))):
                 idx = torch.randint(0, n_tot, (mb_n,), device=dev)

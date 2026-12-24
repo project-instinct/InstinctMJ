@@ -78,6 +78,14 @@ class G1AcpTrackRunnerCfg(InstinctRlOnPolicyRunnerCfg, ACPRunnerCfg):
     load_run: str | None = None
     policy_observation_group: str = "policy"
     critic_observation_group: str = "critic"
+    # Pure clip-weighted RSI + 20% from-start (never use return_difficulty="failure", which over-focuses on 2-3 outlier clips and erodes the rest)
+    start_sampling: str = "adaptive"
+    start_adaptive_frac: float = 1.0
+    return_difficulty: str = "weight"
+    return_explore: float = 0.0
+    return_csi: float = 0.0
+    return_keep: float = 0.0
+    return_from_start: float = 0.2
 
     run_name: str = field(default_factory=lambda: _default_run_name("supermimic"))
 
@@ -169,10 +177,6 @@ class G1AcpTrackNablaRunnerCfg(G1AcpTrackRunnerCfg, ACPNablaCfg):
     critic_hidden: str = "1024,512"
     imagine_action_noise: float = 0.08
     bptt_stopgrad_terms: str = "contact_acc"
-    # the configuration of the curated28 Stage 1 that works (v4 / v4_polish, eval 0.79): clip-balanced imagination starts. "uniform" (the
-    # ACPRunnerCfg default) silently replaced it in every later run (mix58 Stage 1, all Stage 2 runs): the starts follow the buffer, rare /
-    # short / hard clips get few starts and are forgotten
-    start_sampling: str = "per_motion"
     resume_actor_freeze_iters: int = 200  # critic-only warm-up after loading a checkpoint (ACPRunnerCfg.resume_actor_freeze_iters)
     run_name: str = field(default_factory=lambda: _default_run_name("nabla_track"))
 
@@ -203,10 +207,6 @@ class G1AcpStage2NablaRunnerCfg(G1AcpStage2RunnerCfg, ACPNablaCfg):
     critic_hidden: str = "1024,512"
     imagine_action_noise: float = 0.08
     bptt_stopgrad_terms: str = "contact_acc"
-    # the configuration of the curated28 Stage 1 that works (v4 / v4_polish, eval 0.79): clip-balanced imagination starts. "uniform" (the
-    # ACPRunnerCfg default) silently replaced it in every later run (mix58 Stage 1, all Stage 2 runs): the starts follow the buffer, rare /
-    # short / hard clips get few starts and are forgotten
-    start_sampling: str = "per_motion"
     resume_actor_freeze_iters: int = 200  # critic-only warm-up after loading a checkpoint (ACPRunnerCfg.resume_actor_freeze_iters)
     pods_step_rms: float = 0.015
     pods_step_floor: float = 0.25
@@ -226,14 +226,6 @@ class G1AcpDepthTrackNablaRunnerCfg(G1AcpTrackNablaRunnerCfg):
 
     # the hidden layers of the heightmap Nabla tracker (``warm_start_heightmap`` takes over its actor)
     policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
-    start_sampling: str = "adaptive"
-    # Pure clip-weighted RSI + 20% from-start (never use return_difficulty="failure", which over-focuses on 2-3 outlier clips and erodes the rest)
-    start_adaptive_frac: float = 1.0
-    return_difficulty: str = "weight"
-    return_explore: float = 0.0
-    return_csi: float = 0.0
-    return_keep: float = 0.0
-    return_from_start: float = 0.2
     imagine_depth_stride: int = 4
     wm_amp: str = "bf16"
     experiment_name: str = "g1AcpDepthTrackNablaV1"
@@ -248,13 +240,6 @@ class G1AcpDepthStage2NablaRunnerCfg(G1AcpStage2NablaRunnerCfg):
     """Stage 2 depth-perception ACP tracker + planner trained via NablaEngine."""
 
     policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
-    start_sampling: str = "adaptive"
-    start_adaptive_frac: float = 1.0
-    return_difficulty: str = "weight"
-    return_explore: float = 0.0
-    return_keep: float = 0.0
-    return_csi: float = 0.0
-    return_from_start: float = 0.2
     imagine_depth_stride: int = 4
     planner_perception: str = "depth"
     wm_amp: str = "bf16"
