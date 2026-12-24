@@ -289,6 +289,10 @@ class ACPRunner:
             raise ValueError(f"contact_source must be 'reference', 'planner' or 'mixed', got {c['contact_source']!r}")
         if c["contact_source"] == "mixed" and c["eta_rew_start_iter"] <= c["eta_obs_start_iter"]:
             raise ValueError("contact_source='mixed': eta_rew_start_iter must be > eta_obs_start_iter (u_rew > u_obs)")
+        if not 0.0 < c.get("eta_obs_max", 1.0) <= 1.0:
+            raise ValueError(f"eta_obs_max must be in (0, 1], got {c['eta_obs_max']}")
+        self.contact_per_episode = c["contact_source"] == "mixed" and bool(c.get("eta_obs_per_episode", False))
+        self.contact_draw = torch.rand(self.N, device=device)  # per env, redrawn at every reset: planner contacts for the episode if below ``eta_obs``
         if c["start_sampling"] not in ("uniform", "per_motion"):
             raise ValueError(f"start_sampling must be 'uniform' or 'per_motion', got {c['start_sampling']!r}")
         if c["replay_ratio"] <= 0:
@@ -403,6 +407,7 @@ class ACPRunner:
                 batch_size=c["planner_batch"], sub_batches=c["planner_sub_batches"], min_entries=c["planner_min_entries"],
             )  # fmt: skip
             self.recorder = EpisodeRecorder(self.N, device)
+            self.ref_lost = torch.zeros(self.N, dtype=torch.bool, device=self.device)  # the running episode was beyond ``planner_success_xy`` at some step
             points_sensor = self.unwrapped.scene["acp_contact_points"]
             self.contact_point_ids = [points_sensor.primary_names.index(name) for name in CONTACT_LINKS]
             self.last_contact_pos = torch.zeros(self.N, NUM_CONTACT, 3, device=device)
@@ -558,24 +563,49 @@ class ACPRunner:
             return 0.0, 0.0
         if c["contact_source"] == "planner":
             return 1.0, 1.0
-        return eta_schedule(self.it, c["eta_obs_start_iter"], c["eta_ann_iters"]), eta_schedule(self.it, c["eta_rew_start_iter"], c["eta_ann_iters"])
+        return min(eta_schedule(self.it, c["eta_obs_start_iter"], c["eta_ann_iters"]), float(c.get("eta_obs_max", 1.0))), eta_schedule(self.it, c["eta_rew_start_iter"], c["eta_ann_iters"])
 
     @torch.no_grad()
-    def plan_contacts(self, obs: torch.Tensor, planner_obs: torch.Tensor, eta_obs: float) -> tuple[torch.Tensor, torch.Tensor]:
+    def plan_contacts(self, obs: torch.Tensor, planner_obs: torch.Tensor, eta_obs: float, use: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """The policy observation with its contact-target part replaced, per env with probability ``eta_obs``, by the whole command of the
         planner (occupancy > 0.5, k = 1), computed from the planner inputs of the same observation (the first 375 entries, the goal, the
-        env's planner points). Returns the observation and the (N,) mask of the envs that got the planner command."""
+        env's planner points). ``use`` (N,): the choice, if already made (``eta_obs_per_episode``). Returns the observation and the (N,) mask of the envs that got the planner command."""
         points = planner_obs.view(-1, SCAN_DIM, 3)
         tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
-        mixed, use = mix_contacts(obs[:, self.targets_slice], tgt.flatten(1), eta_obs)
+        if use is None:
+            mixed, use = mix_contacts(obs[:, self.targets_slice], tgt.flatten(1), eta_obs)
+        else:
+            mixed = torch.where(use.unsqueeze(-1), tgt.flatten(1).to(obs.dtype), obs[:, self.targets_slice])
         obs = obs.clone()
         obs[:, self.targets_slice] = mixed
         return obs, use
 
-    def record_episodes(self, done_ids: torch.Tensor, stats: dict) -> None:
-        """Hindsight-label the episodes that just ended (successful ones, paper filter) into the planner replay."""
+    def lost_reference(self, S, f, origin) -> torch.Tensor:
+        """(N,) pelvis horizontally further than ``planner_success_xy`` from the reference pelvis at this step."""
+        limit = float(self.cfg.get("planner_success_xy", 0.5))
+        if limit <= 0:
+            return torch.zeros(len(f), dtype=torch.bool, device=self.device)
+        ref = self.motion.link_p[f][:, PELVIS] + origin
+        return (S[0][:, :2] - ref[:, :2]).norm(dim=-1) > limit
+
+    def episodes_failed(self, terminated: torch.Tensor, progress: torch.Tensor, done_ids: torch.Tensor, stats: dict) -> torch.Tensor:
+        """(N,) the ending episodes that are no success for the planner: ended by a failure, or (reference episodes) lost the reference at ANY step
+        (``ref_lost``, one step beyond ``planner_success_xy`` is enough, as in PHC-style tracking evaluations). ``progress`` (N,): position in the clip, 0 to 1. Clears ``ref_lost`` of ``done_ids``."""
+        lost = self.ref_lost & ~self.recorder.is_goal.to(self.device)
+        finished = (~terminated & ~self.recorder.is_goal.to(self.device) & (progress >= 0.9 - 1e-4))[done_ids]
+        if self.contact_per_episode:  # planner successes by the source of the episode's contacts
+            plan, ok = (self.contact_draw < self.eta()[0])[done_ids], finished & ~lost[done_ids]
+            for k, v in (("ok_ref", ok & ~plan), ("n_ref", ~plan), ("ok_plan", ok & plan), ("n_plan", plan)):
+                stats[k].append(v.sum())
+        stats["rec_finished"].append(float(finished.sum())), stats["rec_lost"].append(float((finished & lost[done_ids]).sum()))
+        self.ref_lost[done_ids] = False
+        return terminated | lost
+
+    def record_episodes(self, done_ids: torch.Tensor, stats: dict, failed: torch.Tensor | None = None) -> None:
+        """Hindsight-label the episodes that just ended (successful ones, paper filter) into the planner replay. ``failed`` (N,): the envs whose
+        episode ended by a failure (``planner_success_any_start``)."""
         c = self.cfg
-        episodes = self.recorder.finish(done_ids, only_successful=c["planner_success_only"])
+        episodes = self.recorder.finish(done_ids, only_successful=c["planner_success_only"], failed=failed, any_start=c.get("planner_success_any_start", True))
         if c["planner_success_only"]:
             added = add_episodes(self.replay, episodes)
         else:  # test switch: every episode is labeled
@@ -757,7 +787,7 @@ class ACPRunner:
             eta_obs = self.eta()[0]
             obs_in, planner_obs_in = self.obs, self.planner_obs
             if eta_obs > 0:
-                obs_in, _ = self.plan_contacts(self.obs, planner_obs_in, eta_obs)
+                obs_in, _ = self.plan_contacts(self.obs, planner_obs_in, eta_obs, self.contact_draw < eta_obs if self.contact_per_episode else None)
             if self.recorder is not None:  # everything the recorder stores for step t describes the state s_t the action is computed from
                 sensor = self.unwrapped.scene["height_scanner"]  # the estimated pelvis pose of the observation (frame of the contact targets)
                 est_pos, est_yaw = sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w)
@@ -831,9 +861,13 @@ class ACPRunner:
                 self.reset_bins.record(clip, f - start, f1 - start, r_sim, fell, clip_end_hit, timed_out)
             if self.recorder is not None:
                 self.record_step(self.obs, planner_obs_in, est_pos, est_yaw, force_z, contact_pos, f, phase, ctx)
+                self.ref_lost |= self.lost_reference(S1, f1, origin1)
                 if done_ids is not None:
-                    self.record_episodes(done_ids, stats)
+                    progress = ((f - self.motion.clip_start[clip]).float() + phase) / (self.motion.clip_len[clip] - 1).float()  # of s_t, as ``record_step``
+                    self.record_episodes(done_ids, stats, failed=self.episodes_failed(terminated, progress, done_ids, stats))  # (terminated already includes the non-finite states; a failure on the time-out step is a failure)
             self.before_reset(ctx, done, terminated, contact)
+            if self.contact_per_episode:
+                self.contact_draw = torch.where(done, torch.rand_like(self.contact_draw), self.contact_draw)
             self.obs, self.planner_obs = obs1, extras1["observations"]["planner"]
             if done_ids is not None:
                 obs_reset, extras_reset = env.reset_envs(done_ids)
@@ -909,6 +943,10 @@ class ACPRunner:
             points = planner_obs1.view(-1, SCAN_DIM, 3)
             tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], points), points)
             sensor = self.unwrapped.scene["height_scanner"]
+            if self.contact_per_episode:  # an env on the reference contacts is scored on them, as in the imagination
+                f1, phase1, origin1 = self.motion.current_frame()
+                ref = mdp.targets(sensor.estimated_pos_w, mdp.yaw_rotation(yaw_of_quat(sensor.estimated_quat_w)), f1, phase1, origin1)
+                tgt, valid = self.commanded_contacts(self.contact_draw < self.eta()[0], (tgt, valid), ref)
             tgt_w = targets_to_world(sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w), tgt)
             bp, bR = self.kin.forward(*S1)[:2]
             err = planned_contact_error(bp, bR[:, PELVIS], tgt_w, valid)
@@ -1123,13 +1161,22 @@ class ACPRunner:
             pick = eligible[torch.randint(0, len(eligible), (B,), device=self.device)]
         return self.buffer.starts_at(pick[:, 0], pick[:, 1], ODO_HIST)
 
-    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False):
+    def rollout_choice(self, n: int, eta_obs) -> torch.Tensor | None:
+        """(n,) planner contacts for the whole imagined rollout (``eta_obs_per_episode``); None: ``_plan`` draws at every step (the paper)."""
+        return torch.rand(n, device=self.device) < eta_obs if self.contact_per_episode else None
+
+    @staticmethod
+    def commanded_contacts(use, planned, reference):
+        """(targets (B, 9, 3), validity (B, 9)) of the source each row was given."""
+        return torch.where(use[:, None, None], planned[0].to(reference[0].dtype), reference[0]), torch.where(use[:, None], planned[1], reference[1])
+
+    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False, use=None):
         """Frozen planner on the imagined planner inputs (375 proprio + 3 goal + encoded 17 x 11 points): physical targets (B, 9, 3),
         validity (B, 9) and the per-env choice of the observation (planner with probability ``eta_obs``)."""
         with torch.no_grad():
             pts = self.mdp.planner_points(scan)
             proprio = flatten_proprio_history(o_hist)
-            use = torch.rand(scan.shape[0], device=self.device) < eta_obs
+            use = torch.rand(scan.shape[0], device=self.device) < eta_obs if use is None else use
             # The planner has no random operations. Keep full-batch point noise before this
             # draw, then omit unused rows only if the reward does not need their targets.
             if observation_only and self.cfg.get("planner_imagination_subset", True) and scan.shape[0] > 1024 and eta_obs < 1:
@@ -1158,6 +1205,7 @@ class ACPRunner:
         else:
             eta_obs, eta_rew, mode = graph_eta
             use_planner, plan_rew = mode >= 1, mode >= 2
+        ep_use = self.rollout_choice(S[0].shape[0], eta_obs) if use_planner else None
         with torch.no_grad():
             B = S[0].shape[0]
             hS = tuple(x.flatten(0, 1) for x in unflatten_state(h["s"]))  # ODO_HIST real states, oldest first (the episode start back-fills)
@@ -1191,8 +1239,9 @@ class ACPRunner:
             choice = None
             goal_noisy = mdp.noisy_goal(goal)  # one noise sample per imagined state: the observation and the planner see the same goal
             if use_planner:
-                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None)  # (the captured path: always the full batch)
-                Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
+                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None, use=ep_use)  # (the captured path: always the full batch)
+                cmd_tgt, cmd_valid = (ptgt, pvalid) if ep_use is None else self.commanded_contacts(use, (ptgt, pvalid), (tgt, valid))
+                Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), cmd_tgt), cmd_valid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
             a = self.actor_action(obs, z)
@@ -1229,7 +1278,9 @@ class ACPRunner:
         if use_planner and plan_rew:
             o_hist = self.push(o_hist, S, fk, a_prev, xi)
             bp, bR, bw, scan, tgt, valid, goal, _, _, _, pelvis_hist = self.observe(fk, f, phase, origin, gpos, gyaw, gt, pelvis_hist, odo_delay, odo_drift, True)
-            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs)
+            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs, use=ep_use)
+            if ep_use is not None:
+                ptgt, pvalid = self.commanded_contacts(ep_use, (ptgt, pvalid), (tgt, valid))
             Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
         return {"S0": S0, "f0": f0, "S": S, "f": f, "phase": phase, "origin": origin, "xi": xi, "xi_n": xi_n, "Ss": Ss, "As": As,
                 "Aps": Aps, "Aps2": Aps2, "Fs": Fs, "Ls": Ls, "Gs": Gs, "Ptgt": Ptgt, "Hard": Hard, "lp_hist": lp_hist, "ep0": ep0, "eta_rew": eta_rew, "plan_rew": plan_rew,
@@ -1470,7 +1521,7 @@ class ACPRunner:
         if self.log_dir is not None:
             store_code_state(self.log_dir, self.git_status_repos)
         c = self.cfg
-        stats = {"ep_len": [], "term": [], "done": [], "jl_soft": [], "rec_episodes": [], "rec_samples": []}
+        stats = {"ep_len": [], "term": [], "done": [], "jl_soft": [], "rec_episodes": [], "rec_samples": [], "rec_finished": [], "rec_lost": [], "ok_ref": [], "n_ref": [], "ok_plan": [], "n_plan": []}
         self.collect(c["warmup_steps"], stats)  # also refills the (unsaved) replay buffer after a resume
         t_start = time.time() - self.wall_offset
         t_log = time.time()
@@ -1585,9 +1636,14 @@ class ACPRunner:
                     row["planner/optimizer_steps"] = float(self.planner_trainer.num_updates)
                     row["planner/recorded_episodes"] = float(sum(stats_h["rec_episodes"]))
                     row["planner/recorded_samples"] = float(sum(stats_h["rec_samples"]))
+                    for src, name in (("ref", "reference"), ("plan", "planner")):  # share of the ended episodes that are a planner success (any start phase), by the source of their contacts
+                        if sum(stats_h[f"n_{src}"]) > 0:
+                            row[f"planner/success_{name}_contacts"] = sum(stats_h[f"ok_{src}"]) / sum(stats_h[f"n_{src}"])
+                    row["planner/finished_but_lost"] = float(sum(stats_h["rec_lost"])) / max(float(sum(stats_h["rec_finished"])), 1.0)  # share of the reference episodes that reached the clip end without following it
                     if len(self.replay) > 0:
                         row["planner/replay_positive_rate"] = float(self.replay.sample(4096)["target_flag"].float().mean())  # share of (step, body) labels with a target
-                    planner_msg = (f"| planner replay {len(self.replay)} ep {int(sum(stats_h['rec_episodes']))} loss_aff {row.get('planner/affordance', float('nan')):.3f} "
+                    planner_msg = (f"| planner replay {len(self.replay)} ep {int(sum(stats_h['rec_episodes']))} lost {row['planner/finished_but_lost']:.2f} "
+                                   f"ok ref/plan {row.get('planner/success_reference_contacts', float('nan')):.2f}/{row.get('planner/success_planner_contacts', float('nan')):.2f} loss_aff {row.get('planner/affordance', float('nan')):.3f} "
                                    f"occ {row.get('planner/occupancy', float('nan')):.3f} acc {row.get('planner/occ_acc', float('nan')):.3f} ")
                 if self.writer is not None:
                     for k, v in row.items():

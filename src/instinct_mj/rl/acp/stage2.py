@@ -96,12 +96,16 @@ class Episode:
     tile: int
     num_steps: int
     """Steps of the whole episode (the stored segment holds the first ``min(num_steps, max_steps)``)."""
+    failed: bool = False
+    """The episode ended by a failure termination (or a non-finite state); known only when the runner passes it to ``finish``."""
+    any_start: bool = False
+    """Reference success from ANY start phase (see ``episode_success_reference``)."""
 
     @property
     def success(self) -> bool:
         if self.is_goal:
             return episode_success_goal(self.min_xy_ok)
-        return episode_success_reference(self.start_phase, self.end_phase)
+        return episode_success_reference(self.start_phase, self.end_phase, failed=self.failed, any_start=self.any_start)
 
     @property
     def quality(self) -> float:
@@ -207,17 +211,19 @@ class EpisodeRecorder:
         self.count = c + 1
 
     @torch.no_grad()
-    def finish(self, env_ids: torch.Tensor, only_successful: bool = True) -> list[Episode]:
+    def finish(self, env_ids: torch.Tensor, only_successful: bool = True, failed: torch.Tensor | None = None, any_start: bool = False) -> list[Episode]:
         """Return the episodes of ``env_ids`` that just ended (successful ones only by default, goal segments truncated at the first step
-        within 0.2 m of the goal) and reset those envs' records."""
+        within 0.2 m of the goal) and reset those envs' records. ``failed`` (N,) bool: the envs whose episode ended by a failure; ``any_start``:
+        the reference success criterion accepts every start phase (needs ``failed``)."""
         env_ids = env_ids.to(self.device, torch.long).reshape(-1)
+        failed_l = failed.to(self.device)[env_ids].tolist() if failed is not None else [False] * len(env_ids)
         eps: list[Episode] = []
         if len(env_ids) == 0:
             return eps
         scal = torch.stack([self.is_goal[env_ids].float(), self.start_phase[env_ids], self.max_phase[env_ids], self.min_xy_ok[env_ids],
                             self.near_idx[env_ids].float(), self.init_xy[env_ids], self.work[env_ids], self.terrain_type[env_ids].float(),
                             self.tile[env_ids].float(), self.count[env_ids].float()], dim=1).cpu().tolist()  # fmt: skip
-        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n) in zip(env_ids.tolist(), scal):
+        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n), fl in zip(env_ids.tolist(), scal, failed_l):
             L = min(int(n), self.T)
             if L == 0:
                 continue
@@ -225,7 +231,7 @@ class EpisodeRecorder:
                 proprio=self.proprio[e, :L], goal=self.goal[e, :L], points=self.points[e, :L], contact_force_z=self.force[e, :L],
                 body_pos_w=self.body_pos[e, :L], pelvis_pos_w=self.pelvis[e, :L], pelvis_yaw=self.yaw[e, :L], is_goal=bool(g),
                 start_phase=sp, end_phase=mp, min_xy_ok=mx, near_idx=int(ni), init_xy=ix, work=w, terrain_type=int(tt), tile=int(ti),
-                num_steps=int(n),
+                num_steps=int(n), failed=bool(fl), any_start=any_start and failed is not None,
             )  # fmt: skip
             if only_successful and not ep.success:
                 continue

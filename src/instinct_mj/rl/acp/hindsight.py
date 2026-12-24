@@ -45,9 +45,14 @@ def label_episode(
     return p_b * flag[..., None], flag
 
 
-def episode_success_reference(start_phase: float, end_phase: float) -> bool:
-    """Reference-tracking episode is kept if it starts at the beginning and reaches the end of the motion."""
-    return start_phase <= 0.1 and end_phase >= 0.9
+def episode_success_reference(start_phase: float, end_phase: float, failed: bool = False, any_start: bool = False) -> bool:
+    """Reference-tracking episode is kept if it starts at the beginning and reaches the end of the motion. ``any_start`` (ACP-unspecified, the paper
+    says only "successful episodes"): from ANY start phase, the episode reached 90 % of the clip and did not end by a failure."""
+    if failed:  # a failure termination is never a success (independent of the start rule)
+        return False
+    if any_start:
+        return end_phase >= 0.9 - 1e-4
+    return start_phase <= 0.1 and end_phase >= 0.9 - 1e-4
 
 
 def episode_success_goal(min_xy_dist_while_z_ok: float) -> bool:
