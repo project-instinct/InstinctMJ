@@ -1,47 +1,64 @@
-# InstinctMJ · ACP with SuperMimic
+# InstinctMJ · ACP with NablaEngine
 
 [![mjlab](https://img.shields.io/badge/framework-mjlab-4C7AF2.svg)](https://github.com/mujocolab/mjlab)
+[![NablaEngine](https://img.shields.io/badge/physics-NablaEngine-orange.svg)](https://github.com/cmjang/NablaEngine)
 [![MuJoCo Warp](https://img.shields.io/badge/simulator-MuJoCo%20Warp-silver.svg)](https://github.com/google-deepmind/mujoco_warp)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://docs.python.org/3/)
 [![instinct_rl](https://img.shields.io/badge/training-instinct__rl-brightgreen.svg)](https://github.com/project-instinct/instinct_rl)
 
-The `acp` branch reproduces **ACP**, *Humanoid Mobility via Attention-based Contacts*
-([arXiv 2610.31608](https://arxiv.org/abs/2610.31608)), on the Unitree G1 in `mjlab` / MuJoCo Warp, with the paper's PPO replaced by
-**SuperMimic** ([HybridRobotics/supermimic](https://github.com/HybridRobotics/supermimic)): a learned world model and backpropagation
-through imagined rollouts. The ACP MDP and contact planner follow the paper; open choices are marked `# ACP-unspecified` in code.
+The `acp-nabla` branch reproduces **ACP**, *Humanoid Mobility via Attention-based Contacts*
+([arXiv 2610.31608](https://arxiv.org/abs/2610.31608)), on the Unitree G1 in `mjlab`, replacing the learned world model of the `acp`
+(SuperMimic) branch with exact GPU-differentiable MuJoCo physics via our maintained fork of
+[**NablaEngine**](https://github.com/cmjang/NablaEngine). The ACP MDP, contact planner, and hindsight labeling follow the paper;
+open choices are marked `# ACP-unspecified` in code. The SuperMimic runners from `acp` are also kept in this branch for comparison.
 
 ## Stages
 
-| Stage | Height-scan task | Depth-camera task | What is trained |
+| Stage | Height-scan (Nabla) | Depth-camera (Nabla) | What is trained |
 |---|---|---|---|
-| 1 | `Instinct-ACP-Track-G1-v1` | `Instinct-ACP-Depth-Track-G1-v1` | the contact-conditioned tracker on the reference contact targets, from scratch |
-| 2 | `Instinct-ACP-Stage2-G1-v1` | `Instinct-ACP-Depth-Stage2-G1-v1` | the attention contact planner (hindsight labels) while the tracker moves from the reference to the planner's contact commands |
-| 3 | `Instinct-ACP-Stage3-G1-v1` | `Instinct-ACP-Depth-Stage3-G1-v1` | reference tracking and goal reaching with the planner throughout, two critics (Vm, Vfs) |
+| 1 | `Instinct-ACP-Track-Nabla-G1-v1` | `Instinct-ACP-Depth-Track-Nabla-G1-v1` | contact-conditioned tracker on reference contact targets, from scratch |
+| 2 | `Instinct-ACP-Stage2-Nabla-G1-v1` | `Instinct-ACP-Depth-Stage2-Nabla-G1-v1` | attention / depth contact planner (hindsight labels) while the tracker anneals from reference to planner contacts |
+| 3 | `Instinct-ACP-Stage3-Nabla-G1-v1` | `Instinct-ACP-Depth-Stage3-Nabla-G1-v1` | reference tracking and goal reaching with the planner throughout, dual critics (`Vm`, `Vfs`) |
 
-Each stage starts from the previous stage's checkpoint. The play variants (`...-Play-v1`) run the trained policy. The tracker
-exteroception switches cleanly between height scan and head-mounted ray-caster depth camera via `tracker_perception` in the env config
-(`"heightmap"` or `"depth"`, or CLI `--env.tracker-perception heightmap|depth`), and the runner automatically adapts the policy
-architecture (MLP vs. Conv2d depth encoder + visual-latent world model). `ACP_ARTICULATED_WRISTS=1` (the one remaining environment
-switch: it sets the joint layout at import time) enables 29-joint articulated wrists instead of the default 23-joint welded wrists.
+Additional variants registered in `src/instinct_mj/tasks/acp/config/g1/__init__.py`:
+- **Freestyle Arena Stage 3 (single depth camera)**: `Instinct-ACP-Depth-Arena-Stage3-Nabla-G1-v1` (Nabla BPTT) and
+  `Instinct-ACP-Depth-Arena-Stage3-PPO-G1-v1` (clipped PPO with dual critics `Vm`/`Vfs` and optional `NablaCollector` for physics parity).
+- **ARX 29-DOF + X5 gripper interactive tasks**: `Instinct-ACP-ARX-{Track,Stage2,Stage3}-Nabla-G1-v1`.
+- **SuperMimic baselines**: `Instinct-ACP-{Track,Stage2,Stage3}-G1-v1` and `Instinct-ACP-Depth-{Track,Stage2,Stage3}-G1-v1`.
+
+Each stage starts from the previous stage's checkpoint. Play variants (`...-Play-v1`) run the trained policy. The tracker
+exteroception switches between height scan and head-mounted ray-caster depth camera via `tracker_perception` (`"heightmap"` or
+`"depth"`, or CLI `--env.tracker-perception heightmap|depth`). `ACP_ARTICULATED_WRISTS=1` (the one remaining environment switch,
+read at import time) enables 29-joint articulated wrists instead of the default 23-joint welded wrists.
 
 ## Learning loop
 
-The runner (`src/instinct_mj/rl/acp/runner.py`, Stage 3: `stage3_runner.py`) follows the official SuperMimic:
+The Nabla runners (`src/instinct_mj/rl/acp/nabla_runner.py`, Stage 3 PPO: `stage3_ppo_runner.py`) share the ACP collection,
+`ACPMDP` / `ACPStage3MDP` analytic rewards & terminations, `ReturnSampler`, hindsight replay, and planner training with `ACPRunner`,
+while replacing the neural world model with exact differentiable physics:
 
-- world model: LayerNorm + GELU MLP predicting velocity increments, semi-implicit integration, trained on complete 8-step windows
-  with the official generalized-coordinate loss (plus the ACP contact head trained on MuJoCo contact forces, and visual-latent
-  prediction for depth tasks);
-- policy: 32-step BPTT through the world model, critic bootstrap, λ-returns clamped at the analytic value bound;
-- Muon + fused Adam, constant learning rate 2e-4, TF32, replay ratio 16;
-- episode starts from the official `ReturnSampler`; the reference stays at the clip's last frame.
-
-The world-model and policy updates run as CUDA graphs.
+- **physics (`ACPNablaPhysics`)**: exact GPU-differentiable MuJoCo stepping via
+  [cmjang/NablaEngine](https://github.com/cmjang/NablaEngine) (`nablaengine.torch_ffi`) covering 3D primitives, convex mesh hulls,
+  and native MuJoCo heightfields, with per-env encoder bias, differentiable action-delay blending, friction, and torso CoM offset;
+- **no world-model training**: `wm_only_iters=0`, no neural dynamics fitting or rollout drift;
+- **policy**: short-horizon BPTT directly through NablaEngine with median-relative per-sample action cotangent clipping
+  (`clip_rows_to_median`), critic bootstrap, λ-returns, and optional frozen-teacher consolidation (`teacher.py`);
+- **collection**: native NablaEngine rollout collection by default (`--agent.nabla-collect True`, with depth rendering + self-occlusion),
+  while keeping MuJoCo Warp for `eval_tracker` and play/verification.
 
 ## Installation
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh   # or: pip install uv
 uv sync
+```
+
+Install our maintained **NablaEngine** fork ([cmjang/NablaEngine](https://github.com/cmjang/NablaEngine)) into the same virtual
+environment:
+
+```bash
+git clone https://github.com/cmjang/NablaEngine.git ../NablaEngine
+uv pip install --no-build-isolation -e ../NablaEngine
 ```
 
 - Python 3.11–3.13 (`requires-python = ">=3.11,<3.14"`), Linux x86_64.
@@ -52,39 +69,44 @@ uv sync
 ## Data
 
 Download the ACP `TerrainMotion` dataset from [BotWorld](https://botworld.enkeebot.com/asset/94201b8e-0cba-4bfb-86d0-95f1a5c3f291),
-then set `MOTION_FOLDER` in `src/instinct_mj/tasks/acp/config/g1/acp_tracking_cfg.py` (or pass `ACP_DATASET=<dir>` with
-`instinct_mj.scripts.acp.train_on_dataset`) to the extracted folder containing `metadata.yaml` (motion files, terrain ids, groups),
-the motion `.npz` files with their `.contacts.npz` contact labels, and `terrains/` (STL plus analytic `geoms.yaml`).
+then pass `--env.dataset <dir>` (or set `MOTION_FOLDER` in `src/instinct_mj/tasks/acp/config/g1/acp_tracking_cfg.py`) to the
+extracted folder containing `metadata.yaml` (motion files, terrain ids, groups), the motion `.npz` files with their `.contacts.npz`
+contact labels, and `terrains/` (STL plus analytic `geoms.yaml`).
 
 ## Usage
 
 ```bash
-uv run instinct-train Instinct-ACP-Track-G1-v1                                   # Stage 1
-uv run instinct-train Instinct-ACP-Stage2-G1-v1 --agent.load-run <stage1 run dir> --agent.load-checkpoint model_<it>.pt
-uv run instinct-train Instinct-ACP-Stage3-G1-v1 --agent.load-run <stage2 run dir> --agent.load-checkpoint model_<it>.pt
+# Heightmap Nabla pipeline
+uv run instinct-train Instinct-ACP-Track-Nabla-G1-v1 --env.dataset <dir>
+uv run instinct-train Instinct-ACP-Stage2-Nabla-G1-v1 --env.dataset <dir> --agent.load-run <stage1 run dir> --agent.load-checkpoint model_<it>.pt
+uv run instinct-train Instinct-ACP-Stage3-Nabla-G1-v1 --env.dataset <dir> --agent.load-run <stage2 run dir> --agent.load-checkpoint model_<it>.pt
+
+# Pure depth-camera pipeline (Stage 1/2 Nabla + Stage 3 Nabla or PPO on Freestyle Arena)
+uv run instinct-train Instinct-ACP-Depth-Track-Nabla-G1-v1 --env.dataset <dir>
+uv run instinct-train Instinct-ACP-Depth-Stage2-Nabla-G1-v1 --env.dataset <dir> --agent.load-run <stage1 run dir> --agent.load-checkpoint model_<it>.pt
+uv run instinct-train Instinct-ACP-Depth-Arena-Stage3-PPO-G1-v1 --env.dataset <dir> --agent.load-run <stage2 run dir> --agent.load-checkpoint model_<it>.pt
 
 # per-clip evaluation from the clip start
 uv run python -m instinct_mj.scripts.acp.eval_tracker --dataset <dir> <run>/model_<it>.pt --mode robust --out eval.json
 ```
 
-Everything is a cfg field of the task: `--env.<field>` (e.g. `--env.dataset <dir>`, `--env.joint-sigma`, `--env.action-scale`; see `AcpTrackEnvCfg`) and `--agent.<field>` (`rl/acp/config.py`); `--help` after the task id lists them with their defaults.
+Everything is a cfg field of the task: `--env.<field>` (e.g. `--env.dataset <dir>`, `--env.joint-sigma`, `--env.action-scale`; see `AcpTrackEnvCfg`) and `--agent.<field>` (`rl/acp/config.py`, `rl/acp/nabla_runner.py`); `--help` after the task id lists them with their defaults.
 
-The defaults are the recommended configuration (Stage 1: 4096 envs, Stages 2 / 3: 2048). Common overrides: `--num-envs`,
-`--agent.max-iterations`, `--agent.save-interval`, `--agent.experiment-name`. A stopped run resumes from its own checkpoint with
-the same `--agent.load-run` / `--agent.load-checkpoint`. Runs are written to `logs/instinct_rl/<experiment_name>/`: `model_<it>.pt`
-(policy, planner) and the `acp_state_<it>.pt` sidecar (world model, critics, optimizers) needed to resume.
+Runs are written to `logs/instinct_rl/<experiment_name>/`: `model_<it>.pt` (policy, planner) and the `acp_state_<it>.pt` sidecar
+(critics, optimizers, replay/bin state) needed to resume with the same `--agent.load-run` / `--agent.load-checkpoint`.
 
 ## Code map
 
-- `src/instinct_mj/tasks/acp/`: the ACP tasks (registered in `config/g1/__init__.py`); rewards, terminations and resets are defined
-  in `acp_env_cfg.make_*`.
-- `src/instinct_mj/rl/acp/`: the SuperMimic runner (`runner.py`, `stage3_runner.py`), the analytic MDP of the imagination (`mdp.py`,
-  `stage3_mdp.py`), the depth encoder and visual-latent world model (`vision.py`), the planner (`planner.py`) and its hindsight
-  training (`stage2.py`, `hindsight.py`), optimizers and CUDA-graph updates (`optim.py`).
-- `src/instinct_mj/scripts/acp/`: evaluation and data tools.
-- `src/instinct_mj/rl/supermimic/`: the world model and helpers shared with the perceptive shadowing tasks.
+- `src/instinct_mj/tasks/acp/`: ACP tasks (registered in `config/g1/__init__.py`), procedural/arena goal terrains (`goal_terrains.py`),
+  and rewards/terminations/resets (`acp_env_cfg.make_*`).
+- `src/instinct_mj/rl/acp/`: NablaEngine physics bridge (`nabla_physics.py`), Nabla runners (`nabla_runner.py`, `arx_nabla_runner.py`),
+  Stage 3 PPO runner (`stage3_ppo_runner.py`), frozen teacher consolidation (`teacher.py`), SuperMimic runners (`runner.py`,
+  `stage3_runner.py`), analytic MDP (`mdp.py`, `stage3_mdp.py`), depth encoder (`vision.py`), contact planner (`planner.py`) and
+  hindsight training (`stage2.py`, `hindsight.py`).
+- `src/instinct_mj/scripts/acp/`: evaluation, rollout recording, and data tools.
+- `src/instinct_mj/rl/supermimic/`: world model and helpers shared with the perceptive shadowing tasks.
 
-When a reward, termination or observation of the env changes, the matching analytic term of the imagination in `rl/acp/mdp.py`
+When a reward, termination or observation of the env changes, the matching analytic term in `rl/acp/mdp.py`
 (Stage 3: `stage3_mdp.py`) has to change with it; `python -m instinct_mj.scripts.acp.check_stage3` compares the two for Stage 3.
 
 ## Other tasks in this repository
@@ -97,8 +119,9 @@ When a reward, termination or observation of the env changes, the matching analy
 
 ## Acknowledgements
 
-Built on **ACP**, **SuperMimic** (Liao et al., CoRL 2026; [HybridRobotics/supermimic](https://github.com/HybridRobotics/supermimic))
-and [**supermimic_vibed**](https://github.com/zita-ch/supermimic_vibed) by Chong Zhang (ETH Zurich, MIT License). Not affiliated with
+Built on **ACP**, [**NablaEngine**](https://github.com/cmjang/NablaEngine), **SuperMimic** (Liao et al., CoRL 2026;
+[HybridRobotics/supermimic](https://github.com/HybridRobotics/supermimic)), and
+[**supermimic_vibed**](https://github.com/zita-ch/supermimic_vibed) by Chong Zhang (ETH Zurich, MIT License). Not affiliated with
 the ACP or SuperMimic authors.
 
 ```bibtex
