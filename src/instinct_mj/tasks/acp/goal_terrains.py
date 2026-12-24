@@ -490,6 +490,320 @@ NUM_COURSE_TYPES = 6
 """Course rows of the arena (``course_0`` .. ``course_5``): every (row, level) tile is an independent random course."""
 
 
+# ----------------------------------------------------------------------------------------------------------------------------------
+# Freestyle Training Arena Stage 3 terrains (matched to acp_nabla_arena_v6 / World Chase Tag obstacles, running speed v_max = 3.2 m/s)
+# ----------------------------------------------------------------------------------------------------------------------------------
+ARENA_TERRAIN_TYPES = (
+    "arena_run", "arena_plank_run", "arena_plank_slope", "arena_low_beam", "arena_climb_solid", "arena_climb_open",
+    "arena_box_down", "arena_rail_over", "arena_vault", "arena_gap",
+    "arena_course_0", "arena_course_1", "arena_course_2", "arena_course_3", "arena_course_4", "arena_course_5",
+)  # fmt: skip
+
+
+def build_arena_run(d: float, rng: np.random.Generator) -> GoalTile:
+    """Fast flat running & turning toward a distant goal (trains high-speed running + braking into standatgoal)."""
+    dist = lerp(3.5, 9.0, d)
+    cy = rng.uniform(-1.4, 1.4) * d
+    return GoalTile(
+        [slab(-HX, HX)], [Patch((-4.8, 0.0, 0.0), (0.5, 0.8))], [Patch((-4.8 + dist, cy, 0.0), (0.5, 0.7))],
+        v_max=2.8, params=dict(distance=dist, lateral=cy),
+    )
+
+
+def build_arena_plank_run(d: float, rng: np.random.Generator) -> GoalTile:
+    """Elevated 0.42 m Freestyle Arena board spanning a pit between two platforms (spawn/goal aligned with plank)."""
+    h = lerp(0.30, 1.13, d)
+    b = lerp(1.00, 0.42, d)
+    cy = rng.uniform(-0.25, 0.25) * d
+    boxes = [
+        pit_floor(),
+        block(-HX, -2.0, -HY, HY, 0.0, h),
+        block(2.0, HX, -HY, HY, 0.0, h),
+        block(-2.0, 2.0, cy - b / 2, cy + b / 2, h - 0.08, h),
+    ]
+    return GoalTile(
+        boxes, [Patch((-4.5, cy, h), (0.6, 0.25))], [Patch((4.5, cy, h), (0.6, 0.25))],
+        z_low=h, heading_any=False, v_max=2.8, params=dict(height=h, width=b, length=4.0),
+    )
+
+
+def build_arena_plank_slope(d: float, rng: np.random.Generator) -> GoalTile:
+    """Sloped Freestyle Arena board (6 - 13 deg, down to 0.42 m wide); even levels uphill, odd levels downhill."""
+    alpha = math.radians(lerp(6.0, 13.0, d))
+    b = lerp(1.10, 0.42, d)
+    run = 3.4
+    h = run * math.tan(alpha)
+    x_r0, x_r1 = -run / 2, run / 2
+    length, thick = run / math.cos(alpha), 0.12
+    nrm = np.array([-math.sin(alpha), math.cos(alpha)])
+    mid = np.array([0.0, h / 2]) - 0.5 * thick * nrm
+    ramp = Box(np.array([mid[0], 0.0, mid[1]]), np.array([length / 2, b / 2, thick / 2]), pitch_quat(-alpha))
+    boxes = [pit_floor(), slab(-HX, x_r0, 0.0), ramp, slab(x_r1, HX, h)]
+    tile = GoalTile(
+        boxes, [Patch((-4.5, 0.0, 0.0), (0.6, 0.25))], [Patch((4.5, 0.0, h), (0.6, 0.25))],
+        z_low=0.0, heading_any=False, v_max=2.8, params=dict(angle_deg=math.degrees(alpha), width=b, height=h),
+    )
+    up = int(round(d * (NUM_LEVELS - 1))) % 2 == 0
+    return tile if up else reverse(tile)
+
+
+def build_arena_low_beam(d: float, rng: np.random.Generator) -> GoalTile:
+    """Overhead Arena cross-beam (clearance 1.38 m -> 0.98 m) with full-width side walls so the robot must crouch under."""
+    h_clear = lerp(1.38, 0.98, d)
+    w = 1.6
+    boxes = [
+        slab(-HX, HX),
+        block(-0.25, 0.25, -w / 2, w / 2, h_clear, 1.9),
+        block(-0.25, 0.25, w / 2, HY, 0.0, 1.9),
+        block(-0.25, 0.25, -HY, -w / 2, 0.0, 1.9),
+    ]
+    return GoalTile(
+        boxes, [Patch((-3.8, 0.0, 0.0), (0.6, 0.6))], [Patch((3.8, 0.0, 0.0), (0.6, 0.6))],
+        foot=False, stumble=True, slip=True, heading_any=False, v_max=2.2, params=dict(clearance=h_clear, opening=w),
+    )
+
+
+ARENA_CLIMB_HEIGHT = (0.30, 0.85)
+"""Platform height [m] of the Arena climbs at the lowest / highest level."""
+
+
+def build_arena_climb_solid(d: float, rng: np.random.Generator) -> GoalTile:
+    """Solid-panel Arena platform climb (0.30 -> 0.85 m). The platform spans the tile, so there is no side to walk around or fall off, and every
+    goal is more than the 0.5 m goal radius away from the ground."""
+    h = lerp(*ARENA_CLIMB_HEIGHT, d)
+    boxes = [slab(-HX, HX), block(0.0, 2.4, -HY, HY, 0.0, h)]
+    return GoalTile(
+        boxes, [Patch((-3.8, 0.0, 0.0), (0.7, 0.9))], [Patch((1.5, 0.0, h), (0.3, 0.4))],
+        foot=False, stumble=False, slip=True, v_max=2.2, params=dict(height=h, open_platform=False),
+    )
+
+
+def build_arena_climb_open(d: float, rng: np.random.Generator) -> GoalTile:
+    """Open-frame Arena platform climb (tile-wide tabletop on steel posts, open underneath, 0.30 -> 0.85 m)."""
+    h = lerp(*ARENA_CLIMB_HEIGHT, d)
+    post = 0.06
+    boxes = [slab(-HX, HX), block(0.0, 2.4, -HY, HY, h - post, h)]
+    for y0 in (-HY, -1.2, 1.2 - post, HY - post):
+        boxes.append(block(0.0, post, y0, y0 + post, 0.0, h - post))
+        boxes.append(block(2.4 - post, 2.4, y0, y0 + post, 0.0, h - post))
+    return GoalTile(
+        boxes, [Patch((-3.8, 0.0, 0.0), (0.7, 0.9))], [Patch((1.5, 0.0, h), (0.3, 0.4))],
+        foot=False, stumble=False, slip=True, v_max=2.2, params=dict(height=h, open_platform=True),
+    )
+
+
+def build_arena_box_down(d: float, rng: np.random.Generator) -> GoalTile:
+    """Multi-height Arena platform jump-down (0.30 -> 1.13 m; even levels solid, odd levels open tabletop + legs)."""
+    h = lerp(0.30, 1.13, d)
+    open_plat = int(round(d * (NUM_LEVELS - 1))) % 2 == 1
+    boxes = [slab(-HX, HX, 0.0)]
+    if open_plat:
+        post = 0.06
+        boxes.append(block(-HX, 0.0, -HY, HY, h - post, h))
+        for y0 in (-HY, -1.2, 1.14, HY - post):
+            boxes.append(block(-post, 0.0, y0, y0 + post, 0.0, h - post))
+            boxes.append(block(-HX, -HX + post, y0, y0 + post, 0.0, h - post))
+    else:
+        boxes.append(block(-HX, 0.0, -HY, HY, 0.0, h))
+    return GoalTile(
+        boxes, [Patch((-3.2, 0.0, h), (0.7, 0.9))], [Patch((3.2, 0.0, 0.0), (0.8, 0.9))],
+        z_low=0.0, foot=False, stumble=False, slip=True, heading_any=False, v_max=3.2,
+        params=dict(height=h, open_platform=open_plat),
+    )
+
+
+def build_arena_rail_over(d: float, rng: np.random.Generator) -> GoalTile:
+    """Jump hands-free over an Arena platform railing (0.25 -> 0.70 m above deck) and drop to ground (deck 0.35 -> 0.82 m)."""
+    h_plat = lerp(0.35, 0.82, d)
+    h_rail = lerp(0.25, 0.70, d)
+    bar = 0.06
+    w = 1.8
+    boxes = [
+        slab(-HX, HX, 0.0),
+        block(-HX, 0.0, -HY, HY, 0.0, h_plat),
+        # horizontal railing bar + side posts + tall flanking walls preventing bypass
+        block(-bar, 0.0, -w / 2, w / 2, h_plat + h_rail - bar, h_plat + h_rail),
+        block(-bar, 0.0, -w / 2 - bar, -w / 2, h_plat, h_plat + h_rail),
+        block(-bar, 0.0, w / 2, w / 2 + bar, h_plat, h_plat + h_rail),
+        block(-bar, 0.0, w / 2 + bar, HY, h_plat, h_plat + 1.5),
+        block(-bar, 0.0, -HY, -w / 2 - bar, h_plat, h_plat + 1.5),
+    ]
+    return GoalTile(
+        boxes, [Patch((-3.5, 0.0, h_plat), (0.6, 0.6))], [Patch((3.5, 0.0, 0.0), (0.8, 0.8))],
+        z_low=0.0, foot=False, stumble=False, slip=True, heading_any=False, v_max=3.2,
+        params=dict(platform_height=h_plat, rail_height=h_rail),
+    )
+
+
+def build_arena_vault(d: float, rng: np.random.Generator) -> GoalTile:
+    """Low Arena hurdle/wall to run up and vault over (0.25 -> 0.55 m), flanked by tall walls."""
+    thick, width = rng.uniform(0.16, 0.22), rng.uniform(1.4, 2.0)
+    height = lerp(0.25, 0.55, d)
+    boxes = [
+        slab(-HX, HX),
+        block(-thick / 2, thick / 2, -width / 2, width / 2, 0.0, height),
+        block(-thick / 2, thick / 2, width / 2, HY, 0.0, 1.5),
+        block(-thick / 2, thick / 2, -HY, -width / 2, 0.0, 1.5),
+    ]
+    return GoalTile(
+        boxes, [Patch((-3.8, 0.0, 0.0), (0.7, 0.7))], [Patch((3.8, 0.0, 0.0), (0.7, 0.7))],
+        foot=False, stumble=False, slip=False, heading_any=False, v_max=3.2,
+        params=dict(thickness=thick, width=width, height=height),
+    )
+
+
+def build_arena_gap(d: float, rng: np.random.Generator) -> GoalTile:
+    """Running jump across a widening gap (0.20 -> 0.90 m)."""
+    w = lerp(0.20, 0.90, d)
+    boxes = [slab(-HX, -w / 2), slab(w / 2, HX), pit_floor()]
+    return GoalTile(
+        boxes, [Patch((-4.5, 0.0, 0.0), (0.8, 1.0))], [Patch((4.5, 0.0, 0.0), (0.8, 1.0))],
+        heading_any=False, v_max=3.2, params=dict(gap=w),
+    )
+
+
+ARENA_COURSE_SEGMENTS = ("plank", "slope_up", "slope_down", "gap", "low_beam", "vault", "climb_box", "drop_step")
+
+
+def _aseg_plank(x0: float, z: float, d: float, rng: np.random.Generator):
+    b, length = lerp(0.76, 0.42, d), rng.uniform(1.8, 2.4)
+    xs = x0 + 0.8
+    return [block(xs, xs + length, -b / 2, b / 2, z - 0.08, z)], xs + length, z, dict(nonfoot=False, z=[z], pit=(xs, xs + length))
+
+
+def _aseg_slope(x0: float, z: float, d: float, rng: np.random.Generator, up: bool):
+    alpha = math.radians(lerp(6.0, 13.0, d))
+    b, run = lerp(0.95, 0.46, d), rng.uniform(1.8, 2.4)
+    h = run * math.tan(alpha) * (1 if up else -1)
+    xs = x0 + 0.7
+    length, thick = run / math.cos(alpha), 0.12
+    angle = alpha if up else -alpha
+    nrm = np.array([-math.sin(angle), math.cos(angle)])
+    mid = np.array([xs + run / 2, z + h / 2]) - 0.5 * thick * nrm
+    ramp = Box(np.array([mid[0], 0.0, mid[1]]), np.array([length / 2, b / 2, thick / 2]), pitch_quat(-angle))
+    return [ramp], xs + run, z + h, dict(nonfoot=False, z=[z, z + h], pit=(xs, xs + run))
+
+
+def _aseg_gap(x0: float, z: float, d: float, rng: np.random.Generator):
+    w = lerp(0.18, 0.75, d) * rng.uniform(0.85, 1.0)
+    xs = x0 + 0.9
+    return [], xs + w, z, dict(nonfoot=False, z=[z], pit=(xs, xs + w))
+
+
+def _aseg_low_beam(x0: float, z: float, d: float, rng: np.random.Generator):
+    h_clear = lerp(1.36, 1.00, d)
+    xc, w = x0 + 1.1, 1.6
+    boxes = [
+        block(xc - 0.2, xc + 0.2, -w / 2, w / 2, z + h_clear, z + 1.9),
+        block(xc - 0.2, xc + 0.2, w / 2, HY, z, z + 1.9),
+        block(xc - 0.2, xc + 0.2, -HY, -w / 2, z, z + 1.9),
+    ]
+    return boxes, xc + 1.1, z, dict(nonfoot=True, z=[z])
+
+
+def _aseg_vault(x0: float, z: float, d: float, rng: np.random.Generator):
+    thick, width, h = rng.uniform(0.16, 0.22), rng.uniform(1.4, 2.0), lerp(0.22, 0.52, d)
+    xc = x0 + 1.2
+    boxes = [
+        block(xc - thick / 2, xc + thick / 2, -width / 2, width / 2, z, z + h),
+        block(xc - thick / 2, xc + thick / 2, width / 2, HY, z, z + 1.5),
+        block(xc - thick / 2, xc + thick / 2, -HY, -width / 2, z, z + 1.5),
+    ]
+    return boxes, xc + 1.2, z, dict(nonfoot=True, z=[z])
+
+
+def _aseg_climb_box(x0: float, z: float, d: float, rng: np.random.Generator):
+    h, top = lerp(0.25, 0.72, d), rng.uniform(1.0, 1.5)
+    open_plat = bool(rng.random() < 0.5)
+    xs = x0 + 1.0
+    if open_plat:
+        post = 0.06
+        boxes = [
+            block(xs, xs + top, -HY, HY, z + h - post, z + h),
+            block(xs, xs + post, -1.2, -1.2 + post, z, z + h - post),
+            block(xs, xs + post, 1.2 - post, 1.2, z, z + h - post),
+            block(xs + top - post, xs + top, -1.2, -1.2 + post, z, z + h - post),
+            block(xs + top - post, xs + top, 1.2 - post, 1.2, z, z + h - post),
+        ]
+    else:
+        boxes = [block(xs, xs + top, -HY, HY, z, z + h)]
+    return boxes, xs + top + 1.0, z, dict(nonfoot=True, z=[z, z + h])
+
+
+def _aseg_drop_step(x0: float, z: float, d: float, rng: np.random.Generator):
+    h = lerp(0.25, 0.80, d)
+    z1 = z - h
+    return [slab(x0 + 0.9, x0 + 2.0, z1)], x0 + 2.0, z1, dict(nonfoot=True, z=[z1])
+
+
+ARENA_COURSE_BUILDERS = {
+    "plank": _aseg_plank,
+    "slope_up": lambda x0, z, d, rng: _aseg_slope(x0, z, d, rng, up=True),
+    "slope_down": lambda x0, z, d, rng: _aseg_slope(x0, z, d, rng, up=False),
+    "gap": _aseg_gap,
+    "low_beam": _aseg_low_beam,
+    "vault": _aseg_vault,
+    "climb_box": _aseg_climb_box,
+    "drop_step": _aseg_drop_step,
+}
+assert tuple(ARENA_COURSE_BUILDERS) == ARENA_COURSE_SEGMENTS
+
+
+def build_arena_course(d: float, rng: np.random.Generator) -> GoalTile:
+    """Chained Freestyle Arena course: 2 - 3 Arena obstacles connected by generous running landings (0.9 - 1.4 m)."""
+    z_lo, z_hi = -0.35, 1.10
+    for _attempt in range(64):
+        x, z, boxes, pits, zs, nonfoot = COURSE_X0, 0.0, [], [], [0.0], False
+        surf: list[tuple[float, float, float]] = []
+        names: list[str] = []
+        n_seg = int(rng.integers(2, 4))
+        ok = True
+        for _ in range(n_seg):
+            name = ARENA_COURSE_SEGMENTS[int(rng.integers(len(ARENA_COURSE_SEGMENTS)))]
+            if name == "slope_up" and z > z_hi - 0.5:
+                name = "slope_down"
+            elif name in ("slope_down", "drop_step") and z < z_lo + 0.5:
+                name = "slope_up"
+            dseg = float(np.clip(d + rng.uniform(-0.1, 0.1), 0.0, 1.0))
+            seg_boxes, x1, z1, f = ARENA_COURSE_BUILDERS[name](x, z, dseg, rng)
+            if not z_lo <= z1 <= z_hi:
+                ok = False
+                break
+            landing = rng.uniform(0.9, 1.4)
+            if x1 + landing > COURSE_X1:
+                ok = len(names) >= 2
+                break
+            pit = f.get("pit")
+            if pit is not None:
+                pits.append(pit)
+                surf.append((x, pit[0], z))
+                surf.append((pit[1], x1 + landing, z1))
+            elif name == "drop_step":
+                surf.append((x, x + 0.9, z))
+                surf.append((x + 2.0, x1 + landing, z1))
+            else:
+                surf.append((x, x1 + landing, z1))
+            boxes += seg_boxes
+            zs += f["z"]
+            nonfoot |= f["nonfoot"]
+            names.append(name)
+            x, z = x1 + landing, z1
+        if ok and len(names) >= 2:
+            break
+    surf.insert(0, (-HX, COURSE_X0, 0.0))
+    surf.append((x, HX, z))
+    boxes += [slab(a, b, zt) for a, b, zt in surf if b > a + 1e-6]
+    z_min = min(min(zs), 0.0)
+    if pits:
+        boxes.append(block(-HX, HX, -HY, HY, z_min - PIT_DEPTH - 0.5, z_min - PIT_DEPTH))
+    goal_x = min(x + 0.8, HX - 0.6)
+    return GoalTile(
+        boxes, [Patch((COURSE_X0 - 0.6, 0.0, 0.0), (0.4, 0.35))], [Patch((goal_x, 0.0, z), (0.35, 0.35))],
+        z_low=z_min, foot=not nonfoot, stumble=not nonfoot, slip=True, heading_any=False, v_max=2.8,
+        params=dict(difficulty=d, segments=names, end_height=z),
+    )
+
+
 BUILDERS = {
     "platform": build_platform,
     "stairs_up": lambda d, rng: build_stairs(d, rng, walled=False, down=False),
@@ -509,8 +823,19 @@ BUILDERS = {
     "vault": build_vault,
     "getup": build_getup,
     **{f"course_{k}": build_course for k in range(NUM_COURSE_TYPES)},
+    "arena_run": build_arena_run,
+    "arena_plank_run": build_arena_plank_run,
+    "arena_plank_slope": build_arena_plank_slope,
+    "arena_low_beam": build_arena_low_beam,
+    "arena_climb_solid": build_arena_climb_solid,
+    "arena_climb_open": build_arena_climb_open,
+    "arena_box_down": build_arena_box_down,
+    "arena_rail_over": build_arena_rail_over,
+    "arena_vault": build_arena_vault,
+    "arena_gap": build_arena_gap,
+    **{f"arena_course_{k}": build_arena_course for k in range(NUM_COURSE_TYPES)},
 }
-assert tuple(BUILDERS) == TERRAIN_TYPES
+assert set(TERRAIN_TYPES).issubset(BUILDERS) and set(ARENA_TERRAIN_TYPES).issubset(BUILDERS)
 
 
 # ----------------------------------------------------------------------------------------------------------------------------------

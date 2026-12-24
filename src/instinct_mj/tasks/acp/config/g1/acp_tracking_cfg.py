@@ -179,7 +179,7 @@ class TerrainMotionCfg(TerrainMotionCfgBase):
 
     motion_interpolate_func: object = field(default_factory=lambda: motion_interpolate_bilinear)
 
-    velocity_estimation_method: str = "frontbackward"
+    velocity_estimation_method: str = "central"  # ("frontbackward" halves the velocity of the first frame: a run clip reset at its start could not keep up)
 
     env_starting_stub_sampling_strategy: str = "independent"
 
@@ -209,7 +209,7 @@ motion_reference_cfg = MotionReferenceManagerCfg(
 )
 
 
-def make_scene_cfg(scene_class: type, *, num_envs: int, env_spacing: float = 4.0, num_tiles: int = scene_cfg.NUM_TILES_PER_DATASET_TERRAIN):
+def make_scene_cfg(scene_class: type, *, num_envs: int, env_spacing: float = 4.0, num_tiles: int = scene_cfg.NUM_TILES_PER_DATASET_TERRAIN, **kwargs):
     """The G1 scene: the robot, the ACP sensors with the G1 motion reference, the terrain of ``scene_cfg.make_acp_terrain``."""
     robot = deepcopy(G1_CFG)
     if ARTICULATED_WRISTS:
@@ -221,6 +221,7 @@ def make_scene_cfg(scene_class: type, *, num_envs: int, env_spacing: float = 4.0
         entities={"robot": robot},
         sensors=scene_cfg.make_acp_scene_sensors(motion_reference=deepcopy(motion_reference_cfg)),
         terrain=scene_cfg.make_acp_terrain(num_tiles),
+        **kwargs,
     )
 
 
@@ -308,6 +309,11 @@ class G1AcpStage2V1EnvCfg(G1AcpTrackV1EnvCfg):
         for name in ("track_body_pos_anchor", "track_body_ori", "track_body_lin_vel", "track_body_ang_vel"):
             self.rewards["rewards"].pop(name, None)  # (idempotent: --env.* overrides re-run __post_init__)
         self.terminations.pop("foot_pos_too_far", None)
+        # Stage 2 has no reference clock once the planner takes over: keep only pelvis height (speed-relaxed, InstinctLab feat/acp-stage2 75fd03d) and tilt.
+        self.terminations.pop("base_xy_too_far", None)
+        if "base_pos_too_far" in self.terminations:
+            self.terminations["base_pos_too_far"].params["distance_threshold"] = 0.25
+            self.terminations["base_pos_too_far"].params["vel_scale"] = 0.5
 
 
 @dataclass(kw_only=True)

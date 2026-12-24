@@ -23,6 +23,7 @@ The runner replaces ``OnPolicyRunner`` as the task's ``runner_entry_point`` (sam
 from __future__ import annotations
 
 import copy
+import fnmatch
 import itertools
 import math
 import os
@@ -55,7 +56,7 @@ from .mdp import ACT_DIM, NUM_J, ODO_HIST, POLICY_OBS_DIM, PROPRIO_DIM, SCAN_NX,
 from .motion import NUM_CONTACT, PELVIS
 from .rays import ScanFloorRunningNorm
 from .term_head import TerminationHead
-from .planner import CONTACT_LINKS, AttentionContactPlanner, points_physical
+from .planner import CONTACT_LINKS, AttentionContactPlanner, DepthContactPlanner, points_physical
 from .hindsight import HindsightReplay
 from .stage2 import EpisodeRecorder, PartitionedReplay, PlannerTrainer, add_episodes, eta as eta_schedule, label_episode_samples, mix_contacts
 from .sim import ACPSimReader, build_mdp, dr_range_xi_stats
@@ -273,8 +274,11 @@ class ACPRunner:
             self.normalizers[obs_group_name] = normalizer
         self.pol_norm = self.normalizers["policy"]
         self.planner = None  # the contact planner of Stage 2 (inference, collection, imagination and the trainer share this module)
+        self.planner_is_depth = c.get("planner_perception", "heightmap") == "depth"
+        if self.planner_is_depth and not self.has_depth:
+            raise ValueError("planner_perception='depth' requires a depth tracker (policy observation must include 'depth_image').")
         if c["contact_source"] != "reference" or c["train_planner"]:
-            self.planner = AttentionContactPlanner().to(device).eval()
+            self.planner = (DepthContactPlanner(depth_shape=self.depth_spec.shape) if self.planner_is_depth else AttentionContactPlanner()).to(device).eval()
             if c["planner_checkpoint"]:
                 self.planner.load_state_dict(torch.load(c["planner_checkpoint"], map_location=device, weights_only=True))
         if self.has_tracker_scan and not self.has_depth:
@@ -301,8 +305,8 @@ class ACPRunner:
             raise ValueError(f"contact_source must be 'reference', 'planner' or 'mixed', got {c['contact_source']!r}")
         if c["contact_source"] == "mixed" and c["eta_rew_start_iter"] <= c["eta_obs_start_iter"]:
             raise ValueError("contact_source='mixed': eta_rew_start_iter must be > eta_obs_start_iter (u_rew > u_obs)")
-        if c["start_sampling"] not in ("uniform", "per_motion"):
-            raise ValueError(f"start_sampling must be 'uniform' or 'per_motion', got {c['start_sampling']!r}")
+        if c["start_sampling"] not in ("uniform", "per_motion", "adaptive"):
+            raise ValueError(f"start_sampling must be 'uniform', 'per_motion' or 'adaptive', got {c['start_sampling']!r}")
         if c["replay_ratio"] <= 0:
             raise ValueError(f"replay_ratio must be > 0, got {c['replay_ratio']}")
         # official supermimic Ratio: updates per vectorized step = N * replay_ratio / (wm_batches * wm_batch * wm_window)
@@ -419,7 +423,9 @@ class ACPRunner:
                 batch_size=c["planner_batch"], sub_batches=c["planner_sub_batches"], min_entries=c["planner_min_entries"],
                 use_bf16=self._planner_bf16,
             )  # fmt: skip
-            self.recorder = EpisodeRecorder(self.N, device)
+            pts_shape = self.depth_spec.shape if self.planner_is_depth else (SCAN_DIM, 3)
+            pts_dtype = torch.uint8 if self.planner_is_depth else torch.float16
+            self.recorder = self.make_recorder(pts_shape, pts_dtype)
             points_sensor = self.unwrapped.scene["acp_contact_points"]
             self.contact_point_ids = [points_sensor.primary_names.index(name) for name in CONTACT_LINKS]
             self.last_contact_pos = torch.zeros(self.N, NUM_CONTACT, 3, device=device)
@@ -428,8 +434,9 @@ class ACPRunner:
             self.replay = self.make_replay()
             assert self.replay.ref_tile_capacity == c["planner_ref_tile_capacity"], "make_replay must pass planner_ref_tile_capacity"
             ref_tiles_max = len(self.clip_group)  # one reference tile per clip
-            sample_bytes = sum(math.prod(shape) * (1 if k == "target_flag" else 4) for k, shape in HindsightReplay.shapes.items())
-            print(f"[planner replay] reference partition: <= {ref_tiles_max} (type, tile) rings x {self.replay.ref_tile_capacity} samples x {sample_bytes} B = "
+            replay_shapes = {**HindsightReplay.shapes, "points": pts_shape}
+            sample_bytes = sum(math.prod(shape) * (1 if (k == "target_flag" or (k == "points" and self.planner_is_depth)) else 4) for k, shape in replay_shapes.items())
+            print(f"[planner replay] ({'depth' if self.planner_is_depth else 'heightmap'}) reference partition: <= {ref_tiles_max} (type, tile) rings x {self.replay.ref_tile_capacity} samples x {sample_bytes} B = "
                   f"{ref_tiles_max * self.replay.ref_tile_capacity * sample_bytes / 2**30:.2f} GiB (plain ring: {self.replay.ref_capacity} samples, allocated on first use)", flush=True)
         elif self.planner is not None:
             for p_ in self.planner.parameters():
@@ -451,7 +458,9 @@ class ACPRunner:
         if self.episode_start().mode == "bins":  # official supermimic ReturnSampler: per-step returns of the visited 1 s bins (the "start" mode of evaluation / Stage 3 has no bins)
             g_max = sum(max(w_, 0.0) for w_ in self.mdp.w.values()) * self.mdp.dt / (1 - c["gamma"])
             self.reset_bins = self.episode_start().enable_return_bins(g_max, gamma=c["gamma"], horizon=c["return_horizon"], memory=c["return_memory"], steepness=c["return_steepness"],
-                                                                      explore=c["return_explore"], keep=c["return_keep"])  # fmt: skip
+                                                                      explore=c["return_explore"], keep=c["return_keep"], difficulty=c["return_difficulty"],
+                                                                      clip_cap=c["return_clip_cap"], csi=c["return_csi"], from_start=c["return_from_start"],
+                                                                      clip_weight=self._clip_weights(c["return_clip_weights"]))  # fmt: skip
         # The env reward feeds the reset bins (V_b) and the Stage 2 / 3 reward sync only; the actor and the critic train on the imagined rewards.
         # When neither needs it (start-mode Stage 1 without bins), skip all 19 reward terms in env.step().
         self.env_reward = self.uses_env_reward()
@@ -486,7 +495,9 @@ class ACPRunner:
             planner_opt = [self.planner_trainer.opt] if self.planner_trainer is not None else []  # (its counters too: 70 syncs per optimizer step otherwise)
             for opt in ([self.opt_term] if self.opt_term is not None else []):
                 set_lr(opt, c["lr"])  # (the learning rate is constant: not the one stored in the checkpoint, e.g. of a run with the former cosine decay)
-            for opt in (*planner_opt, *([self.opt_term] if self.opt_term is not None else [])):  # the Adam step counters were saved as CUDA tensors: back on the CPU (a CUDA counter makes every step sync); the capturable MuonAdam of the WM / actor / critic keeps them on the device
+            for opt in (*planner_opt, *([self.opt_term] if self.opt_term is not None else [])):  # non-fused Adam: CPU step counters avoid per-step syncs; fused CUDA Adam requires step on CUDA
+                if opt.defaults.get("fused", False):
+                    continue
                 for state in opt.state.values():
                     if "step" in state:
                         state["step"] = state["step"].cpu()
@@ -540,8 +551,16 @@ class ACPRunner:
             x = torch.cat((x, z.detach()), -1)
         return self.ac.actor(x)
 
+    def make_recorder(self, pts_shape, pts_dtype) -> EpisodeRecorder:
+        return EpisodeRecorder(self.N, self.device, points_shape=pts_shape, points_dtype=pts_dtype)
+
     def make_replay(self) -> PartitionedReplay:
         c = self.cfg
+        if self.planner_is_depth:
+            return PartitionedReplay(
+                c["planner_replay_capacity"], c["planner_replay_capacity"], self.device, c["planner_ref_tile_capacity"],
+                points_shape=self.depth_spec.shape, points_dtype=torch.uint8,
+            )
         return PartitionedReplay(c["planner_replay_capacity"], c["planner_replay_capacity"], self.device, c["planner_ref_tile_capacity"])
 
     def step_context(self) -> dict:
@@ -594,10 +613,16 @@ class ACPRunner:
     @torch.no_grad()
     def plan_contacts(self, obs: torch.Tensor, planner_obs: torch.Tensor, eta_obs: float) -> tuple[torch.Tensor, torch.Tensor]:
         """The policy observation with its contact-target part replaced, per env with probability ``eta_obs``, by the whole command of the
-        planner (occupancy > 0.5, k = 1), computed from the planner inputs of the same observation (the first 375 entries, the goal, the
-        env's planner points). Returns the observation and the (N,) mask of the envs that got the planner command."""
-        points = planner_obs.view(-1, SCAN_DIM, 3)
-        tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
+        planner (occupancy > 0.5, k = 1), computed from the planner inputs of the same observation (the first 375 entries, the goal, and either
+        the env's planner points or the depth history stack). Returns the observation and the (N,) mask of the envs that got the planner command."""
+        if self.planner_is_depth:
+            vis = obs[:, self.depth_spec.obs_slice].view(-1, *self.depth_spec.shape)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
+                out = self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], vis)
+            tgt, valid = DepthContactPlanner.decode(out)
+        else:
+            points = planner_obs.view(-1, SCAN_DIM, 3)
+            tgt, valid = AttentionContactPlanner.decode(self.planner(obs[:, :PLANNER_PROPRIO], obs[:, self.goal_slice], points), points)
         mixed, use = mix_contacts(obs[:, self.targets_slice], tgt.flatten(1), eta_obs)
         obs = obs.clone()
         obs[:, self.targets_slice] = mixed
@@ -934,8 +959,14 @@ class ACPRunner:
                 self._warned_sync = True
                 print(f"[sync_env_reward] term {n}: env weight 0 but weight {w_new} at eta_rew={eta}: cannot be recovered from the env reward (missing in r_sim)", flush=True)
         if eta > 0:
-            points = planner_obs1.view(-1, SCAN_DIM, 3)
-            tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], points), points)
+            if self.planner_is_depth:
+                vis = obs1[:, self.depth_spec.obs_slice].view(-1, *self.depth_spec.shape)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
+                    out = self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], vis)
+                tgt, valid = DepthContactPlanner.decode(out)
+            else:
+                points = planner_obs1.view(-1, SCAN_DIM, 3)
+                tgt, valid = AttentionContactPlanner.decode(self.planner(obs1[:, :PLANNER_PROPRIO], obs1[:, self.goal_slice], points), points)
             sensor = self.unwrapped.scene["height_scanner"]
             tgt_w = targets_to_world(sensor.estimated_pos_w.clone(), yaw_of_quat(sensor.estimated_quat_w), tgt)
             bp, bR = self.kin.forward(*S1)[:2]
@@ -987,8 +1018,13 @@ class ACPRunner:
         clip = motion.clip_id[f]
         progress = ((f - motion.clip_start[clip]).float() + phase) / (motion.clip_len[clip] - 1).float()
         ctx = {**(ctx or {}), "ref_type": self.clip_group[clip], "ref_tile": clip}
+        pts_rec = (
+            quantize_depth(obs_pre[:, self.depth_spec.obs_slice].view(-1, *self.depth_spec.shape))
+            if self.planner_is_depth
+            else planner_obs_pre.view(-1, SCAN_DIM, 3)
+        )
         self.recorder.step(
-            proprio=obs_pre[:, :PLANNER_PROPRIO], goal=obs_pre[:, self.goal_slice], points=planner_obs_pre.view(-1, SCAN_DIM, 3),
+            proprio=obs_pre[:, :PLANNER_PROPRIO], goal=obs_pre[:, self.goal_slice], points=pts_rec,
             contact_force_z=force_z, body_pos_w=contact_pos, pelvis_pos_w=est_pos, pelvis_yaw=est_yaw, **self.recorder_fields(progress, ctx),
         )  # fmt: skip
 
@@ -1134,39 +1170,67 @@ class ACPRunner:
         stats = {"term_analytic_mean": d.detach().mean(), "term_learned_mean": p.detach().mean()}
         return (p if src == "learned" else 1 - (1 - d) * (1 - p)), stats
 
+    def _clip_weights(self, spec: str) -> torch.Tensor | None:
+        """Clip weights of ``return_clip_weights``."""
+        rules = [(k.strip(), float(v)) for k, v in (r.rsplit("=", 1) for r in spec.split(",") if r.strip())]
+        if not rules:
+            return None
+        return torch.tensor([next((v for k, v in rules if fnmatch.fnmatch(n, k)), 1.0) for n in self.motion_names], device=self.device)
+
     def sample_valid_starts(self, B: int):
         """Imagination starts, official ``WorldModelEnv.sample_initial_states``: uniform over ALL buffered states whose reference frame lies in its clip (``f <= clip end``; the
-        reference then stays on the last frame of the clip, see :meth:`_imagine`). With ``start_sampling="per_motion"`` the clips are drawn with equal probability instead of the states."""
+        reference then stays on the last frame of the clip, see :meth:`_imagine`). With ``start_sampling="per_motion"`` the clips are drawn with equal probability instead of the states;
+        "adaptive" draws ``start_adaptive_frac`` of the starts by the difficulty of their reset bin and the rest per motion."""
         c = self.cfg
         eligible = self.buffer.eligible_starts(lambda f: f <= self.motion.clip_end[self.motion.clip_id[f]])
         if len(eligible) == 0:
             raise RuntimeError("No buffered state is an imagination start.")
-        if c["start_sampling"] == "per_motion" or c["start_balance_frac"] > 0:
-            clip = self.motion.clip_id[self.buffer.data["f"][self.buffer._row(eligible[:, 0]), eligible[:, 1]]]
+        if c["start_sampling"] != "uniform" or c["start_balance_frac"] > 0:
+            frame = self.buffer.data["f"][self.buffer._row(eligible[:, 0]), eligible[:, 1]]
+            clip = self.motion.clip_id[frame]
             weight = 1.0 / torch.bincount(clip, minlength=len(self.motion.clip_len)).float()[clip]
-            n_bal = B if c["start_sampling"] == "per_motion" else int(B * c["start_balance_frac"])
+            n_hard = 0
+            if c["start_sampling"] == "adaptive" and self.reset_bins is not None:
+                bins = self.reset_bins
+                b = bins.bin_of(clip, frame - self.motion.clip_start[clip])
+                p_b = (bins.bin_p - bins.explore / len(bins.bin_p)).clamp(min=0)  # focus + keep, without the uniform share (the per-motion half covers it)
+                hard = (p_b / torch.bincount(b, minlength=len(p_b)).clamp(min=1))[b]  # every bin by its own probability, whatever the number of its buffered states
+                if bool(hard.sum() > 0):
+                    n_hard = int(B * c["start_adaptive_frac"])
+            n_bal = B - n_hard if c["start_sampling"] != "uniform" else int(B * c["start_balance_frac"])
+            if n_hard:
+                hard_pick = eligible[torch.multinomial(hard, n_hard, replacement=True)]
+                pick = torch.cat((eligible[torch.multinomial(weight, n_bal, replacement=True)], hard_pick)) if n_bal else hard_pick
+                return self._starts(pick)
             pick = torch.cat((eligible[torch.multinomial(weight, n_bal, replacement=True)],
                               eligible[torch.randint(0, len(eligible), (B - n_bal,), device=self.device)]))
         else:
             pick = eligible[torch.randint(0, len(eligible), (B,), device=self.device)]
-        return self.buffer.starts_at(pick[:, 0], pick[:, 1], ODO_HIST)
+        return self._starts(pick)
 
-    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False):
-        """Frozen planner on the imagined planner inputs (375 proprio + 3 goal + encoded 17 x 11 points): physical targets (B, 9, 3),
-        validity (B, 9) and the per-env choice of the observation (planner with probability ``eta_obs``)."""
+    def _starts(self, pick: torch.Tensor):
+        s, h = self.buffer.starts_at(pick[:, 0], pick[:, 1], ODO_HIST)
+        stride = int(self.cfg.get("imagine_depth_stride", 0))
+        if self.has_depth and stride > 0:
+            s["depth_ahead"] = self.buffer.depth_ahead(pick[:, 0], pick[:, 1], stride, (self.horizon - 1) // stride)
+        return s, h
+
+    def _plan(self, o_hist, scan, goal_noisy, eta_obs, *, observation_only=False, depth=None):
+        """Frozen planner on the imagined planner inputs (375 proprio + 3 goal + encoded 17 x 11 points OR depth stack):
+        physical targets (B, 9, 3), validity (B, 9) and the per-env choice of the observation (planner with probability ``eta_obs``)."""
         with torch.no_grad():
-            pts = self.mdp.planner_points(scan)
+            vis = depth if self.planner_is_depth else self.mdp.planner_points(scan)
             proprio = flatten_proprio_history(o_hist)
-            use = torch.rand(scan.shape[0], device=self.device) < eta_obs
+            use = torch.rand(proprio.shape[0], device=self.device) < eta_obs
             # The planner has no random operations. Keep full-batch point noise before this
             # draw, then omit unused rows only if the reward does not need their targets.
-            if observation_only and self.cfg.get("planner_imagination_subset", True) and scan.shape[0] > 1024 and eta_obs < 1:
+            if observation_only and self.cfg.get("planner_imagination_subset", True) and proprio.shape[0] > 1024 and eta_obs < 1:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
-                    tgt, valid = self.planner.selected_targets(proprio, goal_noisy, pts, use)
+                    tgt, valid = self.planner.selected_targets(proprio, goal_noisy, vis, use)
             else:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=getattr(self, "_planner_bf16", False)):
-                    out = self.planner(proprio, goal_noisy, pts)
-                tgt, valid = AttentionContactPlanner.decode(out, pts)
+                    out = self.planner(proprio, goal_noisy, vis)
+                tgt, valid = DepthContactPlanner.decode(out) if self.planner_is_depth else AttentionContactPlanner.decode(out, vis)
         return tgt, valid, use
 
     def _imagine(self, s: dict, h: dict, graph_eta: tuple | None = None) -> dict:
@@ -1597,6 +1661,8 @@ class ACPRunner:
                     bins = self.reset_bins
                     p_b = bins.bin_p
                     row["bins/p_entropy"], row["bins/p_entropy_uniform"] = float(-(p_b * p_b.clamp(min=1e-12).log()).sum()), math.log(len(p_b))
+                    row["bins/fall_rate_mean"], row["bins/csi_phase_mean"] = float(bins.failure_rate().mean()), float(bins.csi_phase.mean())
+                    row["bins/csi_at_start"] = float((bins.csi_phase <= 0).float().mean())  # share of the clips learned back to their first frame
                     row["bins/p_max"], row["bins/G_mean"] = float(p_b.max()), float(bins.bin_G.mean())
                     for i, name in enumerate(self.family_names):
                         fam = self.clip_family[bins.bin_clip] == i
@@ -1673,6 +1739,7 @@ class ACPRunner:
         run_state_dict.update({"iter": self.it, "infos": infos, "has_planner": self.planner_trainer is not None, "eta_gate_it": getattr(self, "_eta_gate_it", None)})
         if self.planner is not None:
             run_state_dict["planner_state_dict"] = self.planner.state_dict()  # play needs the planner of a Stage 2 policy
+            run_state_dict["planner_perception"] = self.cfg.get("planner_perception", "heightmap")
         torch.save(run_state_dict, path)
         torch.save({
             "wm": self.wm.state_dict(), "critic": self.critic.state_dict(),
@@ -1680,7 +1747,8 @@ class ACPRunner:
             "wall_time": self.wall_offset, "sim_steps": self.sim_steps, "cfg": self.cfg,
             "xi_mean": self.mdp.xi_mean, "xi_scale": self.mdp.xi_scale,
             "motion_names": self.motion_names,
-            **({"return_count": self.reset_bins.count, "return_effort": self.reset_bins.effort} if self.cfg["return_resume_stats"] and self.reset_bins is not None else {}),
+            **({"return_count": self.reset_bins.count, "return_effort": self.reset_bins.effort, "return_falls": self.reset_bins.falls,
+                "return_seconds": self.reset_bins.seconds, "return_csi_phase": self.reset_bins.csi_phase} if self.cfg["return_resume_stats"] and self.reset_bins is not None else {}),
             **({"bin_G": self.reset_bins.bin_G, "bin_w_avg": self.reset_bins.bin_w_avg, "bin_clip": self.reset_bins.bin_clip, "bin_local": self.reset_bins.bin_local, "bins_v2": self.reset_bins.v2} if self.reset_bins is not None else {}),
             **({"latent_dec": self.latent_dec.state_dict()} if self.latent_dec is not None else {}),
             **({"planner_trainer": self.planner_trainer.state_dict()} if self.planner_trainer is not None else {}),
@@ -1759,15 +1827,21 @@ class ACPRunner:
                             if "return_count" in ck and "return_effort" in ck:
                                 bins.count[i] = ck["return_count"][j]
                                 bins.effort[i] = ck["return_effort"][j]
+                            if "return_falls" in ck:
+                                bins.falls[i], bins.seconds[i] = ck["return_falls"][j], ck["return_seconds"][j]
                         restored_bins += 1
+            if self.cfg["return_resume_stats"] and "return_csi_phase" in ck:
+                for j, k in enumerate(saved_of):
+                    if k is not None:
+                        bins.csi_phase[j] = ck["return_csi_phase"][k]
             if self.cfg["return_resume_stats"]:
                 if "return_count" not in ck or "return_effort" not in ck:
                     print("[resume] legacy ReturnBins checkpoint: count / effort unavailable; values restored only", flush=True)
-                focus = torch.softmax(-bins.steepness * bins.value / bins.max_return, 0)
+                focus = bins.focus()
                 total = bins.effort.sum()
                 keep = (bins.effort / total.clamp(min=1e-300)).float() if bool(total > 0) else torch.full_like(focus, 1 / len(focus))
                 # Do not call _distribution(): recomputing probabilities is not another effort observation.
-                bins.bin_p = bins.explore / len(focus) + (1 - bins.explore - bins.keep) * focus + bins.keep * keep
+                bins.bin_p = bins.mix(focus, keep)
                 bins.update_probabilities()
             print(f"[resume] bins: {restored_bins} of {len(bins.bin_clip)} restored; new clips: {[self.motion_names[j] for j, k in enumerate(saved_of) if k is None]}", flush=True)
         elif bins is not None:

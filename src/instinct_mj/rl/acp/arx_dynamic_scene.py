@@ -755,10 +755,26 @@ class ArxDynamicDataset:
         return int(self.qpos.shape[0])
 
 
+def _dwell_frames(qpos: np.ndarray, hand_contact: np.ndarray, before_grasp: int, before_release: int) -> np.ndarray:
+    """Source-frame index that pauses at the stillest frame just before the first grasp and before its release."""
+    step = np.abs(np.diff(qpos, axis=0, append=qpos[-1:])).max(axis=1)
+    on = int(np.flatnonzero(hand_contact)[0])
+    off = on + int(np.flatnonzero(~hand_contact[on:])[0])
+    hold_on = max(on - 30, 0) + int(np.argmin(step[max(on - 30, 0) : on]))
+    hold_off = off - 30 + int(np.argmin(step[off - 30 : off]))
+    if max(step[hold_on], step[hold_off]) * 50.0 > 0.15:
+        raise ValueError("Cannot insert a pause: the reference is moving at the grasp/release")
+    repeats = np.ones(len(qpos), dtype=np.int64)
+    repeats[hold_on] += before_grasp
+    repeats[hold_off] += before_release
+    return np.repeat(np.arange(len(qpos)), repeats)
+
+
 def load_arx_dynamic_dataset(
     dataset_dir: Path | str,
     meta: dict,
     device: torch.device | str = "cuda",
+    grasp_dwell_variants: tuple[tuple[int, int], ...] = (),
 ) -> ArxDynamicDataset:
     """Load all dynamic ARX X5 clips (full robot + fingers + block/bridge/door/handle + 13-region contacts)."""
     from instinct_mj.rl.acp.planner import CONTACT_LINKS
@@ -788,7 +804,11 @@ def load_arx_dynamic_dataset(
     dt_frame = 0.02  # 50 Hz
     lookahead_frames = 25  # 0.5 s lookahead goal
 
-    for cid, entry in enumerate(md["motion_files"]):
+    # Same poses, different grasp/release timing, so contact flags cannot be inferred from the state alone.
+    # Only the plank clip stands still at both events; the lever clips are walking when they let go.
+    jobs = [(entry, None) for entry in md["motion_files"]]
+    jobs += [(e, d) for e in md["motion_files"] if GROUP_TO_TILE_KIND[e["group"]][1] == 1 for d in grasp_dwell_variants]
+    for cid, (entry, dwell) in enumerate(jobs):
         stem = Path(entry["motion_file"]).stem
         group = entry["group"]
         tid, kind = GROUP_TO_TILE_KIND[group]
@@ -800,6 +820,10 @@ def load_arx_dynamic_dataset(
         cont = np.load(root / "motions" / f"{stem}.contacts.npz")
         src_m = mujoco.MjModel.from_xml_path(str(root / str(inter["scene"])))
         q_src = np.asarray(inter["qpos"], dtype=np.float64)
+        src_idx = np.arange(len(q_src))
+        if dwell is not None:
+            src_idx = _dwell_frames(q_src, np.asarray(cont["region_flag"], dtype=bool)[:, 9:13].any(axis=1), *dwell)
+            q_src = q_src[src_idx]
         T = len(q_src)
 
         q_uni = np.zeros((T, m_uni.nq), dtype=np.float64)
@@ -842,13 +866,13 @@ def load_arx_dynamic_dataset(
 
         # Locked state
         if kind == 2 and "locked" in inter:
-            lk = np.asarray(inter["locked"], dtype=bool)
+            lk = np.asarray(inter["locked"], dtype=bool)[src_idx]
         else:
             lk = np.zeros((T,), dtype=bool)
 
         # 13-region contact labels & next-contact targets
-        rflag = np.asarray(cont["region_flag"], dtype=bool)  # (T, 13)
-        rpos = np.asarray(cont["region_pos_w"], dtype=np.float32) + origin[None, None, :].astype(np.float32)
+        rflag = np.asarray(cont["region_flag"], dtype=bool)[src_idx]  # (T, 13)
+        rpos = np.asarray(cont["region_pos_w"], dtype=np.float32)[src_idx] + origin[None, None, :].astype(np.float32)
         rpos[~rflag] = 0.0
 
         # TRUE ACP next-onset contact targets for all 13 regions:
@@ -892,7 +916,7 @@ def load_arx_dynamic_dataset(
         gpos = q_uni[idx_g, :3].astype(np.float32)
         gyaw = _yaw_from_quat_np(q_uni[idx_g, 3:7]).astype(np.float32)
 
-        clip_names.append(stem)
+        clip_names.append(stem if dwell is None else f"{stem}_dwell{dwell[0]}_{dwell[1]}")
         clip_starts.append(cursor)
         clip_lengths.append(T)
         clip_tiles.append(tid)

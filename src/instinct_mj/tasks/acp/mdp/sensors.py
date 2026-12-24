@@ -68,6 +68,7 @@ class PelvisRayCastSensor(RayCastSensor):
         self.estimated_quat_w[:, 0] = 1.0
         self.reset_pending = torch.ones(num_envs, dtype=torch.bool, device=device)
         self.last_clock = torch.full((num_envs,), -1.0, device=device)
+        self.skip_raycast = False  # True in pure-depth training: keep odometry estimated_pos_w/quat_w, skip unused raycasts
         # second cast of the missed rays (``retry_shift``)
         self._ray_pnt2 = wp.zeros((num_envs, self._num_rays), dtype=wp.vec3, device=device)
         self._ray_dist2 = wp.zeros((num_envs, self._num_rays), dtype=float, device=device)
@@ -129,6 +130,8 @@ class PelvisRayCastSensor(RayCastSensor):
             true_quat = quat_from_matrix(true_mat)
 
         self._update_estimated_pose(true_pos, true_quat)
+        if self.skip_raycast:
+            return
         B = true_pos.shape[0]
         if self.cfg.use_estimated_pose:
             frame_pos = self.estimated_pos_w.unsqueeze(1)
@@ -157,6 +160,8 @@ class PelvisRayCastSensor(RayCastSensor):
         pnt2[..., 1] += self.cfg.retry_shift[1]
 
     def raycast_kernel(self, rc: mjwarp.RenderContext) -> None:
+        if self.skip_raycast:
+            return
         super().raycast_kernel(rc)
         rays(
             m=self._model.struct,  # type: ignore[attr-defined]
@@ -173,6 +178,8 @@ class PelvisRayCastSensor(RayCastSensor):
         )
 
     def postprocess_rays(self) -> None:
+        if self.skip_raycast:
+            return
         dist, dist2 = wp.to_torch(self._ray_dist), wp.to_torch(self._ray_dist2)
         retry = (dist < 0) & (dist2 >= 0)
         dist[retry] = dist2[retry]

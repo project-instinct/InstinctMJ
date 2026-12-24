@@ -224,7 +224,17 @@ def g1_acp_stage2_nabla_instinct_rl_cfg() -> G1AcpStage2NablaRunnerCfg:
 class G1AcpDepthTrackNablaRunnerCfg(G1AcpTrackNablaRunnerCfg):
     """Stage 1 depth-perception ACP tracker trained via NablaEngine."""
 
-    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    # the hidden layers of the heightmap Nabla tracker (``warm_start_heightmap`` takes over its actor)
+    policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
+    start_sampling: str = "adaptive"
+    # Pure clip-weighted RSI + 20% from-start (never use return_difficulty="failure", which over-focuses on 2-3 outlier clips and erodes the rest)
+    start_adaptive_frac: float = 1.0
+    return_difficulty: str = "weight"
+    return_explore: float = 0.0
+    return_csi: float = 0.0
+    return_keep: float = 0.0
+    return_from_start: float = 0.2
+    imagine_depth_stride: int = 4
     wm_amp: str = "bf16"
     experiment_name: str = "g1AcpDepthTrackNablaV1"
 
@@ -237,7 +247,16 @@ def g1_acp_depth_track_nabla_instinct_rl_cfg() -> G1AcpDepthTrackNablaRunnerCfg:
 class G1AcpDepthStage2NablaRunnerCfg(G1AcpStage2NablaRunnerCfg):
     """Stage 2 depth-perception ACP tracker + planner trained via NablaEngine."""
 
-    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
+    start_sampling: str = "adaptive"
+    start_adaptive_frac: float = 1.0
+    return_difficulty: str = "weight"
+    return_explore: float = 0.0
+    return_keep: float = 0.0
+    return_csi: float = 0.0
+    return_from_start: float = 0.2
+    imagine_depth_stride: int = 4
+    planner_perception: str = "depth"
     wm_amp: str = "bf16"
     experiment_name: str = "g1AcpDepthStage2NablaV1"
 

@@ -121,8 +121,14 @@ class G1AcpArxTrackNablaRunnerCfg(G1AcpDepthTrackNablaRunnerCfg):
     # 8 heterogeneous ARX clips have intrinsic return spread (28..36); steepness=25
     # causes 40x runaway concentration on a single squat/lift bin, starving other clips.
     return_steepness: float = 8.0
-    bridge_clip_weight: float = 2.0
+    bridge_clip_weight: float = 1.0  # the plank already has three clips (grasp_dwell_variants)
     clip_start_prob: float = 0.20
+    # Tracker input: ACP next contacts + 1 s hand pose/contact trajectory; no object state, object goal or gripper opening.
+    contact_traj: bool = True
+    hand_contact_reward: float = 0.5
+    obj_fade_iters: int = 1500
+    # (pause before grasp, pause before release) in frames: extra plank clips with different contact timing.
+    grasp_dwell_variants: tuple[tuple[int, int], ...] = ((25, 50), (50, 25))
     verify: bool = False
 
 

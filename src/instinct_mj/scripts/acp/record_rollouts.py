@@ -48,6 +48,9 @@ def main() -> None:
     parser.add_argument("--xy-end", type=float, default=0.5, help="success: horizontal pelvis error at the episode end below this [m]")
     parser.add_argument("--z-end", type=float, default=0.1, help="get_up clips: success also needs the pelvis height error at the episode end below this [m] (ACP: vertical error < 0.1 m)")
     parser.add_argument("--clip-regex", default=".*", help="only the clips whose name matches")
+    parser.add_argument("--use-planner", action="store_true", help="feed predicted contacts from the checkpoint's Contact Planner (eta_obs = 1.0) instead of reference contacts")
+    parser.add_argument("--out-name", default=None, help="override output directory basename inside --out-root")
+    parser.add_argument("--nabla-artifact", default=None, help="override agent.nabla_artifact when evaluating Nabla tasks")
     args = parser.parse_args()
     if args.checkpoint is None:
         args.checkpoint = max(glob.glob("logs/instinct_rl/g1_acp_track_final6/*/model_*.pt"), key=lambda p: int(re.search(r"model_(\d+)\.pt", p).group(1)))
@@ -67,9 +70,21 @@ def main() -> None:
     vec = InstinctRlVecEnvWrapper(env, policy_group="policy", critic_group="critic")
     agent = load_instinct_rl_cfg(args.task).to_dict()
     agent.update(compile=False, compile_policy=False, buffer_steps=64, warmup_steps=32)
+    if args.nabla_artifact:
+        agent["nabla_artifact"] = args.nabla_artifact
+    if args.use_planner:
+        ck_peek = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if "planner_state_dict" not in ck_peek:
+            raise ValueError(f"--use-planner requires planner_state_dict in {args.checkpoint}")
+        agent["contact_source"] = "planner"
+        agent["train_planner"] = False
+        agent["planner_perception"] = ck_peek.get("planner_perception", "heightmap")
     runner = load_runner_cls(args.task)(vec, agent, None, device)
     runner.load(args.checkpoint)
     runner.setup_training()
+    if args.use_planner:
+        runner.planner.eval()
+        print(f"[record_rollouts] using Contact Planner ({runner.cfg.get('planner_perception', 'heightmap')}, eta_obs=1.0)", flush=True)
     policy = runner.get_inference_policy(device=device)
     torch.set_grad_enabled(False)
     start = env.curriculum_manager.get_term_cfg("episode_start").func
@@ -92,7 +107,8 @@ def main() -> None:
 
     experiment = os.path.basename(os.path.dirname(os.path.dirname(args.checkpoint))).removeprefix("g1_acp_track_")
     iteration = re.search(r"model_(\d+)\.pt", args.checkpoint).group(1)
-    out = os.path.join(os.path.expanduser(args.out_root), f"{experiment}_{iteration}")
+    default_name = f"{experiment}_{iteration}" + ("_planner" if args.use_planner else "")
+    out = os.path.join(os.path.expanduser(args.out_root), args.out_name or default_name)
     os.makedirs(out, exist_ok=True)
 
     def reset_clip(env_ids: torch.Tensor, clip: int) -> None:
@@ -118,7 +134,8 @@ def main() -> None:
             origin[i] = motion.current_frame()[2][i]
         if len(batch) < N:
             reset_clip(torch.arange(len(batch), N, device=device), batch[0])  # the idle envs run along and are ignored
-        obs, _ = vec.get_observations()
+        obs, extras = vec.get_observations()
+        planner_obs = extras["observations"]["planner"]
         T = args.max_steps + 1
         rec_p, rec_q, rec_j = torch.zeros(N, T, 3, device=device), torch.zeros(N, T, 4, device=device), torch.zeros(N, T, len(joint_names), device=device)
         p, q, j = pose()
@@ -134,8 +151,10 @@ def main() -> None:
         steps = 0
         while steps < args.max_steps and bool(active.any()):
             S0 = reader.state()
-            a = policy(obs)
-            obs, _, _, _ = vec.step(a)
+            obs_in = runner.plan_contacts(obs, planner_obs, 1.0)[0] if args.use_planner else obs
+            a = policy(obs_in)
+            obs, _, _, extras = vec.step(a)
+            planner_obs = extras["observations"]["planner"]
             steps += 1
             S1 = reader.state()
             bad = ~torch.stack([torch.isfinite(x).flatten(1).all(-1) for x in S1]).all(0)
@@ -163,7 +182,8 @@ def main() -> None:
                     fired[first_ids] = torch.stack([tm.get_term(n)[first_ids] for n in term_names] + [bad[first_ids]], -1)
                     active[first_ids] = False
                 reset_clip(ids, batch[0])  # (the finished envs run along, ignored)
-                obs, _ = vec.get_observations()
+                obs, extras = vec.get_observations()
+                planner_obs = extras["observations"]["planner"]
         unfinished = active.clone()
         frames[unfinished] = steps + 1  # not finished within the step limit: counts as a failure
         print(f"batch {first // N + 1} of {-(-len(selected) // N)}: {steps} steps, unfinished {int(unfinished.sum())}", flush=True)

@@ -79,6 +79,19 @@ class ACPReplayBuffer(ReplayBuffer):
         f1 = "depth1_clean" if clean else "depth1_frame"
         return reconstruct_depth1_stack(self, age, env, self.depth_offsets, frame_key=f0, frame1_key=f1)
 
+    def depth_ahead(self, age: torch.Tensor, env: torch.Tensor, stride: int, n: int) -> torch.Tensor:
+        """``(B, n, C, H, W)`` noised stacks that the episode of ``(age, env)`` really saw ``stride, 2 stride, .. n stride`` steps later; past the newest
+        state or the end of the episode the last one of the episode is repeated."""
+        ep = self.data["ep_step"][self._row(age), env].long()
+        ks = stride * torch.arange(n + 1, device=self.device)  # (0: the start itself)
+        ages = age.unsqueeze(1) - ks
+        ok = ages >= 0
+        ok &= self.data["ep_step"][self._row(ages.clamp(min=0)), env.unsqueeze(1)].long() == ep.unsqueeze(1) + ks
+        last = torch.cumprod(ok.long(), 1).sum(1, keepdim=True) - 1
+        ages = age.unsqueeze(1) - torch.minimum(ks, stride * last)
+        d = self.depth_at(ages[:, 1:].flatten(), env.unsqueeze(1).expand(-1, n).flatten())
+        return d.view(len(age), n, *d.shape[1:])
+
     def window_depths(self, age0: torch.Tensor, env: torch.Tensor, k: int, Bz: int, Br: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Reconstruct depth stacks for a batch of k-step WM windows ``(age0, env)``:
         ``depth0`` ``(B, C, H, W)`` at window start, ``depth1`` ``(Bz, k, C, H, W)`` noised targets at each step,

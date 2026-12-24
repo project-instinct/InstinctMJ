@@ -22,8 +22,11 @@ Design:
 
 from __future__ import annotations
 
+import copy
+import gc
 import itertools
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -39,6 +42,7 @@ from .nabla_physics import ACPNablaPhysics, ContactLabelSTE
 from .optim import CapturedUpdate, graph_state
 from .runner import ACPRunner, advance_reference_frame, lambda_return_targets
 from .stage3_runner import ACPStage3Runner
+from .teacher import FrozenTeacher
 
 
 @dataclass(kw_only=True)
@@ -93,6 +97,47 @@ class ACPNablaCfg:
     """Median-relative per-row clip kappa on window action gradients dJ/da (default 3.0)."""
     pods_max_rad: float = 0.15
     """Per-joint physical setpoint trust bound [rad] on PODS action targets (0 = off; default 0.15)."""
+    warm_start_heightmap: str = ""
+    """Depth tracker: ``model_<it>.pt`` of a heightmap tracker (same actor hidden layers) to start the actor and the critic from (ignored when resuming)."""
+    teacher_checkpoint: str = ""
+    """``model_<it>.pt`` of an earlier tracker with the same network: a frozen reference on the clips it tracked to the end (Extreme-RGMT's consolidation, empty = off)."""
+    teacher_rollouts: str = ""
+    """``rollouts.yaml`` of ``record_rollouts`` for that checkpoint (which clips it tracked to the end)."""
+    teacher_weight: float = 0.3
+    """Weight of the squared action distance to the frozen reference in the PODS regression."""
+    s2_anchor_weight: float = 0.0
+    """Stage 3 BPTT: RLHF-style quadratic KL anchor weight in goal return (per second, in rad^2) toward frozen Stage 2 actor."""
+    s2_upper_scale: float = 2.0
+    """Relative anchor weight multiplier on upper-body (waist/arm) joints vs leg joints when s2_anchor_weight > 0."""
+    s2_pods_anchor: float = 0.0
+    """Stage 3 BPTT: proximal quadratic anchor weight in PODS actor regression toward frozen Stage 2 actor mean."""
+    s2_trust_rad: float = 0.0
+    """Stage 3: hard limit [rad] of the PODS targets around the frozen Stage 2 action, per joint (upper body: divided by ``s2_upper_scale``); 0 = off.
+    The actor is regressed onto targets inside this box on the states it visits itself (kickstarting, arXiv 2402.02868), so it cannot walk away from Stage 2."""
+    s3_cpu_replay: bool = False
+    """Stage 3: episode recorder and planner replay in CPU RAM (4.3 MB of depth history per env: 8.9 GB for 2048 envs)."""
+    s3_freeze_pol_norm: bool = False
+    """Stage 3: keep the observation statistics of Stage 2. Otherwise the inputs of the frozen Stage 2 actor drift with the running statistics."""
+    goal_pods_step_scale: float = 1.0
+    """Relative PODS physical step_rms multiplier for goal rollouts vs reference rollouts (< 1.0 keeps Stage 2 dominant)."""
+    s3_goal_record_start_iter: int = 0
+    """Stage 3: iteration before which NO goal episodes enter planner replay (0 = disabled, legacy behavior)."""
+    s3_planner_freeze_iters: int = 0
+    """Stage 3: iterations during which DepthContactPlanner stays frozen (0 = disabled, legacy behavior)."""
+    s3_planner_min_ref_samples: int = 0
+    """Stage 3: minimum reference samples required in replay before planner unfreezes."""
+    s3_planner_lr: float = 0.0
+    """Stage 3: override planner Adam LR if > 0 (e.g. 3e-5)."""
+    s3_planner_anchor_coef: float = 0.0
+    """Stage 3: proximal L2 anchor penalty toward Stage 2 planner weights (0 = off)."""
+    s3_planner_max_goal_frac: float = 0.0
+    """Stage 3: cap on goal-partition fraction per planner minibatch (0 = uncapped proportional)."""
+    s3_planner_goal_max_xy: float = 0.5
+    """Stage 3: max min_xy_ok [m] for admitting a goal episode when clean gating is active."""
+    s3_planner_max_stumble_rate: float = 1.0
+    """Stage 3: max mean stumbling link fraction during approach for admitting a goal episode."""
+    s3_planner_min_speed: float = 0.0
+    """Stage 3: min avg travel speed [m/s] (when init_xy >= 1.0 m) for admitting a goal episode."""
 
 
 def finite_critic_batch(X: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor):
@@ -137,8 +182,16 @@ class ACPNablaMixin:
         else:
             self.opt_pods = None
         super().setup_training()
+        warm = self.cfg.get("warm_start_heightmap", "")
+        if warm and self.resume_path is None:
+            self._warm_start_heightmap(warm)
+        self.teacher = None
+        if self.cfg.get("teacher_checkpoint", ""):
+            if isinstance(self, ACPStage3Runner) or not self.cfg.get("use_pods", True):
+                raise ValueError("teacher_checkpoint needs the PODS update of Stage 1 / 2")
+            self.teacher = FrozenTeacher(self, self.cfg["teacher_checkpoint"], self.cfg["teacher_rollouts"])
         n_freeze = int(self.cfg.get("resume_actor_freeze_iters", 0))
-        self._actor_freeze_until = self.it + n_freeze if (self.resume_path is not None and n_freeze > 0) else -1
+        self._actor_freeze_until = self.it + n_freeze if ((self.resume_path is not None or warm) and n_freeze > 0) else -1
         if self._actor_freeze_until > 0:
             print(f"[resume] actor frozen until it {self._actor_freeze_until}: collection + critic fit only (the buffer restarts with fresh"
                   " post-reset states, the critic's gradient dominates the actor step)", flush=True)
@@ -208,13 +261,44 @@ class ACPNablaMixin:
             )
         self._nabla_diag_prev: dict[str, int] = {}
 
+    def _warm_start_heightmap(self, path: str) -> None:
+        """Depth tracker from the ``model_<it>.pt`` of a heightmap tracker with the same hidden layers: the actor, the statistics of the shared observations, the
+        action std and the critic (privileged, the same in both) are taken over; the height-scan columns are dropped (= the mean scan), the columns of the
+        visual latent start at 0. The iteration, the optimizers and the reset bins start fresh."""
+        if not self.has_depth:
+            raise ValueError("warm_start_heightmap is for the depth tracker")
+        ck = torch.load(path, map_location=self.device, weights_only=True)
+        src, nsrc = ck["model_state_dict"], ck["policy_normalizer_state_dict"]
+        n_nd, w = self.depth_start, src["actor.0.weight"]
+        n_scan = w.shape[1] - n_nd  # policy: 5-step proprioception | height scan | contact targets (27) + goal (3)
+        a = n_nd - 3 * NUM_CONTACT - 3
+        if n_scan != 63:
+            raise ValueError(f"{path}: {w.shape[1]} policy inputs, expected {n_nd} + the 63 of the 9 x 7 scan")
+        keep = torch.cat((torch.arange(a), torch.arange(a + n_scan, w.shape[1]))).to(self.device)
+        with torch.no_grad():
+            actor = self.ac.actor.state_dict()
+            new = {k: src["actor." + k] for k in actor}
+            new["0.weight"] = torch.zeros_like(actor["0.weight"])
+            new["0.weight"][:, :n_nd] = w[:, keep]
+            self.ac.actor.load_state_dict(new)
+            self.ac.std.copy_(src["std"])
+            n = self.pol_norm
+            for k, depth0 in (("_mean", 0.5), ("_var", 0.09), ("_std", 0.3)):
+                buf = getattr(n, k)
+                buf[:, :n_nd] = nsrc[k][:, keep]
+                buf[:, n_nd:] = depth0
+            n.count.copy_(torch.clamp(nsrc["count"], max=5_000_000).to(n.count))  # (still follows the new clips)
+        side = torch.load(self._sidecar(path), map_location=self.device, weights_only=False)
+        self.critic.load_state_dict(side["critic"])
+        print(f"[warm start] actor, critic and normalizer of the heightmap tracker {path} (it {ck['iter']}); latent columns 0", flush=True)
+
     def _extra_log_metrics(self, row: dict[str, float]) -> None:
         """Log per-log-interval NablaEngine solver/overflow/replay diagnostics without per-step GPU syncs."""
-        diag_fn = getattr(self.nabla.torch_ffi, "diagnostics", None)
+        diag_fn = getattr(self.nabla.torch_ffi, "read_diagnostics", None)
         if diag_fn is None:
             return
         try:
-            cur = diag_fn(self.device)
+            cur = diag_fn(self.device, reset=False)
         except Exception:
             return
         keys = (
@@ -250,7 +334,7 @@ class ACPNablaMixin:
     def _bptt_state(self):
         modules = [self.ac, self.critic, self.pol_norm, self.planner, self.term_head,
                    getattr(self, "critic_goal", None), getattr(self, "stumble_head", None),
-                   getattr(self, "depth_enc", None)]
+                   getattr(self, "depth_enc", None), getattr(self, "_s2_actor", None)]
         return dict(graph_state([m for m in modules if m is not None]), static=self.static)
 
     def _run_bptt(self, inputs, mode):
@@ -259,6 +343,8 @@ class ACPNablaMixin:
         if self._policy_mode != (mode, frozen):
             if graph is not None and self._policy_mode is not None:
                 graph.invalidate()
+                gc.collect()
+                torch.cuda.empty_cache()  # the old graph's pool: the engine allocates outside torch and cannot reuse it (CUDA error 2 at the re-capture)
             self._policy_mode = (mode, frozen)
 
         # Actor and critics remain differentiable with respect to their inputs.
@@ -307,20 +393,22 @@ class ACPNablaMixin:
         e_z = mdp.pelvis_height_error(bp, f_flat, origin_rep)
         e_pg = mdp.projected_gravity_error(bR, f_flat)
         e_xy, e_foot = mdp.tracking_errors(bp, f_flat, origin_rep)
-        h_z = float(mdp.tp["base_pos_too_far"]["distance_threshold"])
+        h_z = mdp.pelvis_height_threshold(f_flat)
         h_pg = float(mdp.tp["base_pg_too_far"]["projected_gravity_threshold"])
-        h_xy = float(mdp.tp["base_xy_too_far"]["distance_threshold"])
+        h_xy = float(mdp.tp["base_xy_too_far"]["distance_threshold"]) if "base_xy_too_far" in mdp.tp else None
         h_f = float(mdp.tp["foot_pos_too_far"]["distance_threshold"]) if "foot_pos_too_far" in mdp.tp else None  # (Stage 2 has no foot_pos_too_far)
 
         def _huber_quad(x: torch.Tensor) -> torch.Tensor:
             # Quadratic for x <= 2 (value <= 4), linear continuation for x > 2 so severe errors keep corrective gradient
             return torch.where(x <= 2.0, x * x, 4.0 * x - 4.0)
 
+        hz_margin = (0.4 * h_z).clamp(min=1e-3) if isinstance(h_z, torch.Tensor) else max(0.4 * h_z, 1e-3)
         pen = (
-            _huber_quad(torch.relu(e_z - 0.6 * h_z) / max(0.4 * h_z, 1e-3))
+            _huber_quad(torch.relu(e_z - 0.6 * h_z) / hz_margin)
             + _huber_quad(torch.relu(e_pg - 0.6 * h_pg) / max(0.4 * h_pg, 1e-3))
-            + _huber_quad(torch.relu(e_xy - 0.6 * h_xy) / max(0.4 * h_xy, 1e-3))
         )
+        if h_xy is not None:
+            pen = pen + _huber_quad(torch.relu(e_xy - 0.6 * h_xy) / max(0.4 * h_xy, 1e-3))
         if h_f is not None:
             pen = pen + _huber_quad(torch.relu(e_foot - 0.6 * h_f) / max(0.4 * h_f, 1e-3))
         return -float(self.cfg.get("term_penalty", 0.5)) * mdp.dt * pen
@@ -383,6 +471,12 @@ class ACPNablaMixin:
             pelvis_hist = mdp.pose_history(fk[0][:, PELVIS].view(B, ODO_HIST, 3), fk[1][:, PELVIS].view(B, ODO_HIST, 3, 3))
             odo_delay, odo_drift = s["odo_delay"], s["odo_drift"]
             z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
+            zs, z_stride = [z], HZ
+            depth_stacks = [s["depth"]] if self.has_depth else None
+            if self.has_depth and "depth_ahead" in s:
+                z_stride = int(c["imagine_depth_stride"])
+                zs += list(self.encode_depth(s["depth_ahead"].flatten(0, 1)).detach().view(B, -1, z.shape[-1]).unbind(1))
+                depth_stacks += list(s["depth_ahead"].unbind(1))
 
         ep0 = s["ep_step"].float()
         S0, f0 = S, f
@@ -411,13 +505,14 @@ class ACPNablaMixin:
             choice = None
             goal_noisy = mdp.noisy_goal(goal)
             if use_planner:
-                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None)
+                d_pl = depth_stacks[t // z_stride] if self.planner_is_depth else None
+                ptgt, pvalid, use = self._plan(o_hist, scan, goal_noisy, eta_obs, observation_only=not plan_rew and graph_eta is None, depth=d_pl)
                 Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
                 choice = (use, ptgt)
             obs = self.assemble(o_hist, scan, tgt, valid, goal_noisy, choice)
             x_in = self.normalize_non_depth(obs)
             if self.has_depth:
-                x_in = torch.cat((x_in, z.detach()), -1)
+                x_in = torch.cat((x_in, zs[t // z_stride]), -1)
             a_pi = self.ac.actor(x_in)
             a_exec = a_pi + c["imagine_action_noise"] * torch.randn_like(a_pi) if c["imagine_action_noise"] > 0 else a_pi
             if delta is not None:
@@ -453,7 +548,8 @@ class ACPNablaMixin:
             _, _, _, scan, _, _, goal, _, _, _, pelvis_hist = self.observe(
                 fk, f, phase, origin, gpos, gyaw, gt, pelvis_hist, odo_delay, odo_drift, True
             )
-            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs)
+            d_pl = depth_stacks[-1] if self.planner_is_depth else None
+            ptgt, pvalid, _ = self._plan(o_hist, scan, mdp.noisy_goal(goal), eta_obs, depth=d_pl)
             Ptgt.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
 
         return {
@@ -588,12 +684,21 @@ class ACPNablaMixin:
             n_tot = x_flat.shape[0]
             mb_n = min(int(c.get("pods_batch", 8192)), n_tot)
             gn = torch.zeros((), device=dev)
+            anchor, t_loss = None, torch.zeros((), device=dev)
+            if self.teacher is not None:
+                anchor = finite_pods_rows(*self.teacher.labels(self, s, x_all, w_rows))
+                anchor = anchor if len(anchor[0]) else None
             for _ in range(int(c.get("pods_steps", 8))):
                 idx = torch.randint(0, n_tot, (mb_n,), device=dev)
                 out = self.ac.actor(x_flat.index_select(0, idx))
                 err = (out - y_flat[idx]) * act_scale
                 wb = w_flat[idx]
                 reg_loss = (wb * (err ** 2).mean(-1)).sum() / wb.sum().clamp(min=1.0)
+                if anchor is not None:
+                    xt, yt, wt = anchor
+                    j = torch.randint(0, len(xt), (min(mb_n, len(xt)),), device=dev)
+                    t_loss = (wt[j] * (((self.ac.actor(xt[j]) - yt[j]) * act_scale) ** 2).mean(-1)).sum() / wt[j].sum().clamp(min=1.0)
+                    reg_loss = reg_loss + float(c["teacher_weight"]) * t_loss
                 self.opt_pods.zero_grad(set_to_none=True)
                 reg_loss.backward()
                 gn = nn.utils.clip_grad_norm_(self.ac.actor.parameters(), 1.0)
@@ -603,6 +708,8 @@ class ACPNablaMixin:
                 "pods_clip_frac": torch.tensor(pstats["pods_clip_frac"], device=dev),
                 "pods_eta": torch.tensor(pstats["pods_eta"], device=dev),
             })
+            if self.teacher is not None:
+                term_stats["teacher_rms_rad"] = t_loss.detach().sqrt()
         else:
             gn = self._direct_step(data["actor_grads"])
 
@@ -756,6 +863,131 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
         self.cfg["imagine_action_noise"] = saved_noise
         self.cfg["bptt_stopgrad_terms"] = saved_stopgrad
 
+    def setup_training(self) -> None:
+        super().setup_training()
+        c, dev = self.cfg, self.device
+        # Frozen Stage 2 actor snapshot for RLHF-style quadratic KL anchoring (zero GAN, CUDA-graph safe)
+        self._s2_actor = None
+        self._s2_joint_w = None
+        if any(float(c.get(k, 0.0)) > 0.0 for k in ("s2_anchor_weight", "s2_pods_anchor", "s2_trust_rad")):
+            self._s2_actor = copy.deepcopy(self.ac.actor).to(dev).eval()
+            for p in self._s2_actor.parameters():
+                p.requires_grad_(False)
+            robot_joints = list(self.unwrapped.scene["robot"].joint_names)
+            act_names = [robot_joints[int(i)] for i in self.mdp.act_ids.tolist()]
+            up_scale = float(c.get("s2_upper_scale", 2.0))
+            jw = [1.0 if any(k in n for k in ("hip", "knee", "ankle")) else up_scale for n in act_names]
+            self._s2_joint_w = torch.tensor(jw, dtype=torch.float32, device=dev)
+            if self.resume_path is not None:
+                side = self._sidecar(self.resume_path)
+                if os.path.exists(side):
+                    ck = torch.load(side, map_location=dev, weights_only=False)
+                    if ck.get("s2_actor") is not None:
+                        self._s2_actor.load_state_dict(ck["s2_actor"])
+            print(
+                f"[stage3-nabla] Stage 2 KL anchor active: bptt_w={float(c.get('s2_anchor_weight', 0.0)):.1f}, "
+                f"pods_w={float(c.get('s2_pods_anchor', 0.0)):.2f}, trust={float(c.get('s2_trust_rad', 0.0)):.3f} rad, upper_scale={up_scale:.1f}, "
+                f"goal_step_scale={float(c.get('goal_pods_step_scale', 1.0)):.2f}",
+                flush=True,
+            )
+        if c.get("s3_freeze_pol_norm", False):
+            self.pol_norm.update = lambda _x: None
+        # Optional clean Planner anti-pollution settings (same 5 gates as Stage 3 PPO)
+        if self.recorder is not None and (int(c.get("s3_goal_record_start_iter", 0)) > 0 or float(c.get("s3_planner_max_stumble_rate", 1.0)) < 1.0):
+            self.recorder.stop_work_at_goal = True
+        if self.replay is not None and float(c.get("s3_planner_max_goal_frac", 0.0)) > 0.0:
+            self.replay.max_goal_frac = float(c["s3_planner_max_goal_frac"])
+        if self.planner_trainer is not None:
+            if float(c.get("s3_planner_lr", 0.0)) > 0.0:
+                for pg in self.planner_trainer.opt.param_groups:
+                    pg["lr"] = float(c["s3_planner_lr"])
+            if float(c.get("s3_planner_anchor_coef", 0.0)) > 0.0:
+                self.planner_trainer.set_anchor(float(c["s3_planner_anchor_coef"]))
+                if self.resume_path is not None:
+                    side = self._sidecar(self.resume_path)
+                    if os.path.exists(side):
+                        ck = torch.load(side, map_location=dev, weights_only=False)
+                        if ck.get("planner_anchor") is not None:
+                            self.planner_trainer._anchor_params = [t.to(dev) for t in ck["planner_anchor"]]
+
+    def make_recorder(self, pts_shape, pts_dtype):
+        if not self.cfg.get("s3_cpu_replay", False):
+            return super().make_recorder(pts_shape, pts_dtype)
+        from .stage2 import EpisodeRecorder
+
+        return EpisodeRecorder(self.N, "cpu", points_shape=pts_shape, points_dtype=pts_dtype)
+
+    def make_replay(self):
+        if not self.cfg.get("s3_cpu_replay", False):
+            return super().make_replay()
+        from .stage2 import PartitionedReplay
+
+        c = self.cfg
+        points = dict(points_shape=self.depth_spec.shape, points_dtype=torch.uint8) if self.planner_is_depth else {}
+        return PartitionedReplay(c["planner_replay_capacity"], c["planner_tile_capacity"], "cpu", c["planner_ref_tile_capacity"], **points)
+
+    def recorder_fields(self, progress: torch.Tensor, ctx: dict) -> dict:
+        fields = super().recorder_fields(progress, ctx)
+        if self.recorder is not None and getattr(self.recorder, "stop_work_at_goal", False):
+            from instinct_mj.tasks.acp.mdp import goal as goal_mdp
+
+            fields["stumble_frac"] = goal_mdp.stumbling_links(self.unwrapped).mean(-1) * self.goal_term.flag("stumble").float()
+        return fields
+
+    def record_episodes(self, done_ids: torch.Tensor, stats: dict, failed: torch.Tensor | None = None) -> None:
+        c = self.cfg
+        strict = (
+            int(c.get("s3_goal_record_start_iter", 0)) > 0
+            or float(c.get("s3_planner_max_stumble_rate", 1.0)) < 1.0
+            or float(c.get("s3_planner_min_speed", 0.0)) > 0.0
+        )
+        if not strict:
+            super().record_episodes(done_ids, stats, failed=failed)
+            return
+        from .stage2 import add_episodes
+
+        episodes = self.recorder.finish(
+            done_ids, only_successful=True, failed=failed, any_start=c.get("planner_success_any_start", False)
+        )
+        allow_goal = self.it >= int(c.get("s3_goal_record_start_iter", 0))
+        max_xy = float(c.get("s3_planner_goal_max_xy", 0.35))
+        max_stumble = float(c.get("s3_planner_max_stumble_rate", 0.025))
+        min_speed = float(c.get("s3_planner_min_speed", 0.25))
+        clean_eps = []
+        for ep in episodes:
+            if not ep.is_goal:
+                clean_eps.append(ep)
+                continue
+            if not allow_goal or ep.failed or ep.min_xy_ok > max_xy or ep.proprio.shape[0] < 15:
+                continue
+            if ep.stumble_rate > max_stumble:
+                continue
+            travel_s = max(ep.proprio.shape[0] * self.mdp.dt, 0.2)
+            if ep.init_xy >= 1.0 and (ep.init_xy / travel_s) < min_speed:
+                continue
+            clean_eps.append(ep)
+        added = add_episodes(self.replay, clean_eps)
+        stats["rec_episodes"].append(float(added["ref_episodes"] + added["goal_episodes"]))
+        stats["rec_samples"].append(float(added["samples"]))
+
+    def planner_update(self):
+        c = self.cfg
+        if self.it < int(c.get("s3_planner_freeze_iters", 0)):
+            return None
+        if self.replay is not None and self.replay.ref_size < int(c.get("s3_planner_min_ref_samples", 0)):
+            return None
+        return super().planner_update()
+
+    def save(self, path: str, infos=None) -> None:
+        super().save(path, infos=infos)
+        sidecar = self._sidecar(path)
+        ck = torch.load(sidecar, map_location="cpu", weights_only=False)
+        if getattr(self, "_s2_actor", None) is not None:
+            ck["s2_actor"] = {k: v.cpu() for k, v in self._s2_actor.state_dict().items()}
+        if self.planner_trainer is not None and getattr(self.planner_trainer, "_anchor_params", None) is not None:
+            ck["planner_anchor"] = [t.cpu() for t in self.planner_trainer._anchor_params]
+        torch.save(ck, sidecar)
+
     def _imagine_goal(self, s: dict, h: dict) -> dict:
         """Exact differentiable H-step NablaEngine rollout on Stage 3 procedural goal-reaching arena tiles."""
         c, mdp, kin = self.cfg, self.mdp, self.kin
@@ -780,9 +1012,15 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             no_ref = (torch.zeros(B, NUM_CONTACT, 3, device=self.device), torch.zeros(B, NUM_CONTACT, dtype=torch.bool, device=self.device))
             use_all = torch.ones(B, dtype=torch.bool, device=self.device)
             z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
+            zs, z_stride = [z], HZ
+            depth_stacks = [s["depth"]] if self.has_depth else None
+            if self.has_depth and "depth_ahead" in s:
+                z_stride = int(c["imagine_depth_stride"])
+                zs += list(self.encode_depth(s["depth_ahead"].flatten(0, 1)).detach().view(B, -1, z.shape[-1]).unbind(1))
+                depth_stacks += list(s["depth_ahead"].unbind(1))
 
         Ss, As, Aps, Aps2, Ls, Pw, Pb, Hard, Fks = [], [], [], [], [], [], [], [], []
-        ActorIns, APis = [], []
+        ActorIns, APis, AS2s = [], [], []
         use_pods = bool(c.get("use_pods", True)) and torch.is_grad_enabled()
         delta = torch.zeros((HZ, B, self.mdp.act_ids.numel()), device=self.device, requires_grad=True) if use_pods else None
         cot_clip = float(c.get("cot_clip", 3.0))
@@ -804,7 +1042,8 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             Fks.append(fk)
             scan, goal, pelvis_hist = observe(fk, pelvis_hist, t > 0)
             goal_noisy = mdp.noisy_goal(goal)
-            ptgt, pvalid, _ = self._plan(o_hist, scan, goal_noisy, 1.0)
+            d_pl = depth_stacks[min(t // z_stride, len(depth_stacks) - 1)] if self.planner_is_depth else None
+            ptgt, pvalid, _ = self._plan(o_hist, scan, goal_noisy, 1.0, depth=d_pl)
             Pw.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid))
             Pb.append((ptgt, pvalid))
             if t == HZ:
@@ -813,8 +1052,11 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             obs = self.assemble(o_hist, scan, *no_ref, goal_noisy, (use_all, ptgt))
             x_in = self.normalize_non_depth(obs)
             if self.has_depth:
-                x_in = torch.cat((x_in, z.detach()), -1)
+                x_in = torch.cat((x_in, zs[min(t // z_stride, len(zs) - 1)]), -1)
             a_pi = self.ac.actor(x_in)
+            if self._s2_actor is not None:
+                with torch.no_grad():
+                    AS2s.append(self._s2_actor(x_in))
             a_exec = a_pi + c["imagine_action_noise"] * torch.randn_like(a_pi) if c["imagine_action_noise"] > 0 else a_pi
             if delta is not None:
                 a = clip_rows_to_median(a_exec, cot_clip) + delta[t]  # official order: noise -> cotangent clip -> + d
@@ -832,7 +1074,7 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             "lp_hist": lp_hist, "ep0": s["ep_step"].float(), "xi": xi, "xi_n": xi_n,
             "gpos": gpos, "gyaw": gyaw, "tile": s["tile"],
             "f0": s["f"], "phase": s["phase"], "origin": s["origin"], "contact_prev0": s["contact_prev"],
-            "delta": delta, "ActorIns": ActorIns, "APis": APis,
+            "delta": delta, "ActorIns": ActorIns, "APis": APis, "AS2s": AS2s,
         }
 
     def _fit_critic_weighted(self, critic, opt, X: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -870,6 +1112,20 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             ret_m["J"] = ret_m["J"] + (disc * c_t_m.detach() * tp_m).sum(0)
             ret_m["rews"] = ret_m["rews"] + tp_m.detach()
             ret_m["terms"]["term_pen"] = (tp_m / mdp.dt).detach().mean()
+
+        # RLHF-style quadratic KL anchor in goal BPTT return (convex, differentiable, zero GAN)
+        s2_w = float(c.get("s2_anchor_weight", 0.0))
+        if s2_w > 0.0 and self._s2_actor is not None and im_g["AS2s"]:
+            act_scale = mdp.act_scale_j[mdp.act_ids]
+            a_g_all = torch.stack(im_g["As"])       # (HZ, B_g, 23) differentiable wrt delta!
+            a_s2_all = torch.stack(im_g["AS2s"])    # (HZ, B_g, 23) detached Stage 2 natural-motion anchor
+            diff_rad = (a_g_all - a_s2_all) * act_scale
+            pen_g = -s2_w * mdp.dt * (self._s2_joint_w * diff_rad.square()).mean(-1)  # (HZ, B_g)
+            disc = c["gamma"] ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
+            ret_g["J"] = ret_g["J"] + (disc * c_t_g.detach() * pen_g).sum(0)
+            ret_g["rews"] = ret_g["rews"] + pen_g.detach()
+            ret_g["terms"]["s2_anchor"] = (pen_g / mdp.dt).detach().mean()
+            ret_g["terms"]["s2_rad"] = diff_rad.detach().square().mean().sqrt()
 
         std_m, std_g = self._scale(ret_m["J"], x["rs:prev"][0], x["rs:has"][0]), self._scale(ret_g["J"], x["rs:prev"][1], x["rs:has"][1])
         J_m = ret_m["J"] / std_m
@@ -922,8 +1178,9 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
                     grad_m, a_pi_m, act_scale, pods_clip, step_rms,
                     action_bound=0.0, row_weight=c_t_m.detach(), max_delta_rad=max_rad,
                 )
+                g_step_rms = step_rms * float(c.get("goal_pods_step_scale", 1.0))
                 tgt_g, w_g, pstats_g = pods_compute_targets(
-                    grad_g, a_pi_g, act_scale, pods_clip, step_rms,
+                    grad_g, a_pi_g, act_scale, pods_clip, g_step_rms,
                     action_bound=0.0, row_weight=c_t_g.detach(), max_delta_rad=max_rad,
                 )
                 wm_norm = w_m / w_m.sum().clamp(min=1.0) * (1.0 - float(c["pi_goal_fraction"])) * (HZ * (B_m + B_g))
@@ -938,6 +1195,17 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
                 pods_log["goal/pods_grad_ratio"] = torch.tensor(
                     pstats_g["pods_med_norm"] / max(pstats_m["pods_med_norm"], 1e-12), device=dev
                 )
+            trust = float(c.get("s2_trust_rad", 0.0))
+            if self._s2_actor is not None:
+                with torch.no_grad():
+                    a_s2 = self._s2_actor(x_all)
+                    dev_rad = (torch.cat([p[1] for p in data["pods"][: 1 if warm else 2]], dim=1) - a_s2) * act_scale
+                    pods_log["s2/dev_rms_rad"] = dev_rad.square().mean().sqrt()
+                    if trust > 0.0:
+                        box = trust / (self._s2_joint_w * act_scale)
+                        inside = a_s2 + (tgt - a_s2).clamp(-box, box)
+                        pods_log["s2/clamped_frac"] = (inside != tgt).float().mean()
+                        tgt = inside
             lr_now = float(c.get("pods_lr", 2.5e-4)) * self._pods_cosine(0.1)
             for pg in self.opt_pods.param_groups:
                 pg["lr"] = lr_now
@@ -948,12 +1216,19 @@ class ACPStage3NablaRunner(ACPNablaMixin, ACPStage3Runner):
             n_tot = x_flat.shape[0]
             mb_n = min(int(c.get("pods_batch", 8192)), n_tot)
             gn = torch.zeros((), device=dev)
+            s2_pods_w = float(c.get("s2_pods_anchor", 0.0))
             for _ in range(int(c.get("pods_steps", 8))):
                 idx = torch.randint(0, n_tot, (mb_n,), device=dev)
-                out_a = self.ac.actor(x_flat.index_select(0, idx))
+                xb = x_flat.index_select(0, idx)
+                out_a = self.ac.actor(xb)
                 err = (out_a - y_flat[idx]) * act_scale
                 wb = w_flat[idx]
                 reg_loss = (wb * (err ** 2).mean(-1)).sum() / wb.sum().clamp(min=1.0)
+                if s2_pods_w > 0.0 and self._s2_actor is not None:
+                    with torch.no_grad():
+                        a_s2_b = self._s2_actor(xb)
+                    anc = (self._s2_joint_w * ((out_a - a_s2_b) * act_scale).square()).mean(-1)
+                    reg_loss = reg_loss + s2_pods_w * (wb * anc).sum() / wb.sum().clamp(min=1.0)
                 self.opt_pods.zero_grad(set_to_none=True)
                 reg_loss.backward()
                 gn = nn.utils.clip_grad_norm_(self.ac.actor.parameters(), 1.0)

@@ -60,10 +60,10 @@ from dataclasses import dataclass
 import torch
 
 from .hindsight import HindsightReplay, episode_success_goal, episode_success_reference, label_episode
-from .planner import NUM_BODIES, NUM_POINTS, PROPRIO_DIM, AttentionContactPlanner, GOAL_DIM, planner_loss
+from .planner import NUM_BODIES, NUM_POINTS, PROPRIO_DIM, AttentionContactPlanner, DepthContactPlanner, GOAL_DIM, depth_planner_loss, planner_loss
 
-# Table S5 / S4 constants
-MAX_EPISODE_STEPS = 500
+# Table S5 / S4 constants (760 steps = 15.2 s covers both 12 s climbs and 15 s Stage 3 goal episodes without tail truncation)
+MAX_EPISODE_STEPS = 760
 GOAL_TRUNCATE_DIST = 0.2
 GOAL_QUALITY_MIN_DIST = 0.5
 GOAL_Z_TOL = 0.1
@@ -100,6 +100,8 @@ class Episode:
     """The episode ended by a failure termination (or a non-finite state); known only when the runner passes it to ``finish``."""
     any_start: bool = False
     """Reference success from ANY start phase (see ``episode_success_reference``)."""
+    stumble_rate: float = 0.0
+    """Mean fraction of stumbling links per step during the travel segment (up to ``near_idx`` when tracked)."""
 
     @property
     def success(self) -> bool:
@@ -134,13 +136,25 @@ class EpisodeRecorder:
     Memory per env: ``max_steps * (939 * 2 + 40 * 4)`` bytes with the default float16 ``store_dtype`` of the planner inputs (proprio, goal,
     points), i.e. ~1 MB; the label geometry (forces, positions, pelvis pose) stays float32."""
 
-    def __init__(self, num_envs: int, device: str = "cpu", max_steps: int = MAX_EPISODE_STEPS, store_dtype: torch.dtype = torch.float16):
+    def __init__(
+        self,
+        num_envs: int,
+        device: str = "cpu",
+        max_steps: int = MAX_EPISODE_STEPS,
+        store_dtype: torch.dtype = torch.float16,
+        points_shape: tuple[int, ...] = (NUM_POINTS, 3),
+        points_dtype: torch.dtype | None = None,
+        stop_work_at_goal: bool = False,
+    ):
         self.N, self.T, self.device = num_envs, max_steps, device
+        self.points_shape = tuple(points_shape)
+        self.stop_work_at_goal = bool(stop_work_at_goal)
         f32 = dict(dtype=torch.float32, device=device)
         sd = dict(dtype=store_dtype, device=device)
+        pd = dict(dtype=store_dtype if points_dtype is None else points_dtype, device=device)
         self.proprio = torch.zeros(num_envs, max_steps, PROPRIO_DIM, **sd)
         self.goal = torch.zeros(num_envs, max_steps, GOAL_DIM, **sd)
-        self.points = torch.zeros(num_envs, max_steps, NUM_POINTS, 3, **sd)
+        self.points = torch.zeros(num_envs, max_steps, *self.points_shape, **pd)
         self.force = torch.zeros(num_envs, max_steps, NUM_BODIES, **f32)
         self.body_pos = torch.zeros(num_envs, max_steps, NUM_BODIES, 3, **f32)
         self.pelvis = torch.zeros(num_envs, max_steps, 3, **f32)
@@ -155,6 +169,8 @@ class EpisodeRecorder:
         self.near_idx = torch.full((num_envs,), -1, dtype=torch.long, device=device)
         self.init_xy = torch.zeros(num_envs, **f32)
         self.work = torch.zeros(num_envs, **f32)
+        self.stumble_sum = torch.zeros(num_envs, **f32)
+        self.stumble_steps = torch.zeros(num_envs, **f32)
 
     @torch.no_grad()
     def step(
@@ -173,6 +189,7 @@ class EpisodeRecorder:
         work_power: torch.Tensor | None = None,
         terrain_type: torch.Tensor | None = None,
         tile: torch.Tensor | None = None,
+        stumble_frac: torch.Tensor | None = None,
     ) -> None:
         """Append one control step for all envs. Planner inputs are those of the observation the action was computed from; forces,
         positions, progress (``phase`` for reference envs, ``goal_xy`` / ``goal_dz`` for goal envs) are measured after the step."""
@@ -193,25 +210,34 @@ class EpisodeRecorder:
         self.min_xy_ok = torch.where(first, torch.full_like(goal_xy, float("inf")), self.min_xy_ok)
         self.min_xy_ok = torch.where(ok, torch.minimum(self.min_xy_ok, goal_xy), self.min_xy_ok)
         self.near_idx = torch.where(first, torch.full_like(c, -1), self.near_idx)
+        not_arrived = self.near_idx < 0
         self.near_idx = torch.where(
-            is_goal & (self.near_idx < 0) & (goal_xy <= GOAL_TRUNCATE_DIST) & (goal_dz.abs() <= GOAL_Z_TOL),
+            is_goal & not_arrived & (goal_xy <= GOAL_TRUNCATE_DIST) & (goal_dz.abs() <= GOAL_Z_TOL),
             c,
             self.near_idx,
         )
         self.work = torch.where(first, torch.zeros_like(self.work), self.work)
         if work_power is not None:
-            self.work = self.work + torch.where(is_goal, work_power.to(self.device, torch.float32), torch.zeros_like(self.work))
+            work_active = is_goal & (not_arrived if self.stop_work_at_goal else torch.ones_like(is_goal))
+            self.work = self.work + torch.where(work_active, work_power.to(self.device, torch.float32), torch.zeros_like(self.work))
+        self.stumble_sum = torch.where(first, torch.zeros_like(self.stumble_sum), self.stumble_sum)
+        self.stumble_steps = torch.where(first, torch.zeros_like(self.stumble_steps), self.stumble_steps)
+        if stumble_frac is not None:
+            st_active = is_goal & not_arrived
+            self.stumble_sum = self.stumble_sum + torch.where(st_active, stumble_frac.to(self.device, torch.float32), torch.zeros_like(self.stumble_sum))
+            self.stumble_steps = self.stumble_steps + st_active.float()
         # stored segment: the first T steps
         rows = (c < self.T).nonzero(as_tuple=False).squeeze(-1)
         if len(rows) > 0:
             t = c[rows]
-            self.proprio[rows, t] = proprio[rows].to(self.proprio.dtype)
-            self.goal[rows, t] = goal[rows].to(self.goal.dtype)
-            self.points[rows, t] = points.reshape(N, NUM_POINTS, 3)[rows].to(self.points.dtype)
-            self.force[rows, t] = contact_force_z[rows].to(torch.float32)
-            self.body_pos[rows, t] = body_pos_w[rows].to(torch.float32)
-            self.pelvis[rows, t] = pelvis_pos_w[rows].to(torch.float32)
-            self.yaw[rows, t] = pelvis_yaw[rows].to(torch.float32)
+            r_src = rows.to(proprio.device) if proprio.device != rows.device else rows
+            self.proprio[rows, t] = proprio[r_src].to(self.device, self.proprio.dtype)
+            self.goal[rows, t] = goal[r_src].to(self.device, self.goal.dtype)
+            self.points[rows, t] = points.reshape(N, *self.points_shape)[r_src].to(self.device, self.points.dtype)
+            self.force[rows, t] = contact_force_z[r_src].to(self.device, torch.float32)
+            self.body_pos[rows, t] = body_pos_w[r_src].to(self.device, torch.float32)
+            self.pelvis[rows, t] = pelvis_pos_w[r_src].to(self.device, torch.float32)
+            self.yaw[rows, t] = pelvis_yaw[r_src].to(self.device, torch.float32)
         self.count = c + 1
 
     @torch.no_grad()
@@ -224,10 +250,11 @@ class EpisodeRecorder:
         eps: list[Episode] = []
         if len(env_ids) == 0:
             return eps
+        st_rate = self.stumble_sum[env_ids] / self.stumble_steps[env_ids].clamp(min=1.0)
         scal = torch.stack([self.is_goal[env_ids].float(), self.start_phase[env_ids], self.max_phase[env_ids], self.min_xy_ok[env_ids],
                             self.near_idx[env_ids].float(), self.init_xy[env_ids], self.work[env_ids], self.terrain_type[env_ids].float(),
-                            self.tile[env_ids].float(), self.count[env_ids].float()], dim=1).cpu().tolist()  # fmt: skip
-        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n), fl in zip(env_ids.tolist(), scal, failed_l):
+                            self.tile[env_ids].float(), self.count[env_ids].float(), st_rate], dim=1).cpu().tolist()  # fmt: skip
+        for e, (g, sp, mp, mx, ni, ix, w, tt, ti, n, sr), fl in zip(env_ids.tolist(), scal, failed_l):
             L = min(int(n), self.T)
             if L == 0:
                 continue
@@ -235,7 +262,7 @@ class EpisodeRecorder:
                 proprio=self.proprio[e, :L], goal=self.goal[e, :L], points=self.points[e, :L], contact_force_z=self.force[e, :L],
                 body_pos_w=self.body_pos[e, :L], pelvis_pos_w=self.pelvis[e, :L], pelvis_yaw=self.yaw[e, :L], is_goal=bool(g),
                 start_phase=sp, end_phase=mp, min_xy_ok=mx, near_idx=int(ni), init_xy=ix, work=w, terrain_type=int(tt), tile=int(ti),
-                num_steps=int(n), failed=bool(fl), any_start=any_start and failed is not None,
+                num_steps=int(n), failed=bool(fl), any_start=any_start and failed is not None, stumble_rate=float(sr),
             )  # fmt: skip
             if only_successful and not ep.success:
                 continue
@@ -260,7 +287,8 @@ def label_episode_samples(ep: Episode, **label_kwargs) -> dict[str, torch.Tensor
     label is unknown, not negative (the body would touch down after the recording ends); kept, it taught the planner to predict no contact
     at the end of every episode, more so with the short any-start episodes. Goal episodes end at the goal on purpose and keep all steps."""
     target_pos, target_flag, known = label_episode(ep.contact_force_z, ep.body_pos_w, ep.pelvis_pos_w, ep.pelvis_yaw, return_known=True, **label_kwargs)
-    batch = dict(proprio=ep.proprio.float(), goal=ep.goal.float(), points=ep.points.float(), target_pos=target_pos, target_flag=target_flag)
+    pts = ep.points if ep.points.dtype == torch.uint8 else ep.points.float()
+    batch = dict(proprio=ep.proprio.float(), goal=ep.goal.float(), points=pts, target_pos=target_pos, target_flag=target_flag)
     if ep.is_goal:
         return batch
     keep = known.all(-1)
@@ -328,11 +356,22 @@ class PartitionedReplay:
     then the tile of that type, then the stored timestep of the tile. ``add`` is the reference-partition alias that makes it a drop-in for
     :class:`HindsightReplay`."""
 
-    def __init__(self, ref_capacity: int, tile_capacity: int, device: str = "cpu", ref_tile_capacity: int | None = None):
+    def __init__(
+        self,
+        ref_capacity: int,
+        tile_capacity: int,
+        device: str = "cpu",
+        ref_tile_capacity: int | None = None,
+        points_shape: tuple[int, ...] = (NUM_POINTS, 3),
+        points_dtype: torch.dtype = torch.float32,
+        max_goal_frac: float | None = None,
+    ):
         self.device, self.tile_capacity = device, tile_capacity
         self.ref_tile_capacity = ref_capacity if ref_tile_capacity is None else ref_tile_capacity
         self.ref_capacity = ref_capacity
-        self.ref = HindsightReplay(0, device)  # the plain ring is allocated when the first sample without identity arrives
+        self.points_shape, self.points_dtype = tuple(points_shape), points_dtype
+        self.max_goal_frac = max_goal_frac
+        self.ref = HindsightReplay(0, device, points_shape=self.points_shape, points_dtype=self.points_dtype)  # allocated when first sample without identity arrives
         self.ref_tiles: dict[int, dict[int, HindsightReplay]] = {}
         self.tiles: dict[int, dict[int, _Tile]] = {}
 
@@ -356,12 +395,12 @@ class PartitionedReplay:
     def add_reference(self, batch: dict[str, torch.Tensor], terrain_type: int | None = None, tile: int | None = None) -> None:
         if terrain_type is None:
             if self.ref.capacity == 0:
-                self.ref = HindsightReplay(self.ref_capacity, self.device)
+                self.ref = HindsightReplay(self.ref_capacity, self.device, points_shape=self.points_shape, points_dtype=self.points_dtype)
             self.ref.add(batch)
             return
         rings = self.ref_tiles.setdefault(terrain_type, {})
         if tile not in rings:  # (not ``setdefault(tile, HindsightReplay(...))``: that would allocate a full ring on every call)
-            rings[tile] = HindsightReplay(self.ref_tile_capacity, self.device)
+            rings[tile] = HindsightReplay(self.ref_tile_capacity, self.device, points_shape=self.points_shape, points_dtype=self.points_dtype)
         rings[tile].add(batch)
 
     add = add_reference
@@ -373,7 +412,7 @@ class PartitionedReplay:
         if n == 0:
             return False
         keys = HindsightReplay.shapes
-        batch = {k: batch[k][-self.tile_capacity:].to(self.device, torch.bool if k == "target_flag" else torch.float32) for k in keys}
+        batch = {k: batch[k][-self.tile_capacity:].to(self.device, torch.bool if k == "target_flag" else (self.points_dtype if k == "points" else torch.float32)) for k in keys}
         t = self.tiles.setdefault(terrain_type, {}).setdefault(tile, _Tile())
         t.append(batch, quality)
         new = len(t.sizes) - 1
@@ -388,7 +427,10 @@ class PartitionedReplay:
         n_ref, n_goal = self.ref_size, self.goal_size
         if n_ref + n_goal == 0:
             raise ValueError("cannot sample from an empty replay")
-        n_g = int((torch.rand(n) < n_goal / (n_ref + n_goal)).sum())
+        p_goal = n_goal / (n_ref + n_goal)
+        if self.max_goal_frac is not None and n_ref > 0:
+            p_goal = min(p_goal, float(self.max_goal_frac))
+        n_g = int((torch.rand(n) < p_goal).sum())
         parts = []
         if n - n_g > 0:
             parts.append(self._sample_reference(n - n_g))
@@ -463,6 +505,21 @@ class PlannerTrainer:
         )
         self.updates_per_iter, self.batch_size, self.sub_batches, self.min_entries = updates_per_iter, batch_size, sub_batches, min_entries
         self.num_updates = 0
+        self.anchor_coef = 0.0
+        self._anchor_params: list[torch.Tensor] | None = None
+
+    def set_anchor(self, coef: float) -> None:
+        """Snapshot the current planner parameters as a proximal L2 anchor (prevents Stage 3 drift from Stage 2)."""
+        self.anchor_coef = float(coef)
+        self._anchor_params = [p.detach().clone() for p in self.planner.parameters()] if self.anchor_coef > 0.0 else None
+
+    @torch.no_grad()
+    def anchor_rms_drift(self) -> float:
+        if not self._anchor_params:
+            return 0.0
+        sq = sum((p - p0).square().sum() for p, p0 in zip(self.planner.parameters(), self._anchor_params))
+        n = sum(p.numel() for p in self._anchor_params)
+        return float(torch.sqrt(sq / max(n, 1)))
 
     def update(self, replay: HindsightReplay | PartitionedReplay) -> dict[str, float] | None:
         """One planner iteration: ``updates_per_iter`` optimizer steps, each on ``batch_size`` samples accumulated over ``sub_batches``.
@@ -476,10 +533,12 @@ class PlannerTrainer:
             self.opt.zero_grad(set_to_none=True)
             proprio_all = batch["proprio"].to(self.device, torch.float32, non_blocking=self.is_cuda)
             goal_all = batch["goal"].to(self.device, torch.float32, non_blocking=self.is_cuda)
-            points_all = batch["points"].to(self.device, torch.float32, non_blocking=self.is_cuda)
+            pts_raw = batch["points"]
+            points_all = (pts_raw.to(self.device, torch.float32, non_blocking=self.is_cuda) / 255.0) if pts_raw.dtype == torch.uint8 else pts_raw.to(self.device, torch.float32, non_blocking=self.is_cuda)
             tpos_all = batch["target_pos"].to(self.device, torch.float32, non_blocking=self.is_cuda)
             tflag_all = batch["target_flag"].to(self.device, non_blocking=self.is_cuda)
             valid_batch = tflag_all.sum()  # Eq. 2 normalizes by the valid targets of the whole batch
+            loss_fn = depth_planner_loss if isinstance(self.planner, DepthContactPlanner) else planner_loss
             for sub in range(self.sub_batches):
                 if self.sub_batches == 1:
                     proprio, goal, points, tpos, tflag = proprio_all, goal_all, points_all, tpos_all, tflag_all
@@ -488,12 +547,15 @@ class PlannerTrainer:
                     proprio, goal, points, tpos, tflag = proprio_all[sl], goal_all[sl], points_all[sl], tpos_all[sl], tflag_all[sl]
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self.planner(proprio, goal, points)
-                loss, parts = planner_loss(
+                loss, parts = loss_fn(
                     out, points, tpos, tflag, affordance_norm=valid_batch, occupancy_weight=1.0 / self.sub_batches
                 )  # the sub-batch losses sum to the loss of the whole batch; loss stays in fp32
                 loss.backward()
                 for k, v in parts.items():
                     acc[k] = acc.get(k, 0.0) + (v if k == "affordance" else v / self.sub_batches)  # affordance: already a share of the batch
+            if self._anchor_params is not None and self.anchor_coef > 0.0:
+                anchor_loss = self.anchor_coef * sum((p - p0).square().sum() for p, p0 in zip(self.planner.parameters(), self._anchor_params))
+                anchor_loss.backward()
             self.opt.step()
             self.num_updates += 1
         return {k: float(v) / self.updates_per_iter for k, v in acc.items()}

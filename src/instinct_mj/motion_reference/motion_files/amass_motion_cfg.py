@@ -56,11 +56,12 @@ class AmassMotionCfg(MotionBufferCfg):
     For example, `soma.csv` files use this value directly.
     """
 
-    velocity_estimation_method: Literal["frontward", "backward", "frontbackward", None] = "frontward"
+    velocity_estimation_method: Literal["frontward", "backward", "frontbackward", "central", None] = "frontward"
     """ The method to estimate the velocity of the motion data.
     - "frontward": use the frontward difference to estimate the velocity.
     - "backward": use the backward difference to estimate the velocity.
     - "frontbackward": use both frontward and backward difference to estimate the velocity.
+    - "central": "frontbackward" with one-sided differences at the first / last frame.
     """
 
     retargetting_func: Callable[..., tuple[torch.Tensor, torch.Tensor]] | type | None = None

@@ -251,6 +251,11 @@ def _classify_loaded_checkpoint(path: str, target_stage: int) -> tuple[bool, int
     return False, ckpt_stage
 
 
+def _has_contact_traj(path: str) -> bool:
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    return "obj_gate" in ck["ac"]
+
+
 class _BaseArxNablaRunner:
     """Shared ``train.py`` runner boilerplate for ARX Nabla ACP runners."""
 
@@ -302,8 +307,13 @@ class ACPNablaArxRunner(_BaseArxNablaRunner):
             if self.log_dir
             else f"logs/instinct_rl/{c.get('experiment_name', 'g1AcpArxDualCamV1')}"
         )
+        contact_traj = bool(c.get("contact_traj", False)) and not is_s2
         same_stage = bool(self._load_path and self._is_same_stage_resume)
-        cross_stage = bool(self._load_path and not self._is_same_stage_resume)
+        if self._load_path and _has_contact_traj(self._load_path) != contact_traj:
+            if not contact_traj:
+                raise ValueError(f"{self._load_path} is a contact-trajectory tracker; this run uses object inputs.")
+            same_stage = False  # new inputs: fresh optimizers and iteration count, weights copied
+        cross_stage = bool(self._load_path and not same_stage)
         return DualCamConfig(
             dataset=str(self.env_cfg.dataset),
             run_name=str(c.get("run_name", "arx_nabla_s2" if is_s2 else "arx_nabla_s1")),
@@ -371,6 +381,10 @@ class ACPNablaArxRunner(_BaseArxNablaRunner):
             return_keep=float(c.get("return_keep", 0.1)),
             bridge_clip_weight=float(c.get("bridge_clip_weight", 1.0)),
             clip_start_prob=float(c.get("clip_start_prob", 0.0)),
+            contact_traj=contact_traj,
+            hand_contact_reward=float(c.get("hand_contact_reward", 0.0)) if contact_traj else 0.0,
+            obj_fade_iters=int(c.get("obj_fade_iters", 1500)),
+            grasp_dwell_variants=tuple(c.get("grasp_dwell_variants", ())) if contact_traj else (),
             eval_interval=int(c.get("eval_interval", 500)),
             save_interval=int(c.get("save_interval", 500)),
             log_interval=int(c.get("log_interval", 25)),

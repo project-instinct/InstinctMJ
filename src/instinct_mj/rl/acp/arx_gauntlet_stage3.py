@@ -637,6 +637,7 @@ class Course:
         RyT = yaw_mat(quat_to_mat(q[:, 3:7])).transpose(-1, -2)
         token = self.object_goal(q, v, idx, on_rack, locked=locked, odom_pos=odom_pos, odom_yaw=odom_yaw)
         lock = locked.gather(1, idx[:, None]).squeeze(1)
+        gap_seated = (scene.course_stage(q[:, 0], self.hinges) == 1) & scene.bridge_ready(q[:, self.plank])
         vec, ds, critic, pack = assemble_stage3_free_obs(
             self.helper,
             self.cam,
@@ -665,6 +666,7 @@ class Course:
             odom_pos=odom_pos,
             odom_yaw=odom_yaw,
             goal_noise=goal_noise,
+            mask_arm_contacts=gap_seated.detach(),
         )
         # Reuse the last nine privileged critic features for the current object.
         # Both cameras see the entire course, including cleared doors.

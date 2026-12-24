@@ -65,6 +65,9 @@ class AcpStage3GoalCommandCfg(AcpGoalCommandCfg):
     lying_height: float = 0.3
     """ACP-unspecified: pelvis height above the surface at which the get-up envs are dropped lying on their back / front."""
 
+    terrain_weights: dict[str, int] | None = None
+    """Optional integer slot counts per terrain name to focus goal envs on hard terrains (default None: uniform 1 slot per terrain)."""
+
     def build(self, env: ManagerBasedRlEnv) -> AcpStage3GoalCommand:
         return AcpStage3GoalCommand(self, env)
 
@@ -88,8 +91,16 @@ class AcpStage3GoalCommand(AcpGoalCommand):
         # goal envs evenly spread over the ids (the world-model hold-out envs are the last ones and contain both types)
         self.is_goal = torch.floor((idx + 1) * cfg.goal_env_fraction) > torch.floor(idx * cfg.goal_env_fraction)
         rank = torch.cumsum(self.is_goal.long(), 0) - 1
-        self.terrain_type = torch.where(self.is_goal, rank % self.arena.num_types, torch.zeros_like(rank))
-        """Terrain type of every goal env (balanced over the types, constant)."""
+        if cfg.terrain_weights:
+            slots: list[int] = []
+            for t_idx, name in enumerate(self.arena.types):
+                slots.extend([t_idx] * max(1, int(cfg.terrain_weights.get(name, 1))))
+            slot_tbl = torch.tensor(slots, dtype=torch.long, device=self.device)
+            assigned = slot_tbl[rank.clamp(min=0) % len(slots)]
+        else:
+            assigned = rank % self.arena.num_types
+        self.terrain_type = torch.where(self.is_goal, assigned, torch.zeros_like(rank))
+        """Terrain type of every goal env (constant)."""
         self.level = torch.zeros(n, dtype=torch.long, device=self.device)
         """Curriculum level (0 .. 9) of every goal env."""
         self.success_ema = torch.zeros(n, device=self.device)
@@ -299,19 +310,36 @@ def move2goal(
     z_tolerance: float = 0.2,
     stair_speed_cap: float = 0.8,
     speed_cap: float = 2.0,
+    speed_bonus: float = 0.0,
+    target_speed: float = 2.2,
+    nonfoot_target_speed: float = 0.8,
+    climb_z_bonus: bool = True,
 ) -> torch.Tensor:
-    """(1 - g_xy) g_v + g_xy g_z with g_xy = 1[d_g < 0.5], g_v = 1[v_->g > 0.1] 1[|v_b,xy| <= v_max] (0.8 m/s on the stair terrains, 2.0 m/s
-    elsewhere), g_z = 1[v_z sign(dz) > 0.1 or |dz| < 0.2] on the get-up terrains and 1 elsewhere."""
+    """(1 - g_xy) g_move + g_xy g_z with g_xy = 1[d_g < 0.5], g_v = 1[v_->g > 0.1] 1[|v_b,xy| <= v_max],
+    and optional progressive speed scaling g_move = g_v * ((1 - speed_bonus) + speed_bonus * clamp(v_->g / v_tgt, 0, 1))
+    when ``speed_bonus > 0`` (encourages running speed instead of 0.2 m/s shuffling while keeping the reward bounded in [0, 1])."""
     term = _goal_term(env, command_name)
     dist, direction, dz, _ = term.goal_geometry()
     v = term.base_lin_vel_w
     v_xy = v[:, :2]
     cap = term.tables.v_max[term.tile_id]
+    toward = (v_xy * direction).sum(-1)
     g_xy = dist < radius
-    g_v = ((v_xy * direction).sum(-1) > min_speed) & (v_xy.norm(dim=-1) <= cap)
+    in_cap = v_xy.norm(dim=-1) <= cap
+    g_v = ((toward > min_speed) & in_cap).float()
+    if speed_bonus > 0.0:
+        v_tgt = torch.minimum(cap, torch.where(term.flag("foot"), torch.full_like(cap, target_speed), torch.full_like(cap, nonfoot_target_speed)))
+        g_v = g_v * ((1.0 - speed_bonus) + speed_bonus * (toward / v_tgt.clamp(min=1e-3)).clamp(0.0, 1.0))
+    # On non-foot elevated climbs (dz > z_tolerance), pausing horizontally at the box face to climb straight UP
+    # (v_z > z_speed within the horizontal speed cap) also progresses toward the goal; scale by (1 - speed_bonus)
+    # so forward approach toward the box stays strictly preferred over jumping in place away from it.
+    # Not in the paper, and hopping anywhere below the goal collects it too: ``climb_z_bonus=False`` turns it off (Arena tasks).
+    can_climb_z = (~term.flag("foot")) & (~term.flag("getup")) & (dz > z_tolerance)
+    g_climb_z = (can_climb_z & (v[:, 2] > z_speed) & in_cap).float() * (1.0 - speed_bonus)
+    g_move = torch.maximum(g_v, g_climb_z) if climb_z_bonus else g_v
     needs_z = term.flag("getup") | (term.is_goal & ~term.flag("foot"))
-    g_z = torch.where(needs_z, (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy))
-    return (torch.where(g_xy, g_z, g_v) & term.is_goal).float()
+    g_z = torch.where(needs_z, (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy)).float()
+    return torch.where(g_xy, g_z, g_move) * term.is_goal.float()
 
 
 def standatgoal(
@@ -324,8 +352,8 @@ def standatgoal(
     heading_tolerance: float = 0.5,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """g_xy g_h g_psi exp(-(d_foot + d_tilt + d_q) / 3): d_foot = fraction of the feet without measured contact, d_tilt = 1 - (g_z^base)^2
-    (vertical component of the projected gravity of the pelvis), d_q = mean |q_j - q_0,j| over the 23 controlled joints."""
+    """g_xy g_h g_psi exp(-(d_foot + d_tilt + d_q) / 3): d_foot = fraction of the feet without measured contact, d_tilt = (1 + g_z^base) / 2
+    (vertical component of the projected gravity of the pelvis; the paper's 1 - (g_z^base)^2 is also 0 upside down), d_q = mean |q_j - q_0,j| over the 23 controlled joints."""
     term = _goal_term(env, command_name)
     robot = term.robot
     dist, _, dz, dpsi = term.goal_geometry()
@@ -458,11 +486,16 @@ def goal_fall(
     fall_margin: float = 0.25,
     tilt_threshold: float = 0.8,
     clearance_threshold: float = 0.3,
+    nonfoot_tilt_threshold: float = 0.0,  # deprecated no-op kept only for backwards signature compatibility
+    nonfoot_min_height: float | None = None,
+    nonfoot_min_up: float = -1.0,
     scan_sensor: str = "critic_height_scanner",
 ) -> torch.Tensor:
     """ACP-unspecified fall of a goal env: the pelvis is below the lowest walkable surface of the tile (``fall_margin``), or, on the foot
     terrains, its projected gravity is further than ``tilt_threshold`` from upright (as ``base_pg_too_far``) or it is lower than
-    ``clearance_threshold`` above the surface under it."""
+    ``clearance_threshold`` above the surface under it. Non-foot terrains (climbs, vaults, drops, beams; not the get-up tiles): the pelvis lower than
+    ``nonfoot_min_height`` above the lowest ground of the tile (not above the obstacle under it: sliding over a hurdle or an edge is no fall) or its up axis below ``nonfoot_min_up`` (1 upright, 0 horizontal); the defaults switch this off.
+    The paper gives no thresholds. ``ACPStage3MDP.goal_termination`` mirrors this term with the same parameters."""
     from .observations import SCAN_NUM_X, SCAN_NUM_Y, _scan_height
 
     term = _goal_term(env, command_name)
@@ -472,4 +505,8 @@ def goal_fall(
     tilt = (pg - torch.tensor([0.0, 0.0, -1.0], device=pg.device)).norm(dim=-1) > tilt_threshold
     clearance = _scan_height(env, scan_sensor, 0.0)[:, SCAN_NUM_Y // 2, SCAN_NUM_X // 2]  # pelvis z - surface under the pelvis
     low = clearance < clearance_threshold
-    return term.is_goal & (below | (term.flag("foot") & (tilt | low)))
+    nonfoot = ~term.flag("foot") & ~term.flag("getup")
+    collapsed = -pg[:, 2] < nonfoot_min_up
+    if nonfoot_min_height is not None:
+        collapsed |= z < term.tables.z_low[term.tile_id] + term.tables.origin[term.tile_id][:, 2] + nonfoot_min_height
+    return term.is_goal & (below | (term.flag("foot") & (tilt | low)) | (nonfoot & collapsed))

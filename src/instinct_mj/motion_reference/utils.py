@@ -446,16 +446,17 @@ def pose_interpolate_bilinear(
 def estimate_velocity(
     positions: torch.Tensor,  # (batch_size, num_frames, data_dim)
     dt: float,
-    estimation_type: Literal["frontward", "backward", "frontbackward"] = "frontbackward",
+    estimation_type: Literal["frontward", "backward", "frontbackward", "central"] = "frontbackward",
 ):
     """Estimate the linear / joint velocity of the robot by using the position difference between two frames.
     Args:
         positions: the position data to be estimated, shape (batch_size, num_frames, data_dim)
         dt: the time interval between two frames
-        estimation_type: the type of estimation, can be "frontward", "backward" or "frontbackward"
+        estimation_type: the type of estimation, can be "frontward", "backward", "frontbackward" or "central"
             - "frontward": estimate the velocity by using the position difference between the current frame and the next frame
             - "backward": estimate the velocity by using the position difference between the current frame and the previous frame
             - "frontbackward": estimate the velocity by using the position difference between the next frame and the previous frame
+            - "central": "frontbackward" with one-sided differences at the first / last frame ("frontbackward" gives half the true value there)
     Returns:
         velocity: the estimated velocity, shape (batch_size, num_frames, data_dim)
     """
@@ -470,12 +471,14 @@ def estimate_velocity(
         prev_frame[:, 0] = positions[:, 0]
         next_frame = positions
         velocity = (next_frame - prev_frame) / dt
-    elif estimation_type == "frontbackward":
+    elif estimation_type in ("frontbackward", "central"):
         prev_frame = torch.roll(positions, 1, dims=1)
         prev_frame[:, 0] = positions[:, 0]
         next_frame = torch.roll(positions, -1, dims=1)
         next_frame[:, -1] = positions[:, -1]
         velocity = (next_frame - prev_frame) / (2 * dt)
+        if estimation_type == "central":  # the edge differences span one dt only
+            velocity[:, [0, -1]] *= 2
     else:
         raise ValueError(f"Unknown estimation type: {estimation_type}.")
 
@@ -485,16 +488,17 @@ def estimate_velocity(
 def estimate_angular_velocity(
     quaternions: torch.Tensor,  # (batch_size, num_frames, 4)
     dt: float,
-    estimation_type: Literal["frontward", "backward", "frontbackward"] = "frontbackward",
+    estimation_type: Literal["frontward", "backward", "frontbackward", "central"] = "frontbackward",
 ):
     """Estimate the angular velocity of the robot by using the quaternion difference between two frames.
     Args:
         quaternions: the quaternion data to be estimated, shape (batch_size, num_frames, 4)
         dt: the time interval between two frames
-        estimation_type: the type of estimation, can be "frontward", "backward" or "frontbackward"
+        estimation_type: the type of estimation, can be "frontward", "backward", "frontbackward" or "central"
             - "frontward": estimate the angular velocity by using the quaternion difference between the current frame and the next frame
             - "backward": estimate the angular velocity by using the quaternion difference between the current frame and the previous frame
             - "frontbackward": estimate the angular velocity by using the quaternion difference between the next frame and the previous frame
+            - "central": "frontbackward" with one-sided differences at the first / last frame ("frontbackward" gives half the true value there)
     Returns:
         angular_velocity: the estimated angular velocity, shape (batch_size, num_frames, 3)
     """
@@ -518,7 +522,7 @@ def estimate_angular_velocity(
             next_frame.reshape(-1, 4),
             dt,
         ).reshape(-1, quaternions.shape[1], 3)
-    elif estimation_type == "frontbackward":
+    elif estimation_type in ("frontbackward", "central"):
         prev_frame = torch.roll(quaternions, 1, dims=1)
         prev_frame[:, 0] = quaternions[:, 0]
         next_frame = torch.roll(quaternions, -1, dims=1)
@@ -528,6 +532,8 @@ def estimate_angular_velocity(
             next_frame.reshape(-1, 4),
             2 * dt,
         ).reshape(-1, quaternions.shape[1], 3)
+        if estimation_type == "central":  # the edge differences span one dt only
+            angular_velocity[:, [0, -1]] *= 2
     else:
         raise ValueError(f"Unknown estimation type: {estimation_type}.")
 

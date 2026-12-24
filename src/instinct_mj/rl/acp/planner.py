@@ -6,6 +6,8 @@ distribution alpha_{b,i} over the height-scan points and a head predicts whether
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -172,3 +174,170 @@ def planner_loss(out: dict[str, torch.Tensor], points: torch.Tensor, target_pos:
         err = (top - target_pos).norm(dim=-1)
         pos_err = (err * flag).sum() / flag.sum().clamp_min(1.0)
     return loss, dict(affordance=affordance.detach(), occupancy=occupancy.detach(), occ_acc=acc, top1_err=pos_err)
+
+
+class DepthContactPlanner(nn.Module):
+    """Single-camera depth-driven Attention Contact Planner (no heightmap at deployment).
+
+    Takes the exact same head-mounted depth history stack ``depth`` ``(B, C, H, W)`` in ``[0, 1]`` as the depth tracker
+    (e.g. ``(8, 20, 30)`` covering 0.7 s at 50 Hz / stride 5), together with 5-step proprioception ``(B, 375)`` and goal
+    ``(B, 3)``. Back-projects the latest depth frame through the fixed camera intrinsics/pitch into torso-frame 3-D points,
+    encodes ``[depth_history, pts_cam, u, v]`` into spatial tokens, and uses FiLM-conditioned body queries attending over
+    those tokens to predict continuous 3-D contact targets ``(B, 9, 3)`` (base-yaw frame) and occupancy logits ``(B, 9)``.
+    """
+
+    def __init__(
+        self,
+        depth_shape: tuple[int, int, int] = (8, 20, 30),
+        d: int = 128,
+        num_heads: int = 8,
+        depth_max: float = 2.5,
+        fovx_deg: float = 87.0,
+        fovy_deg: float = 58.0,
+        pitch_deg: float = 48.0,
+    ):
+        super().__init__()
+        C, H, W = (int(x) for x in depth_shape)
+        self.depth_shape = (C, H, W)
+        self.depth_max = float(depth_max)
+
+        # Fixed pinhole ray directions in torso FLU frame + normalized pixel coordinates (pure camera intrinsics, zero privileged info).
+        pad = 2
+        u_px = torch.linspace(-1.0, 1.0, W + 2 * pad)[pad:-pad]
+        v_px = torch.linspace(-1.0, 1.0, H + 2 * pad)[pad:-pad]
+        vv, uu = torch.meshgrid(v_px, u_px, indexing="ij")  # (H, W), v=-1 top, v=+1 bottom
+        tx = math.tan(math.radians(fovx_deg) / 2.0) * uu  # camera right (+x_img)
+        ty = -math.tan(math.radians(fovy_deg) / 2.0) * vv  # camera up (-y_img)
+        cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+        # Forward optical axis is pitched downward by pitch_deg around +Y (left):
+        # forward_torso = (cp, 0, -sp), left_torso = (0, 1, 0), up_torso = (sp, 0, cp)
+        rx = cp + sp * ty
+        ry = -tx
+        rz = -sp + cp * ty
+        self.register_buffer("ray_dir", torch.stack([rx, ry, rz], dim=0).unsqueeze(0))  # (1, 3, H, W)
+        self.register_buffer("uv_grid", torch.stack([uu, vv], dim=0).unsqueeze(0))  # (1, 2, H, W)
+        cam_off = torch.tensor([0.0488, 0.015, 0.4378]).view(1, 3, 1, 1)
+        self.register_buffer("cam_off", cam_off)
+
+        in_ch = C + 3 + 2
+        self.vis_enc = nn.Sequential(
+            nn.Conv2d(in_ch, 32, kernel_size=3, stride=2, padding=1),
+            nn.GroupNorm(8, 32),
+            nn.ELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1),
+            nn.GroupNorm(8, 64),
+            nn.ELU(),
+            nn.Conv2d(64, d, kernel_size=3, stride=1, padding=1),
+            nn.GroupNorm(8, d),
+            nn.ELU(),
+        )
+        self.proprio_norm = nn.LayerNorm(PROPRIO_DIM)
+        self.context_mlp = _mlp([d, 128, 128])
+        self.shared_mlp = nn.Sequential(
+            nn.Linear(PROPRIO_DIM + GOAL_DIM + 128, 256),
+            nn.LayerNorm(256),
+            nn.ELU(),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.ELU(),
+            nn.Linear(256, d),
+        )
+        self.body_embed = nn.Parameter(torch.randn(NUM_BODIES, d) * 0.1)
+        self.film = _mlp([d, 128, 2 * d])
+        self.attn = nn.MultiheadAttention(embed_dim=d, num_heads=num_heads, dropout=0.0, batch_first=True)
+        self.head = nn.Sequential(
+            nn.Linear(d + 128, 256),
+            nn.LayerNorm(256),
+            nn.ELU(),
+            nn.Linear(256, 128),
+            nn.ELU(),
+            nn.Linear(128, 4),  # [x, y, z, occ_logit]
+        )
+
+    def forward(self, proprio: torch.Tensor, goal: torch.Tensor, depth: torch.Tensor) -> dict[str, torch.Tensor]:
+        fn = self.__dict__.get("_compiled_forward")
+        return fn(proprio, goal, depth) if fn is not None else self.forward_eager(proprio, goal, depth)
+
+    def compile_forward(self) -> None:
+        self.__dict__["_compiled_forward"] = torch.compile(self.forward_eager, dynamic=True)
+
+    def forward_eager(self, proprio: torch.Tensor, goal: torch.Tensor, depth: torch.Tensor) -> dict[str, torch.Tensor]:
+        B = depth.shape[0]
+        depth = depth.view(B, *self.depth_shape)
+        d_last = depth[:, -1:] * self.depth_max
+        pts_cam = (self.cam_off + d_last * self.ray_dir).clamp(-3.0, 3.0)
+        uv = self.uv_grid.expand(B, -1, -1, -1)
+        x_vis = torch.cat([depth, pts_cam, uv], dim=1)  # (B, C+5, H, W)
+        feat = self.vis_enc(x_vis).flatten(2).transpose(1, 2)  # (B, T_vis, d)
+        pooled = self.context_mlp(feat).max(dim=1).values  # (B, 128)
+        s = self.shared_mlp(torch.cat([self.proprio_norm(proprio), goal, pooled], dim=-1))  # (B, d)
+        gamma, beta = self.film(self.body_embed).chunk(2, dim=-1)
+        query = gamma[None] * s[:, None] + beta[None]  # (B, 9, d)
+        att, alpha = self.attend(query, feat)
+        out = self.head(torch.cat([att, pooled[:, None].expand(-1, NUM_BODIES, -1)], dim=-1))  # (B, 9, 4)
+        return dict(pos=out[..., :3], occ_logit=out[..., 3], alpha=alpha)
+
+    def attend(self, query: torch.Tensor, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        a = self.attn
+        d, h = a.embed_dim, a.num_heads
+        hd = d // h
+        W, b = a.in_proj_weight, a.in_proj_bias
+        B = query.shape[0]
+        Q = F.linear(query, W[:d], b[:d]).view(B, -1, h, hd).transpose(1, 2)
+        K = F.linear(feat, W[d : 2 * d], b[d : 2 * d]).view(B, -1, h, hd).transpose(1, 2)
+        V = F.linear(feat, W[2 * d :], b[2 * d :]).view(B, -1, h, hd).transpose(1, 2)
+        w = torch.softmax((Q.unsqueeze(-2) * K.unsqueeze(-3)).sum(-1) * hd**-0.5, dim=-1)
+        out = (w.unsqueeze(-1) * V.unsqueeze(-3)).sum(-2)
+        return a.out_proj(out.transpose(1, 2).reshape(B, -1, d)), w.mean(1)
+
+    @staticmethod
+    @torch.no_grad()
+    def decode(out: dict[str, torch.Tensor], points: torch.Tensor | None = None, occ_threshold: float = 0.5) -> tuple[torch.Tensor, torch.Tensor]:
+        pos = out["pos"].float()
+        valid = torch.sigmoid(out["occ_logit"].float()) > occ_threshold
+        return pos * valid[..., None], valid
+
+    @torch.no_grad()
+    def selected_targets(self, proprio: torch.Tensor, goal: torch.Tensor, depth: torch.Tensor, use: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        ids = use.nonzero(as_tuple=True)[0]
+        B, selected = depth.shape[0], ids.numel()
+        targets = proprio.new_zeros(B, NUM_BODIES, 3)
+        valid = torch.zeros(B, NUM_BODIES, device=depth.device, dtype=torch.bool)
+        if selected == 0:
+            return targets, valid
+        padded = max(512, ((selected + 127) // 128) * 128)
+        if padded >= B:
+            return self.decode(self(proprio, goal, depth))
+        inputs = []
+        for x in (proprio, goal, depth):
+            rows = x.index_select(0, ids)
+            inputs.append(torch.cat((rows, rows.new_zeros(padded - selected, *rows.shape[1:])), dim=0))
+        out = {key: value[:selected] for key, value in self(*inputs).items()}
+        tgt, ok = self.decode(out)
+        targets.index_copy_(0, ids, tgt)
+        valid.index_copy_(0, ids, ok)
+        return targets, valid
+
+
+def depth_planner_loss(
+    out: dict[str, torch.Tensor],
+    depth: torch.Tensor,
+    target_pos: torch.Tensor,
+    target_flag: torch.Tensor,
+    pos_weight: float = 5.0,
+    affordance_norm: torch.Tensor | None = None,
+    occupancy_weight: float = 1.0,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Smooth-L1 3-D contact position loss (valid targets only) + occupancy BCE."""
+    pos, logit = out["pos"].float(), out["occ_logit"].float()
+    flag = target_flag.float()
+    norm = (flag.sum() if affordance_norm is None else affordance_norm).clamp_min(1.0)
+    pos_l1 = F.smooth_l1_loss(pos, target_pos, reduction="none", beta=0.05).sum(-1)  # (N, 9)
+    pos_loss = (flag * pos_l1).sum() / norm
+    occupancy = F.binary_cross_entropy_with_logits(logit, flag)
+    loss = pos_weight * pos_loss + occupancy_weight * occupancy
+    with torch.no_grad():
+        acc = ((logit > 0) == target_flag).float().mean()
+        err = (pos - target_pos).norm(dim=-1)
+        pos_err = (err * flag).sum() / flag.sum().clamp_min(1.0)
+    return loss, dict(affordance=(pos_weight * pos_loss).detach(), occupancy=occupancy.detach(), occ_acc=acc, top1_err=pos_err)

@@ -94,7 +94,13 @@ class ACPRunnerCfg:
     """Fraction of the imagination starts drawn clip-balanced (as ``start_sampling="per_motion"``), the rest uniformly (default 0)."""
     start_sampling: str = "uniform"
     """Imagination starts: "uniform" over the buffered states (default, official: every buffered state with a frame ``f <= clip end``) or "per_motion": every clip with an eligible
-    state has the same probability, then a uniform eligible state of that clip (long successful episodes no longer dominate). Track only."""
+    state has the same probability, then a uniform eligible state of that clip (long successful episodes no longer dominate), or "adaptive": ``start_adaptive_frac`` of the starts
+    follow the reset bins (the focus + keep part of the ``ReturnBins`` distribution: the 1 s bins with a low return), the rest is drawn as "per_motion", so no clip is forgotten. Track only."""
+    start_adaptive_frac: float = 0.5
+    """``start_sampling="adaptive"``: share of the imagination starts drawn by the difficulty of their reset bin."""
+    imagine_depth_stride: int = 0
+    """Depth tracker, NablaEngine imagination: every this many steps the latent is that of the REAL depth stack the same episode saw this many steps after the start (the reference is
+    the same, the imagined pose is close to it); after the end of the episode the last one is kept. 0: the latent of the start state for the whole horizon."""
     gamma: float = 0.99
     """Discount factor (default 0.99)."""
     lam: float = 0.95
@@ -220,6 +226,9 @@ class ACPRunnerCfg:
     train_planner: bool = False
     """Record the successful episodes, label them in hindsight and train the planner once per iteration (``stage2.py``); the planner is
     also built (and trained) for ``contact_source`` != "reference" (Stage 2 sets it; Stage 1 default False)."""
+    planner_perception: str = "heightmap"
+    """Planner perception input: ``"heightmap"`` (default: 17 x 11 local height scan ``AttentionContactPlanner``) or ``"depth"``
+    (single head-mounted depth camera history ``DepthContactPlanner``, zero heightmap at deployment; requires depth tracker)."""
     planner_lr: float = 1e-4
     """Adam learning rate of the planner (Table S5; default 1e-4)."""
     planner_updates_per_iter: int = 10
@@ -274,6 +283,16 @@ class ACPRunnerCfg:
     """``ReturnSampler``: uniform share of the resets."""
     return_keep: float = 0.1
     """``ReturnSampler``: share on the bins in proportion to their summed squared focus."""
+    return_difficulty: str = "return"
+    """What the focus follows: "return" (official: softmax of the low V_b) "failure" (the fall probability of the bins) or "weight" (fixed clip weights, uniform start frames), see ``ReturnBins``."""
+    return_clip_cap: float = 0.0
+    """``return_difficulty="failure"``: largest share of the focus of one clip (0 = no cap)."""
+    return_csi: float = 0.0
+    """Share of the resets at the backward curriculum phase of the clips (the paper's Curriculum State Initialization, see ``ReturnBins``)."""
+    return_from_start: float = 0.0
+    """Share of the resets of every clip at its first frame (the evaluation starts there); the others follow the ``return_*`` distribution."""
+    return_clip_weights: str = ""
+    """``return_difficulty="weight"``: fixed weight of the clips, "pattern=weight,..." on the clip names (fnmatch, the first match counts, 1 without a match)."""
     cuda_graph_wm: bool = True
     """Capture the world-model gradient step (rollout, loss, backward, clip, optimizer step) as one CUDA graph after a few eager steps (official ``CapturedUpdate``).
     With ``compile`` the rollout and the loss are compiled in the default mode first and then captured (official: compile, then capture; never "reduce-overhead" inside the

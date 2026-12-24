@@ -116,7 +116,7 @@ class ACPStage3Runner(ACPRunner):
 
     def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device: str = "cuda:0"):
         super().__init__(env, train_cfg, log_dir, device)
-        if self.cfg["contact_source"] != "planner" or not self.cfg["train_planner"]:
+        if self.cfg["contact_source"] != "planner" or (not self.cfg["train_planner"] and not getattr(self, "allow_frozen_planner", False)):
             raise ValueError("Stage 3 uses the planner throughout (contact_source='planner') and keeps training it (train_planner=True).")
         if self.cfg["start_sampling"] != "uniform" or self.cfg["wm_balance_frac"] > 0 or self.cfg["start_balance_frac"] > 0 or self.cfg["imagine_action_noise"] > 0 or self.cfg["bptt_stopgrad_terms"] or self.cfg["imagine_ref_replay_eps"] > 0 or self.cfg["real_ref_inject_eps"] > 0 or self.cfg["imagine_link_hazard_eps"] > 0 or self.cfg["abpt_one_step_weight"] > 0 or self.cfg["geo_contact"]:
             raise ValueError("start_sampling / wm_balance_frac / start_balance_frac / imagine_action_noise / bptt_stopgrad_terms / imagine_ref_replay_eps / real_ref_inject_eps / imagine_link_hazard_eps / abpt_one_step_weight / geo_contact are Track (Stage 1 / 2) options: the Stage 3 returns do not implement them.")
@@ -165,6 +165,11 @@ class ACPStage3Runner(ACPRunner):
 
     def make_replay(self) -> PartitionedReplay:
         c = self.cfg
+        if self.planner_is_depth:
+            return PartitionedReplay(
+                c["planner_replay_capacity"], c["planner_tile_capacity"], self.device, c["planner_ref_tile_capacity"],
+                points_shape=self.depth_spec.shape, points_dtype=torch.uint8,
+            )
         return PartitionedReplay(c["planner_replay_capacity"], c["planner_tile_capacity"], self.device, c["planner_ref_tile_capacity"])
 
     def step_context(self) -> dict:
@@ -268,7 +273,7 @@ class ACPStage3Runner(ACPRunner):
         if len(eligible) == 0:
             raise RuntimeError("No buffered state of a goal-reaching env.")
         pick = eligible[torch.randint(0, len(eligible), (B,), device=self.device)]
-        return self.buffer.starts_at(pick[:, 0], pick[:, 1], ODO_HIST)
+        return self._starts(pick)
 
     def _imagine_goal(self, s: dict, h: dict) -> dict:
         """H-step imagination of the policy on goal-reaching envs from buffer start states: no reference, a fixed goal, the planner's contact
@@ -294,6 +299,10 @@ class ACPStage3Runner(ACPRunner):
             no_ref = (torch.zeros(B, NUM_CONTACT, 3, device=self.device), torch.zeros(B, NUM_CONTACT, dtype=torch.bool, device=self.device))
             use_all = torch.ones(B, dtype=torch.bool, device=self.device)
             z = self.encode_depth(s["depth"]).detach() if self.has_depth else None
+            z_stride = int(c["imagine_depth_stride"]) if (self.has_depth and "depth_ahead" in s) else HZ
+            depth_stacks = [s["depth"]] if self.has_depth else None
+            if self.has_depth and "depth_ahead" in s:
+                depth_stacks += list(s["depth_ahead"].unbind(1))
         Ss, As, Aps, Aps2, Ls, Pw, Pb, Hard, Fks = [], [], [], [], [], [], [], [], []  # Fks: ``kin.forward_all`` of the states S_0 .. S_H
         wm_contact0 = s["wm_contact0"] if self.wm_contact_feedback else None
 
@@ -312,7 +321,8 @@ class ACPStage3Runner(ACPRunner):
             Fks.append(fk)
             scan, goal, pelvis_hist = observe(fk, pelvis_hist, t > 0)
             goal_noisy = mdp.noisy_goal(goal)  # one noise sample per imagined state: the observation and the planner see the same goal
-            ptgt, pvalid, _ = self._plan(o_hist, scan, goal_noisy, 1.0)
+            d_pl = depth_stacks[min(t // z_stride, len(depth_stacks) - 1)] if self.planner_is_depth else None
+            ptgt, pvalid, _ = self._plan(o_hist, scan, goal_noisy, 1.0, depth=d_pl)
             Pw.append((targets_to_world(*mdp.estimated_pose(pelvis_hist, odo_delay, odo_drift), ptgt), pvalid)), Pb.append((ptgt, pvalid))
             if t == HZ:  # the observation of the last state is not built: only its planned contacts (reward / critic of that state)
                 break
@@ -588,8 +598,9 @@ class ACPStage3Runner(ACPRunner):
             for k, v in row.items():
                 if not math.isnan(v):
                     self.writer.add_scalar(f"stage3/{k}" if not k.startswith(("terrain", "stage3")) else k, v, self.it + 1)
-        print(f"  stage3 | warmup {int(warm)} | goal imag_r {row['goal/imagination_reward']:.3f} surv {row['goal/imagination_survival']:.3f} vfs {row['goal/vfs_loss']:.4f} "
-              f"| level {row['terrain_level/mean']:.2f} | replay goal {self.replay.goal_size} ref {self.replay.ref_size}", flush=True)
+        print(f"  stage3 | warmup {int(warm)} | goal imag_r {row['goal/imagination_reward']:.3f} surv {row['goal/imagination_survival']:.3f} succ {row['goal/episode_success']:.3f} vfs {row['goal/vfs_loss']:.4f} "
+              f"| level {row['terrain_level/mean']:.2f} | replay goal {self.replay.goal_size} ref {self.replay.ref_size}"
+              + (f" | s2 dev {row['s2/dev_rms_rad']:.3f} rad clamped {row.get('s2/clamped_frac', 0.0):.2f}" if "s2/dev_rms_rad" in row else ""), flush=True)
         self.s3_acc = {}
 
     # ------------------------------------------------------------------------------------------------
@@ -623,5 +634,20 @@ class ACPStage3Runner(ACPRunner):
         # a non-finite saved scale (a checkpoint written before the finite-only scale) restarts from the next batch
         self.ret_std = {k: (v.to(self.device) if v is not None and bool(torch.isfinite(v).all()) else None) for k, v in ck["ret_std"].items()}
         gt = self.goal_term
-        if torch.equal(ck["goal_terrain_type"].to(self.device), gt.terrain_type):  # same env layout: the curriculum continues
-            gt.level, gt.success_ema = ck["goal_level"].to(self.device), ck["goal_success_ema"].to(self.device)
+        old_t = ck["goal_terrain_type"].to(self.device)
+        old_lv = ck["goal_level"].to(self.device)
+        old_ema = ck["goal_success_ema"].to(self.device)
+        if torch.equal(old_t, gt.terrain_type):  # same env layout: the curriculum continues
+            gt.level, gt.success_ema = old_lv, old_ema
+        else:
+            for t_idx in range(gt.arena.num_types):
+                src = old_t == t_idx
+                dst = gt.is_goal & (gt.terrain_type == t_idx)
+                if src.any() and dst.any():
+                    lv_src, ema_src = old_lv[src], old_ema[src]
+                    if t_idx == 0 and (ema_src > 0).any():
+                        keep = ema_src > 0
+                        lv_src, ema_src = lv_src[keep], ema_src[keep]
+                    idx_map = torch.arange(int(dst.sum()), device=self.device) % lv_src.shape[0]
+                    gt.level[dst] = lv_src[idx_map]
+                    gt.success_ema[dst] = ema_src[idx_map]

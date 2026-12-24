@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from instinct_mj.rl import InstinctRlActorCriticCfg
 from instinct_mj.rl.acp.nabla_runner import ACPNablaCfg
 from instinct_mj.rl.acp.stage3_config import ACPStage3Cfg
+from instinct_mj.rl.acp.stage3_ppo_runner import ACPStage3PPOCfg
 
 from .rl_cfg import AcpDepthPolicyCfg, G1AcpTrackRunnerCfg, _default_run_name
 
@@ -91,12 +92,42 @@ def g1_acp_stage3_nabla_instinct_rl_cfg() -> G1AcpStage3NablaRunnerCfg:
 
 @dataclass(kw_only=True)
 class G1AcpDepthStage3NablaRunnerCfg(G1AcpStage3NablaRunnerCfg):
-    """Stage 3 depth-perception ACP runner trained via NablaEngine."""
+    """Stage 3 pure-depth ACP runner trained via NablaEngine (Tracker + DepthContactPlanner on single depth camera)."""
 
-    policy: AcpDepthPolicyCfg = field(default_factory=AcpDepthPolicyCfg)
+    policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
     wm_amp: str = "bf16"
     experiment_name: str = "g1AcpDepthStage3NablaV1"
+    planner_perception: str = "depth"
+    imagine_depth_stride: int = 4
+    planner_updates_per_iter: int = 4
+    buffer_steps: int = 500
+    planner_ref_tile_capacity: int = 1000
+    planner_tile_capacity: int = 1000
+    planner_sub_batches: int = 4
 
 
 def g1_acp_depth_stage3_nabla_instinct_rl_cfg() -> G1AcpDepthStage3NablaRunnerCfg:
     return G1AcpDepthStage3NablaRunnerCfg()
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthArenaStage3PpoRunnerCfg(G1AcpStage3RunnerCfg, ACPStage3PPOCfg):
+    """Standard clipped PPO Stage 3 runner (pure single-depth camera: Tracker + DepthContactPlanner) for Freestyle Arena."""
+
+    policy: AcpDepthPolicyCfg = field(default_factory=lambda: AcpDepthPolicyCfg(actor_hidden_dims=(1024, 1024, 512)))
+    wm_amp: str = "bf16"
+    experiment_name: str = "g1AcpDepthStage3PpoV1"
+    planner_perception: str = "depth"
+    critic_hidden: str = "1024,512"
+    max_iterations: int = 2000
+    save_interval: int = 200
+    log_interval: int = 10
+    planner_updates_per_iter: int = 10  # Table S5
+    planner_ref_tile_capacity: int = 2000  # replay in CPU RAM (``ppo_cpu_replay``): ~3 GB for 221 clips
+    planner_tile_capacity: int = 2000  # ~2 GB for 16 types x 10 levels; 800 held only 2-3 episodes per tile
+    planner_sub_batches: int = 4
+    run_name: str = field(default_factory=lambda: _default_run_name("ppo_stage3"))
+
+
+def g1_acp_depth_arena_stage3_ppo_instinct_rl_cfg() -> G1AcpDepthArenaStage3PpoRunnerCfg:
+    return G1AcpDepthArenaStage3PpoRunnerCfg()

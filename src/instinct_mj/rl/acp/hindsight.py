@@ -14,6 +14,7 @@ def label_episode(
     base_yaw: torch.Tensor,
     force_threshold: float = 1.0,
     min_segment: int = 10,
+    min_gap_steps: int = 5,
     horizon: int = 75,
     footprint: tuple[tuple[float, float], tuple[float, float]] = ((-0.8, 0.8), (-0.5, 0.5)),
     return_known: bool = False,
@@ -25,6 +26,15 @@ def label_episode(
     T, nb = contact_force_z.shape
     dev = contact_force_z.device
     contact = contact_force_z.abs() > force_threshold
+    # debounce brief interior contact chatter (< min_gap_steps = 0.1 s) before the segment filter
+    if min_gap_steps > 1 and T > 2:
+        gap = ~contact
+        prev_gap = torch.cat([torch.zeros_like(gap[:1]), gap[:-1]])
+        gap_id = torch.cumsum((gap & ~prev_gap).long(), dim=0) * gap
+        gap_len = torch.zeros(T + 1, nb, dtype=torch.long, device=dev).scatter_add_(0, gap_id, torch.ones_like(gap_id)).gather(0, gap_id)
+        has_before = contact.to(torch.int8).cummax(0).values.bool()
+        has_after = contact.flip(0).to(torch.int8).cummax(0).values.flip(0).bool()
+        contact = contact | (gap & has_before & has_after & (gap_len < min_gap_steps))
     # drop contact segments shorter than ``min_segment`` steps
     prev = torch.cat([torch.zeros_like(contact[:1]), contact[:-1]])
     run_id = torch.cumsum((contact & ~prev).long(), dim=0) * contact  # 0 = no contact
@@ -73,9 +83,12 @@ class HindsightReplay:
     # TODO: terrain-tile partitioning and quality-based eviction.
     shapes = dict(proprio=(PROPRIO_HIST_STEPS * PROPRIO_STEP_DIM,), goal=(3,), points=(187, 3), target_pos=(9, 3), target_flag=(9,))
 
-    def __init__(self, capacity: int, device: str = "cpu"):
+    def __init__(self, capacity: int, device: str = "cpu", points_shape: tuple[int, ...] = (187, 3), points_dtype: torch.dtype = torch.float32):
         self.capacity, self.device = capacity, device
-        self.data = {k: torch.zeros(capacity, *s, dtype=torch.bool if k == "target_flag" else torch.float32, device=device) for k, s in self.shapes.items()}
+        self.points_shape, self.points_dtype = tuple(points_shape), points_dtype
+        shapes = {**self.shapes, "points": self.points_shape}
+        dtypes = {k: (torch.bool if k == "target_flag" else (self.points_dtype if k == "points" else torch.float32)) for k in shapes}
+        self.data = {k: torch.zeros(capacity, *s, dtype=dtypes[k], device=device) for k, s in shapes.items()}
         self.ptr, self.size = 0, 0
 
     def __len__(self) -> int:

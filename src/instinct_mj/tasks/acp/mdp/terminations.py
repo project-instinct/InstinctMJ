@@ -26,12 +26,16 @@ def pos_far_from_ref(
     command_name: str,
     distance_threshold: float = 0.25,
     height_only: bool = True,
+    vel_scale: float = 0.0,
 ) -> torch.Tensor:
-    """The pelvis is further than ``distance_threshold`` from the reference pelvis (height only if ``height_only``)."""
+    """The pelvis is further than ``distance_threshold`` (+ ``vel_scale * ||v_ref||``) from the reference pelvis (height only if ``height_only``)."""
     term: AcpReferenceContacts = env.command_manager.get_term(command_name)
     diff = term.base_pos_w - term.ref_base_pos_w
     distance = diff[:, 2].abs() if height_only else diff.norm(dim=-1)
-    return distance > distance_threshold
+    threshold: float | torch.Tensor = distance_threshold
+    if vel_scale > 0.0:
+        threshold = distance_threshold + vel_scale * term.ref_base_lin_vel_w.norm(dim=-1)
+    return distance > threshold
 
 
 def pos_xy_far_from_ref(env: ManagerBasedRlEnv, command_name: str, distance_threshold: float = 0.5) -> torch.Tensor:

@@ -126,6 +126,7 @@ def assemble_stage3_free_obs(
     odom_pos: torch.Tensor | None = None,
     odom_yaw: torch.Tensor | None = None,
     goal_noise: float | None = None,
+    mask_arm_contacts: torch.Tensor | None = None,
 ):
     """Build 100% reference-free Dual-Camera obs `(vec_611, down_stack, critic_720, pack)` for Stage 3 Pure RL."""
     B = qpos.shape[0]
@@ -174,6 +175,17 @@ def assemble_stage3_free_obs(
 
     with torch.no_grad():
         p_out = planner(p_flat.detach(), task_goal.detach(), fwd_stack, p_fw, down_stack, p_dn)
+        if mask_arm_contacts is not None:
+            m_arm = mask_arm_contacts.bool()[:, None]
+            p_out = dict(p_out)
+            p_out["valid_logit"] = torch.cat(
+                (p_out["valid_logit"][:, :5], torch.where(m_arm, torch.full_like(p_out["valid_logit"][:, 5:13], -10.0), p_out["valid_logit"][:, 5:13])),
+                dim=-1,
+            )
+            p_out["active_logit"] = torch.cat(
+                (p_out["active_logit"][:, :5], torch.where(m_arm, torch.full_like(p_out["active_logit"][:, 5:13], -10.0), p_out["active_logit"][:, 5:13])),
+                dim=-1,
+            )
         plan_cond, pred_obj_obs = planner.pack_outputs(p_out, obj_goal.detach())
     plan_cond = plan_cond.float()
     pred_obj_obs = pred_obj_obs.float()

@@ -97,7 +97,7 @@ def check_arena_layout(env, failures: list, samples: int = 64) -> None:
                 if err > 1e-3:
                     bad += 1
                     if bad <= 3:
-                        failures.append(f"{TERRAIN_TYPES[i]}[{level}]: ray at ({p[0]:.2f}, {p[1]:.2f}) hits z {hit:.3f}, arena surface {truth:.3f}")
+                        failures.append(f"{arena.types[i]}[{level}]: ray at ({p[0]:.2f}, {p[1]:.2f}) hits z {hit:.3f}, arena surface {truth:.3f}")
     print(f"{tables.num_tiles} tiles x {samples} spawn + {samples} goal points: worst |ray - arena surface| {worst:.2e} m, {bad} points off by > 1 mm")
     if bad:
         failures.append(f"{bad} spawn / goal points see a different height than the arena surface")
@@ -120,12 +120,12 @@ def check_layout(env, failures: list) -> None:
         z_over = float(pos[e, 2]) - surf
         lo, hi = (0.2, 0.40) if lying else (BASE_STAND_HEIGHT - 0.01, BASE_STAND_HEIGHT + 0.06)
         # the reset height is relative to the patch surface: the surface under the pelvis may be higher (uneven tops)
-        if not lo <= z_over <= hi + 0.15 and TERRAIN_TYPES[t] not in ("uneven_climb",):
-            failures.append(f"env {e} ({TERRAIN_TYPES[t]}[{level}]): pelvis {z_over:.3f} m over the surface at the reset")
+        if not lo <= z_over <= hi + 0.15 and arena.types[t] not in ("uneven_climb",):
+            failures.append(f"env {e} ({arena.types[t]}[{level}]): pelvis {z_over:.3f} m over the surface at the reset")
         g = gt.target_pos_w[e]
         g_surf = surface_height(tile.boxes, local(g)[None, :2])[0]
         if abs(float(g[2]) - BASE_STAND_HEIGHT - g_surf) > 0.5 * tile.params.get("roughness", 0.0) + 0.02:
-            failures.append(f"env {e} ({TERRAIN_TYPES[t]}[{level}]): goal z {float(g[2]):.3f} vs surface {g_surf:.3f} + {BASE_STAND_HEIGHT}")
+            failures.append(f"env {e} ({arena.types[t]}[{level}]): goal z {float(g[2]):.3f} vs surface {g_surf:.3f} + {BASE_STAND_HEIGHT}")
         d = (g[:2].cpu().numpy() - c[:2])
         if abs(d[0]) > TILE_SIZE[0] / 2 or abs(d[1]) > TILE_SIZE[1] / 2:
             failures.append(f"env {e}: goal outside its tile")
@@ -168,7 +168,7 @@ def check_scanner(env, scanner, failures: list, n: int = 4000) -> None:
         print(f"{name:20s} median |err| {np.median(errs):.4f} m   95 % {np.percentile(errs, 95):.4f} m   > 5 cm: {100 * (errs > 0.05).mean():.2f} %")
         if pts is None:
             types = np.array(types)
-            worst = sorted(((float((errs[types == i] > 0.05).mean()), TERRAIN_TYPES[i]) for i in range(arena.num_types)), reverse=True)[:5]
+            worst = sorted(((float((errs[types == i] > 0.05).mean()), arena.types[i]) for i in range(arena.num_types)), reverse=True)[:5]
             print("  share of points > 5 cm off (edges of boxes, thin rungs) by type:", ", ".join(f"{n_}: {100 * s:.1f} %" for s, n_ in worst))
         if np.percentile(errs, 95) > 0.1:
             failures.append(f"heightmap of the {name}: 95 % error {np.percentile(errs, 95):.3f} m")
@@ -290,7 +290,7 @@ def check_rewards(env, vec, mdp, args, failures: list) -> None:
         bad = (fall_env != fall_mine) & gt.is_goal
         if bad.any() and len(fall_debug) < 6:
             for e in bad.nonzero().flatten().tolist()[:2]:
-                fall_debug.append(f"env {e} {TERRAIN_TYPES[int(gt.terrain_type[e])]}[{int(gt.level[e])}] z {float(S1[0][e, 2]):.3f} env {bool(fall_env[e])} mine {bool(fall_mine[e])} stale {bool(fall_stale[e])}")
+                fall_debug.append(f"env {e} {unwrapped.cfg.scene.arena.types[int(gt.terrain_type[e])]}[{int(gt.level[e])}] z {float(S1[0][e, 2]):.3f} env {bool(fall_env[e])} mine {bool(fall_mine[e])} stale {bool(fall_stale[e])}")
         fall_mismatch += int(bad.sum())
         fall_count += int(fall_env.sum())
         since_tp += 1
@@ -328,8 +328,37 @@ def check_rewards(env, vec, mdp, args, failures: list) -> None:
         failures.append(f"goal fall mismatches: {fall_mismatch} of {fall_count}")
 
 
-def check_formulas(mdp, device, failures: list) -> None:
+def check_formulas(mdp, device, failures: list, arena_types=TERRAIN_TYPES) -> None:
     """Direct check of the gate logic of the goal terms on constructed states (standing robot with set velocities)."""
+    if "platform" not in arena_types or "stairs_up" not in arena_types or "getup" not in arena_types:
+        print("\n== formulas on constructed states (Arena move2goal speed bonus + standatgoal) ==")
+        q0 = mdp.default_q.clone()
+        n = 6
+        p = torch.zeros(n, 3, device=device)
+        R = torch.eye(3, device=device).expand(n, 3, 3).clone()
+        v = torch.zeros(n, 3, device=device)
+        w = torch.zeros(n, 3, device=device)
+        q = q0.expand(n, -1).clone()
+        qd = torch.zeros_like(q)
+        p[:, 2] = 0.78
+        goal_pos = torch.tensor([5.0, 0.0, 0.78], device=device).expand(n, 3).clone()
+        goal_yaw = torch.zeros(n, device=device)
+        v[0, 0], v[1, 0], v[2, 0], v[3, 0] = 0.22, 1.1, 2.2, 4.0  # slow shuffle, jog, run, over cap
+        p[4, 0] = 4.8  # inside goal circle
+        p[5, 0], p[5, 2] = 4.8, 0.5  # inside goal circle, too low
+        contact = torch.ones(n, 9, device=device)
+        tile = torch.zeros(n, dtype=torch.long, device=device)  # type 0 = arena_run (foot=True, v_max=3.2)
+        t = {k: x / mdp.w[k] for k, x in mdp.goal_terms((p, R, v, w, q, qd), contact, contact, goal_pos, goal_yaw, tile, hard=True).items()}
+        mg = t["move2goal"]
+        sb = float(mdp.gp["move2goal"].get("speed_bonus", 0.0))
+        vt = float(mdp.gp["move2goal"].get("target_speed", 2.2))
+        exp = torch.tensor([1 - sb + sb * min(0.22 / vt, 1.0), 1 - sb + sb * min(1.1 / vt, 1.0), 1 - sb + sb * min(2.2 / vt, 1.0), 0.0, 1.0, 1.0], device=device)
+        ok_m = torch.allclose(mg, exp, atol=1e-4)
+        ok_s = torch.allclose(t["standatgoal"][4], torch.tensor(1.0, device=device), atol=1e-3) and t["standatgoal"][5] == 0
+        print(f"arena move2goal: {mg.tolist()} vs {exp.tolist()} ({'OK' if ok_m else 'FAIL'}); standatgoal: {'OK' if ok_s else 'FAIL'}")
+        if not (ok_m and ok_s):
+            failures.append("arena goal reward formulas on constructed states")
+        return
     print("\n== formulas on constructed states (hard gates) ==")
     gt_tables = mdp.tables
     ids = mdp.act_ids
@@ -497,7 +526,7 @@ def main() -> None:
     motion, kin, scanner, mdp = build_stage3_mdp(env, 0.05, "~/.cache/instinct_mj/supermimic_heightmaps", device, mdp_cfg)
     check_scanner(env, scanner, failures)
     check_exact_scan(env, failures, device)
-    check_formulas(mdp, device, failures)
+    check_formulas(mdp, device, failures, arena_types=env.cfg.scene.arena.types)
     check_rewards(env, vec, mdp, args, failures)
     check_curriculum(env, failures)
     check_curriculum_wiring(env, vec, failures)

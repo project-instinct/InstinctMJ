@@ -124,9 +124,12 @@ def make_stage3_terminations() -> dict[str, DoneTermCfg]:
     terminations["dataset_exhausted"].func = goal_mdp.dataset_exhausted_ref_only
     terminations["base_pos_too_far"].func = goal_mdp.pos_far_from_ref_ref_only
     terminations["base_pg_too_far"].func = goal_mdp.projected_gravity_far_from_ref_ref_only
-    terminations["base_xy_too_far"].func = goal_mdp.pos_xy_far_from_ref_ref_only
-    terminations["foot_pos_too_far"].func = goal_mdp.feet_far_from_ref_ref_only
-    terminations["contact_violation"].func = goal_mdp.body_contact_violation_ref_only
+    if "base_xy_too_far" in terminations:
+        terminations["base_xy_too_far"].func = goal_mdp.pos_xy_far_from_ref_ref_only
+    if "foot_pos_too_far" in terminations:
+        terminations["foot_pos_too_far"].func = goal_mdp.feet_far_from_ref_ref_only
+    if "contact_violation" in terminations:
+        terminations["contact_violation"].func = goal_mdp.body_contact_violation_ref_only
     terminations["goal_time_out"] = DoneTermCfg(func=goal_mdp.goal_time_out, time_out=True)
     terminations["goal_fall"] = DoneTermCfg(func=goal_mdp.goal_fall, time_out=False)
     return terminations

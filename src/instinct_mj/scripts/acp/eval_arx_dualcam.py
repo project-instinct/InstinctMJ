@@ -93,11 +93,13 @@ def render_clips(
     ck = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = ck["cfg"]
     meta = json.loads(Path(ck["meta_path"]).read_text())
-    ds = load_arx_dynamic_dataset(cfg["dataset"], meta, device=device)
+    ds = load_arx_dynamic_dataset(
+        cfg["dataset"], meta, device=device, grasp_dwell_variants=cfg.get("grasp_dwell_variants", ())
+    )
     helper = GenericArxEnvHelper(ds, meta, device=device)
     cam = DualDepthCameraGPU(meta, ds, device=device)
 
-    ac = DualCamTrackerAC().to(device)
+    ac = DualCamTrackerAC(contact_traj=cfg.get("contact_traj", False)).to(device)
     state_key = "ac_ema" if ("ac_ema" in ck and "best_tag" not in ck) else "ac"
     ac.load_state_dict(ck[state_key])
     ac.eval()
@@ -189,6 +191,7 @@ def render_clips(
                 fwd_hist=fwd_hist,
                 eta_obs=eta_obs,
                 render_forward=True,
+                contact_traj=ac.contact_traj,
             )
             down_hist = torch.cat([down_hist[:, 1:], pack["d_dn"].unsqueeze(1)], dim=1)
             fwd_hist = torch.cat([fwd_hist[:, 1:], pack["d_fw"].unsqueeze(1)], dim=1)

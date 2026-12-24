@@ -450,12 +450,10 @@ def make_curriculum() -> dict[str, CurriculumTermCfg]:
 
 
 def make_terminations() -> dict[str, DoneTermCfg]:
-    """The v1 terminations (the paper gives no thresholds; the ACP authors: the robot fell or lost the reference): root height |z - z_ref| > 0.25 m
+    """The v1 terminations (the paper gives no thresholds; the ACP authors: the robot fell or lost the reference): root height |z - z_ref| > 0.40 m
     (``base_pos_too_far``, height only) and tilt |R_zz - R_zz_ref| > 0.8 (``base_pg_too_far``, z component only), as SuperMimic (upstream mdp.py:147-161);
-    the pelvis horizontally > 0.5 m from the reference pelvis (``base_xy_too_far``) and a foot > 0.5 m (3-D) from the reference foot (``foot_pos_too_far``)
-    (# ACP-unspecified: 0.5 m, the success radius of the evaluation) and a contact violation, the torso (with the head) touching the terrain with > 1 N
-    while the reference torso is > 5 cm from it (``contact_violation``). Time-outs (not failures): the episode cap (``time_out``), the clip end
-    (``dataset_exhausted``) and the reset guard ``illegal_reset_contact``."""
+    the pelvis horizontally > 0.5 m from the reference pelvis (``base_xy_too_far``) and a foot > 0.75 m (3-D) from the reference foot (``foot_pos_too_far``).
+    Time-outs (not failures): the episode cap (``time_out``), the clip end (``dataset_exhausted``) and the reset guard ``illegal_reset_contact``."""
     return {
         "time_out": DoneTermCfg(func=mdp.time_out, time_out=True),
         "dataset_exhausted": DoneTermCfg(
@@ -482,7 +480,7 @@ def make_terminations() -> dict[str, DoneTermCfg]:
         "base_pos_too_far": DoneTermCfg(
             func=acp_mdp.pos_far_from_ref,
             time_out=False,
-            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 0.25, "height_only": True},
+            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 0.40, "height_only": True},
         ),
         "base_pg_too_far": DoneTermCfg(
             func=acp_mdp.projected_gravity_far_from_ref,
@@ -492,18 +490,12 @@ def make_terminations() -> dict[str, DoneTermCfg]:
         "base_xy_too_far": DoneTermCfg(
             func=acp_mdp.pos_xy_far_from_ref,
             time_out=False,
-            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 0.5},
+            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 0.9},
         ),
         "foot_pos_too_far": DoneTermCfg(
             func=acp_mdp.feet_far_from_ref,
             time_out=False,
-            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 0.5},
-        ),
-        # the torso carries the head (the G1 has no head link); the imagination mirrors it with the exact torso-terrain distance (sdf_contact.VIOLATION_LINKS)
-        "contact_violation": DoneTermCfg(
-            func=acp_mdp.body_contact_violation,
-            time_out=False,
-            params={"command_name": CONTACTS_COMMAND, "sensor_name": "contact_forces", "asset_cfg": SceneEntityCfg("robot", body_names=["torso_link"]), "threshold": 1.0},
+            params={"command_name": CONTACTS_COMMAND, "distance_threshold": 1.05},
         ),
     }
 

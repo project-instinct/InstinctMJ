@@ -8,6 +8,7 @@ from mjlab.viewer.viewer_config import ViewerConfig
 import instinct_mj.tasks.acp.acp_env_cfg as acp_cfg
 from instinct_mj.rl.acp.layout import ARTICULATED_WRISTS
 from instinct_mj.tasks.acp.acp_stage3_env_cfg import AcpStage3EnvCfg, AcpStage3SceneCfg
+from instinct_mj.tasks.acp.goal_terrains import ARENA_TERRAIN_TYPES, GoalArenaCfg
 
 from .acp_tracking_cfg import _set_motion_terrain, apply_arm_effort_scale, apply_fixed_grippers, apply_simplified_collision, make_scene_cfg
 
@@ -79,4 +80,85 @@ class G1AcpDepthStage3V1EnvCfg_PLAY(G1AcpStage3V1EnvCfg_PLAY):
 
     tracker_perception: acp_cfg.TrackerPerception = "depth"
     run_name: str = "g1AcpDepthStage3V1_play"
+
+
+def _apply_arena_stage3_settings(cfg: G1AcpStage3V1EnvCfg) -> None:
+    """Apply Freestyle Training Arena Stage 3 rewards (gentle running speed nudge + stronger planned-contact anchor) and Stage 2 ref terminations."""
+    m2g = cfg.rewards["rewards"]["move2goal"].params
+    m2g["speed_cap"] = 2.8
+    m2g["speed_bonus"] = 0.35
+    m2g["target_speed"] = 2.4
+    m2g["nonfoot_target_speed"] = 0.8
+    m2g["climb_z_bonus"] = False  # as in the paper: no reward for moving up away from the goal (hopping in place collected it)
+    # Stand height within the 0.1 m of the curriculum success (paper Table 3: 0.2 m, which a robot beside a low platform can reach)
+    cfg.rewards["rewards"]["standatgoal"].params["z_tolerance"] = 0.1
+    cfg.rewards["rewards"]["track_planned_contact"].weight = 2.0
+    cfg.rewards["rewards"]["ang_vel_xy"].weight = -0.5  # extra torso angular-velocity damping on foot terrains only (zero impact on climbs)
+    # Focus more goal envs on the hard platform climbing / railing / vaulting terrains while retaining every other terrain
+    cfg.commands[acp_cfg.GOAL_COMMAND].terrain_weights = {
+        "arena_climb_solid": 4,
+        "arena_climb_open": 4,
+        "arena_rail_over": 3,
+        "arena_vault": 2,
+    }
+    # A robot lying on the ground or turned over on a climb / vault tile has fallen (ACP authors: "the robot fell"; the paper gives no thresholds).
+    # Deliberately loose: heights count from the ground, so an obstacle under the robot never ends the episode, and only upside down counts as a tilt
+    # (the 221 clips of arena_v6_ok221 stay above 0.28 m over any surface and 0.25 up axis, climbs and vaults included).
+    cfg.terminations["goal_fall"].params.update(nonfoot_min_height=0.15, nonfoot_min_up=-0.5)
+    # Reference envs use the Contact Planner throughout (eta_obs = 1): match Stage 2's velocity-scaled pelvis-height + tilt terminations
+    cfg.terminations.pop("foot_pos_too_far", None)
+    cfg.terminations.pop("base_xy_too_far", None)
+    cfg.terminations["base_pos_too_far"].params["distance_threshold"] = 0.25
+    cfg.terminations["base_pos_too_far"].params["vel_scale"] = 0.5
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthArenaStage3V1EnvCfg(G1AcpDepthStage3V1EnvCfg):
+    """Pure single-depth-camera Stage 3 on the Freestyle Training Arena obstacle & course suite (running speed up to 3.2 m/s)."""
+
+    scene: AcpStage3SceneCfg = field(
+        default_factory=lambda: make_scene_cfg(
+            AcpStage3SceneCfg, num_envs=1024, arena_cfg=GoalArenaCfg(types=ARENA_TERRAIN_TYPES)
+        )
+    )
+    run_name: str = "g1AcpDepthArenaStage3V1"
+
+    def __post_init__(self):
+        super().__post_init__()
+        _apply_arena_stage3_settings(self)
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthArenaStage3V1EnvCfg_PLAY(G1AcpDepthStage3V1EnvCfg_PLAY):
+    """Evaluation for the pure-depth Freestyle Training Arena Stage 3 policy."""
+
+    scene: AcpStage3SceneCfg = field(
+        default_factory=lambda: make_scene_cfg(
+            AcpStage3SceneCfg, num_envs=1, env_spacing=2.5, num_tiles=1, arena_cfg=GoalArenaCfg(types=ARENA_TERRAIN_TYPES)
+        )
+    )
+    run_name: str = "g1AcpDepthArenaStage3V1_play"
+
+    def __post_init__(self):
+        super().__post_init__()
+        _apply_arena_stage3_settings(self)
+
+
+@dataclass(kw_only=True)
+class G1AcpDepthArenaStage3PpoV1EnvCfg(G1AcpDepthArenaStage3V1EnvCfg):
+    """Pure-depth Freestyle Training Arena Stage 3 env configured for standard clipped PPO (2048 envs, gentle running speed bonus)."""
+
+    scene: AcpStage3SceneCfg = field(
+        default_factory=lambda: make_scene_cfg(
+            AcpStage3SceneCfg, num_envs=2048, arena_cfg=GoalArenaCfg(types=ARENA_TERRAIN_TYPES)
+        )
+    )
+    run_name: str = "g1AcpDepthArenaStage3PpoV1"
+
+    def __post_init__(self):
+        super().__post_init__()
+        m2g = self.rewards["rewards"]["move2goal"].params
+        m2g["speed_bonus"] = 0.35  # pulls flat-ground arena_run into 1.5-2.5 m/s while Stage-2 anchor preserves natural running gait
+        m2g["target_speed"] = 2.4
+        self.rewards["rewards"]["track_planned_contact"].weight = 2.0
 

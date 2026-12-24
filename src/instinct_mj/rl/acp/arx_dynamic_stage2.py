@@ -84,6 +84,10 @@ SCENE_TOKENS = PLANNER_SCAN_PTS + OBJ_TOKENS  # 203
 NUM_REGIONS = 13  # 9 ACP bodies + [left_inner, left_outer, right_inner, right_outer]
 CONTACT_COND_DIM = NUM_REGIONS * 3 + NUM_REGIONS + NUM_REGIONS + 2  # 67 (pos39 + active13 + dt13 + grip_cmd2)
 GOAL_DIM = 3
+# Hand command: both hands at now..+1 s, each [grasp pos 3, rot6d 6, contact 0/1].
+HAND_TRAJ_FRAMES = (0, 5, 10, 20, 35, 50)
+HAND_TRAJ_STEP_DIM = 10
+HAND_TRAJ_DIM = 2 * len(HAND_TRAJ_FRAMES) * HAND_TRAJ_STEP_DIM  # 120
 
 # Generic physical + geometric + articulated object attributes (NO type one-hot!)
 # pose_vel(15) + phys_geom[size3, log_mass1, fric1, mob2](7) + artic[hinge_p3, hinge_ax3, jq1, jv1](8)
@@ -486,6 +490,10 @@ class GenericArxEnvHelper:
         self.door_leaf_local_com = torch.tensor([0.0, -0.507, 1.05], dtype=torch.float32, device=self.device)
         self.door_hinge_axis_w = torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32, device=self.device)
         self.hand_grasp_local = torch.tensor([0.1765, 0.0, 0.0], dtype=torch.float32, device=self.device)
+        # Device index tensors: indexing with Python lists copies from the host, which CUDA graph capture forbids.
+        self.hand_idx = torch.tensor([LEFT_HAND_IDX, RIGHT_HAND_IDX], device=self.device)
+        self.inner_idx = torch.tensor([9, 11], device=self.device)
+        self.outer_idx = torch.tensor([10, 12], device=self.device)
 
         self.phys_table = torch.tensor(OBJ_PHYS_TABLE, dtype=torch.float32, device=self.device)  # (4, 8)
         self.box14_local = torch.tensor(_BOX_14_LOCAL, dtype=torch.float32, device=self.device)  # (14, 3)
@@ -777,6 +785,67 @@ class GenericArxEnvHelper:
             )  # (B, 16, 3)
 
         return obj_obs, obj_pts
+
+    def reference_hand_traj(self, qpos: torch.Tensor, frame_idx: torch.Tensor, pos_noise: float = 0.0) -> torch.Tensor:
+        """Hand pose and contact over the next second in the current pelvis yaw frame, (B, 120).
+
+        The pose is given with and without contact, so approach, carry and retreat are all commanded. Contact is one
+        flag per hand; whether to pinch or press, and the gripper opening, are left to the policy.
+        """
+        ds = self.ds
+        B, K = frame_idx.shape[0], len(HAND_TRAJ_FRAMES)
+        cid = ds.frame_clip_id[frame_idx]
+        clip_end = ds.clip_starts[cid] + ds.clip_lengths[cid] - 1
+        f = torch.stack([torch.minimum(frame_idx + k, clip_end) for k in HAND_TRAJ_FRAMES], dim=1)  # (B, K)
+        R_hand = ds.ref_body_rot[f][:, :, self.hand_idx]  # (B, K, 2, 3, 3)
+        p_hand = ds.ref_body_pos[f][:, :, self.hand_idx] + mv(R_hand, self.hand_grasp_local.expand(B, K, 2, 3))
+        RyT = yaw_mat(quat_to_mat(qpos[:, 3:7])).transpose(-1, -2)[:, None, None]
+        pos = mv(RyT, p_hand - qpos[:, None, None, 0:3])
+        if pos_noise > 0.0:
+            pos = pos + (2.0 * torch.rand((B, 1, 2, 3), device=pos.device) - 1.0) * pos_noise
+        flag = ds.region_flag[f]
+        contact = (flag[..., self.inner_idx] | flag[..., self.outer_idx]).float()
+        cmd = torch.cat((pos, mat_to_6d(mm(RyT, R_hand)), contact.unsqueeze(-1)), dim=-1)
+        return cmd.reshape(B, HAND_TRAJ_DIM)
+
+    def hand_contact_reward(self, qpos: torch.Tensor, qvel: torch.Tensor, region_force: torch.Tensor, frame_idx: torch.Tensor):
+        """While contact is commanded, reward the reference hand position relative to the object.
+
+        ``region_force``, the measured (B, 13, 3) contact force, is only monitored: how often a commanded contact really
+        touches and a free hand touches something. Frames within 0.1 s of a commanded change are skipped.
+        """
+        ds = self.ds
+        cid = ds.frame_clip_id[frame_idx]
+        lo = ds.clip_starts[cid]
+        hi = lo + ds.clip_lengths[cid] - 1
+        f = torch.stack([torch.minimum(torch.maximum(frame_idx + k, lo), hi) for k in (-5, 0, 5)], dim=1)
+        want = ds.region_flag[f][..., 9:13].reshape(-1, 3, 2, 2).any(dim=-1)  # (B, 3, 2 hands)
+        hold, free = want.all(dim=1).float(), (~want.any(dim=1)).float()
+
+        kind = ds.frame_obj_kind[frame_idx]
+
+        def hands_in_object(q: torch.Tensor, v: torch.Tensor, p_hand: torch.Tensor, R_hand: torch.Tensor) -> torch.Tensor:
+            st = self.extract_generic_object_state(q, v, kind)
+            anchor = torch.where((kind == 2)[:, None], st["p_feat_front"], st["p_obj"])
+            grasp = p_hand + mv(R_hand, self.hand_grasp_local.expand_as(p_hand))
+            return mv(st["R_obj"].transpose(-1, -2).unsqueeze(1), grasp - anchor.unsqueeze(1))
+
+        _, _, _, _, _, _, bp, bR, _, _ = self.extract_robot_fk(qpos, qvel)
+        rel = hands_in_object(qpos, qvel, bp[:, self.hand_idx], bR[:, self.hand_idx])
+        with torch.no_grad():
+            rel_ref = hands_in_object(
+                ds.qpos[frame_idx], ds.qvel[frame_idx], ds.ref_body_pos[frame_idx][:, self.hand_idx], ds.ref_body_rot[frame_idx][:, self.hand_idx]
+            )
+        err2 = (rel - rel_ref).square().sum(-1)
+        rew = (hold * torch.exp(-err2 / 0.04**2)).sum(-1)
+        with torch.no_grad():
+            mag = region_force.norm(dim=-1)
+            force = torch.stack(
+                (mag[:, LEFT_HAND_IDX] + mag[:, 9] + mag[:, 10], mag[:, RIGHT_HAND_IDX] + mag[:, 11] + mag[:, 12]), dim=-1
+            )
+            on = (force > 1.0).float()
+            met = {"hold_ok": (hold * on).sum(), "hold_n": hold.sum(), "free_bad": (free * on).sum(), "free_n": free.sum()}
+        return rew, met
 
     def reference_contact_cond(
         self,

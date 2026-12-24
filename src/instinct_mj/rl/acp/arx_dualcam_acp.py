@@ -63,6 +63,7 @@ from instinct_mj.rl.acp.arx_dynamic_stage2 import (
     CONTACT_COND_DIM,
     GENERIC_OBJ_DIM,
     GOAL_DIM,
+    HAND_TRAJ_DIM,
     NUM_REGIONS,
     PROPRIO_FLAT_DIM,
     PROPRIO_HIST,
@@ -103,6 +104,17 @@ TRACKER_VEC_DIM = PROPRIO_FLAT_DIM + CONTACT_COND_DIM + GOAL_DIM + GENERIC_OBJ_D
 # Critic privileged obs: tracker_vec(611) + gt_scan(63) + priv_extra(46) = 720
 PRIV_EXTRA_DIM = 3 + 29 + 2 + 6 + 6  # 46
 CRITIC_OBS_DIM = TRACKER_VEC_DIM + SCAN_DIM + PRIV_EXTRA_DIM  # 720
+
+# Contact-condition columns below hand level: finger regions 9..12 (position, active, dt) and the gripper command.
+FINGER_COND_COLS = [
+    PROPRIO_FLAT_DIM + i
+    for i in (
+        *range(9 * 3, NUM_REGIONS * 3),
+        *range(NUM_REGIONS * 3 + 9, NUM_REGIONS * 4),
+        *range(NUM_REGIONS * 4 + 9, CONTACT_COND_DIM),
+    )
+]
+OBJ_OBS_SLICE = slice(PROPRIO_FLAT_DIM + CONTACT_COND_DIM + GOAL_DIM, TRACKER_VEC_DIM)
 
 CKPT_FORMAT_VERSION = 2
 ODO_HIST = 6
@@ -749,8 +761,20 @@ class DownDepthEncoder(nn.Module):
 class DualCamTrackerAC(nn.Module):
     """Stage 1 & Stage 2 Tracker consuming Camera 1 (downward 48 deg 24x32 depth) + vector obs."""
 
-    def __init__(self, vec_dim: int = TRACKER_VEC_DIM, critic_dim: int = CRITIC_OBS_DIM, act_dim: int = ACT_DIM):
+    def __init__(self, vec_dim: int = TRACKER_VEC_DIM, critic_dim: int = CRITIC_OBS_DIM, act_dim: int = ACT_DIM,
+                 contact_traj: bool = False):
         super().__init__()
+        # Contact-trajectory tracker: the hand command is appended, and the object observation/goal and the
+        # finger-level contact/gripper commands are faded out by ``obj_gate`` (1 -> 0 during fine-tuning), so the final actor follows
+        # contacts only. The critic keeps them.
+        self.contact_traj = contact_traj
+        if contact_traj:
+            vec_dim, critic_dim = vec_dim + HAND_TRAJ_DIM, critic_dim + HAND_TRAJ_DIM
+            self.register_buffer("obj_gate", torch.ones(()))
+            drop = torch.zeros(vec_dim)
+            drop[OBJ_OBS_SLICE] = drop[FINGER_COND_COLS] = 1.0
+            self.register_buffer("drop_mask", drop)
+        self.vec_dim, self.critic_dim = vec_dim, critic_dim
         self.down_enc = DownDepthEncoder(DOWN_LATENT_DIM)
         self.vec_norm = RunningNorm(vec_dim)
         self.critic_norm = RunningNorm(critic_dim)
@@ -791,7 +815,10 @@ class DualCamTrackerAC(nn.Module):
         return z.float(), scan.float()
 
     def act_with_latent(self, vec_obs: torch.Tensor, z_down: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([self.vec_norm(vec_obs), z_down], dim=-1)
+        x = self.vec_norm(vec_obs)
+        if self.contact_traj:
+            x = x * (1.0 - self.drop_mask * (1.0 - self.obj_gate))
+        x = torch.cat([x, z_down], dim=-1)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
             return self.actor(x).float()
 
@@ -803,6 +830,33 @@ class DualCamTrackerAC(nn.Module):
         x = self.critic_norm(cobs)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
             return self.critic(x).squeeze(-1).float()
+
+
+@torch.no_grad()
+def load_object_tracker(ac: DualCamTrackerAC, sd: dict[str, torch.Tensor], traj_ref: torch.Tensor) -> None:
+    """Start a contact-trajectory tracker from an object-conditioned one.
+
+    New inputs get zero weights, so the first policy equals the source. ``traj_ref`` sets their normalization.
+    """
+    if not ac.contact_traj:
+        raise ValueError("load_object_tracker needs a contact_traj tracker")
+    mean, var = traj_ref.mean(0), traj_ref.var(0, unbiased=False).clamp_min(1e-2)
+    new = ac.state_dict()
+    for norm, layer, old_dim in (
+        ("vec_norm", "actor.0.weight", TRACKER_VEC_DIM),
+        ("critic_norm", "critic.0.weight", CRITIC_OBS_DIM),
+    ):
+        w = torch.zeros_like(new[layer])
+        w[:, :old_dim] = sd[layer][:, :old_dim]
+        w[:, old_dim + HAND_TRAJ_DIM :] = sd[layer][:, old_dim:]
+        new[layer] = w
+        new[f"{norm}.mean"] = torch.cat([sd[f"{norm}.mean"], mean])
+        new[f"{norm}.var"] = torch.cat([sd[f"{norm}.var"], var])
+    for k, v in sd.items():
+        if k not in ("actor.0.weight", "critic.0.weight") and not k.endswith(("norm.mean", "norm.var")):
+            new[k] = v
+    new["obj_gate"] = torch.ones_like(new["obj_gate"])
+    ac.load_state_dict(new)
 
 
 def configure_arx_networks(ac, ac_ema, planner, cfg):
@@ -1086,6 +1140,7 @@ def assemble_dualcam_obs(
     odom_pos: torch.Tensor | None = None,
     odom_yaw: torch.Tensor | None = None,
     obs_noise: dict[str, float] | None = None,
+    contact_traj: bool = False,
 ):
     """Build (vec_obs_611, down_stack, critic_obs_720, pack) cleanly for BOTH Stage 1 (down cam) & Stage 2 (dual cam)."""
     B = qpos.shape[0]
@@ -1195,6 +1250,15 @@ def assemble_dualcam_obs(
         dim=-1,
     )
     critic_obs = torch.cat([vec_obs, scan_gt, v_pelvis_b, ref_q_err, ref_grip_err, ref_pelvis_err, ref_obj_err], dim=-1)
+
+    if contact_traj:
+        if planner is not None:
+            raise NotImplementedError("The dual-camera planner does not predict hand trajectories yet.")
+        # Hands are localized egocentrically: at most 1.5 cm noise, as in ``reference_contact_cond``.
+        amp = min(c_amp if c_amp is not None else 0.03 * noise_scale, 0.015)
+        traj = helper.reference_hand_traj(qpos, frame_idx, pos_noise=amp)
+        vec_obs = torch.cat([vec_obs, traj], dim=-1)
+        critic_obs = torch.cat([critic_obs, traj], dim=-1)
 
     pack = {
         "proprio": p_flat.detach(),
@@ -1334,6 +1398,11 @@ class DualCamConfig:
     return_keep: float = 0.1
     bridge_clip_weight: float = 1.0
     clip_start_prob: float = 0.0
+    # Stage 1 contact-trajectory tracker (object and finger-level command inputs fade out over ``obj_fade_iters``)
+    contact_traj: bool = False
+    hand_contact_reward: float = 0.0
+    obj_fade_iters: int = 1500
+    grasp_dwell_variants: tuple[tuple[int, int], ...] = ()
     save_interval: int = 500
     log_interval: int = 25
     seed: int = 42
@@ -1404,7 +1473,7 @@ def evaluate_real_mujoco_dualcam(
             lk_t = torch.tensor([locked], dtype=torch.bool, device=dev)
             vec_obs, down_stack, _, pack = assemble_dualcam_obs(
                 helper, cam, q_t, v_t, lk_t, prop_hist, down_hist, f_idx,
-                noise_scale=0.0, planner=planner, fwd_hist=fwd_hist, eta_obs=eta_obs,
+                noise_scale=0.0, planner=planner, fwd_hist=fwd_hist, eta_obs=eta_obs, contact_traj=ac.contact_traj,
             )
             down_hist = torch.cat([down_hist[:, 1:], pack["d_dn"].unsqueeze(1)], dim=1)
             if fwd_hist is not None and pack["d_fw"] is not None:
@@ -1475,6 +1544,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         raise RuntimeError(
             f"ARX Nabla tasks do not yet support distributed multi-GPU training (WORLD_SIZE={world_size})."
         )
+    if cfg.contact_traj and (cfg.stage != 1 or cfg.auto_stage2):
+        raise NotImplementedError("contact_traj is Stage 1 only until the planner predicts hand trajectories.")
     if cfg.resume and not cfg.resume_path:
         raise ValueError("cfg.resume=True requires cfg.resume_path to be set.")
     if cfg.stage == 2 and not cfg.resume and not cfg.load_stage1 and not cfg.allow_scratch:
@@ -1496,7 +1567,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     torch_ffi.set_terrain(make_nabla_terrain(), device=str(device))
     nabla_normal = resolve_nabla_normal(info, cfg.nabla_normal)
 
-    ds = load_arx_dynamic_dataset(cfg.dataset, meta, device=device)
+    ds = load_arx_dynamic_dataset(cfg.dataset, meta, device=device, grasp_dwell_variants=cfg.grasp_dwell_variants)
     helper = GenericArxEnvHelper(ds, meta, device=device)
     cam = DualDepthCameraGPU(meta, ds, device=device)
 
@@ -1592,8 +1663,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
     con_mode = (info.get("contact_forces") or {}).get("mode", "last") if has_contacts else "last"
     con_substeps = 1 if con_mode == "last" else 4
 
-    ac = DualCamTrackerAC().to(device)
-    ac_ema = DualCamTrackerAC().to(device)
+    ac = DualCamTrackerAC(contact_traj=cfg.contact_traj).to(device)
+    ac_ema = DualCamTrackerAC(contact_traj=cfg.contact_traj).to(device)
     ac_ema.load_state_dict(ac.state_dict())
     for p in ac_ema.parameters():
         p.requires_grad_(False)
@@ -1648,8 +1719,13 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             selected_ac = ck["ac_ema"]
         else:
             selected_ac = ck["ac"]
-        ac.load_state_dict(selected_ac)
-        ac_ema.load_state_dict(ck.get("ac_ema", selected_ac))
+        if cfg.contact_traj and "obj_gate" not in selected_ac:
+            frames = torch.arange(ds.total_frames, device=device)
+            load_object_tracker(ac, selected_ac, helper.reference_hand_traj(ds.qpos, frames))
+            ac_ema.load_state_dict(ac.state_dict())
+        else:
+            ac.load_state_dict(selected_ac)
+            ac_ema.load_state_dict(ck.get("ac_ema", selected_ac))
         if "planner" in ck:
             planner.load_state_dict(ck["planner"])
         cross_stage_loaded = True
@@ -1821,6 +1897,10 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             normal=nabla_normal,
             contacts=want_contacts and has_contacts,
         )
+
+    def _region_force_vectors(raw_con) -> torch.Tensor:
+        """(B, 13, 3) measured contact forces of the last reported substep."""
+        return torch_ffi.reduce_contacts(raw_con, pair_to_slot, NUM_REGIONS, con_substeps)["force_xyz"][:, -1]
 
     def _extract_region_forces(raw_con) -> torch.Tensor:
         if not has_contacts or pair_to_slot is None:
@@ -2105,7 +2185,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             delta = torch.zeros((HZ, B, ACT_DIM), dtype=torch.float32, device=device, requires_grad=True)
             vec_list, dstack_list, scan_list, cobs_list, a_pi_list, rew_list, dsoft_list = [], [], [], [], [], [], []
             met_acc = {"r_robot": 0.0, "r_obj": 0.0, "r_grip": 0.0, "da_rms": 0.0, "e_pelvis_mm": 0.0,
-                       "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0}
+                       "e_blk_cm": 0.0, "e_brg_cm": 0.0, "e_door_deg": 0.0, "e_handle_deg": 0.0,
+                       "hold_ok": 0.0, "hold_n": 0.0, "free_bad": 0.0, "free_n": 0.0}
             cnt_acc = {"blk": 0.0, "brg": 0.0, "door": 0.0, "handle": 0.0}
             noise = torch.zeros((B, ACT_DIM), device=device)
 
@@ -2115,7 +2196,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
                     noise_scale=obs_noise_scale_eff, planner=active_planner,
                     fwd_hist=fhist_b, use_planner_mask=use_plan_b,
-                    odom_pos=p_est_b, odom_yaw=yaw_est_b, obs_noise=obs_noise_eff,
+                    odom_pos=p_est_b, odom_yaw=yaw_est_b, obs_noise=obs_noise_eff, contact_traj=cfg.contact_traj,
                 )
                 dhist_b = torch.cat([dhist_b[:, 1:], pack_t["d_dn"].unsqueeze(1)], dim=1)
                 if fhist_b is not None and pack_t["d_fw"] is not None:
@@ -2142,7 +2223,8 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 pw_step[:, kv0 + latch_id] = torch.where(lk_b, LATCH_KV, 0.0)
 
                 u_t = helper.action_to_ctrl(a_t, action_scale=cfg.action_scale, enc_bias=bias_b)
-                q_b, v_b, w_b = _exec_step(q_b, v_b, w_b, ctrl_prev_b, u_t, lag_b, fric_b, pw_step, want_contacts=False)
+                step_out = _exec_step(q_b, v_b, w_b, ctrl_prev_b, u_t, lag_b, fric_b, pw_step, want_contacts=force_reward)
+                q_b, v_b, w_b = step_out[:3]
                 ctrl_prev_b = u_t
                 ohp_b, ohq_b = push_odom_history(ohp_b, ohq_b, q_b[:, 0:3], q_b[:, 3:7])
                 f_next = torch.minimum(f_b + 1, clip_end_b)
@@ -2156,6 +2238,13 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     stopgrad_contact_acc=cfg.stopgrad_contact_acc,
                 )
                 bv_prev_b = met_t["bv_live"]
+                if force_reward:
+                    r_con, met_con = helper.hand_contact_reward(
+                        q_b, v_b, _region_force_vectors(step_out[3].detach()), f_next
+                    )
+                    rew_t = rew_t + helper.dt * cfg.hand_contact_reward * r_con
+                    for key, val in met_con.items():
+                        met_acc[key] += val
                 rew_list.append(rew_t)
                 dsoft_list.append(dsoft_t)
                 a_prev2_b = a_prev_b
@@ -2181,7 +2270,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 helper, cam, q_b, v_b, lk_b, hist_b, dhist_b, f_b,
                 noise_scale=0.0, planner=active_planner, fwd_hist=fhist_b,
                 use_planner_mask=use_plan_b, odom_pos=p_est_H, odom_yaw=yaw_est_H,
-                obs_noise={"contact_targets": 0.0, "goal_command": 0.0},
+                obs_noise={"contact_targets": 0.0, "goal_command": 0.0}, contact_traj=cfg.contact_traj,
             )
             r_mat = torch.stack(rew_list, dim=0)
             d_mat = torch.stack(dsoft_list, dim=0)
@@ -2204,6 +2293,9 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 **({"noise": noise} if cfg.verify else {}),
             }
 
+        force_reward = phase_stage == 1 and cfg.hand_contact_reward > 0.0
+        if force_reward and (not has_contacts or con_substeps != 1):
+            raise RuntimeError("hand_contact_reward needs an artifact with last-substep contact forces.")
         rollout = CapturedUpdate(imagine) if cfg.use_cuda_graph else imagine
         checked = False
         timings = []
@@ -2211,6 +2303,9 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
         for it in range(start_it + 1, total_iters + 1):
             start = time.perf_counter()
             eta_obs, eta_rew = _eta_pair(it)
+            if cfg.contact_traj:
+                fade = (it - freeze_until) / max(1, cfg.obj_fade_iters)
+                ac.obj_gate.fill_(min(1.0, max(0.0, 1.0 - fade)))
 
             # 1. Collection (validate/reset non-finite envs BEFORE ring insert!)
             with torch.no_grad():
@@ -2229,7 +2324,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     noise_scale=obs_noise_scale_eff, planner=active_planner,
                     fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
                     render_forward=(phase_stage == 2), odom_pos=p_est_c, odom_yaw=yaw_est_c,
-                    obs_noise=obs_noise_eff,
+                    obs_noise=obs_noise_eff, contact_traj=cfg.contact_traj,
                 )
                 fin_obs = torch.isfinite(vec_c).all(-1) & torch.isfinite(cobs_c).all(-1)
                 if not fin_obs.all():
@@ -2243,7 +2338,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                         noise_scale=obs_noise_scale_eff, planner=active_planner,
                         fwd_hist=fhist_env if phase_stage == 2 else None, eta_obs=eta_obs,
                         render_forward=(phase_stage == 2), odom_pos=p_est_c, odom_yaw=yaw_est_c,
-                        obs_noise=obs_noise_eff,
+                        obs_noise=obs_noise_eff, contact_traj=cfg.contact_traj,
                     )
 
                 buf_q[buf_ptr].copy_(q_env)
@@ -2430,7 +2525,7 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                     kappa=cfg.pods_clip, step_rms=step_rms, action_bound=0.0,
                     row_weight=c_t.detach(), max_delta_rad=cfg.pods_max_rad,
                 )
-                v_flat = vec_all.reshape(-1, TRACKER_VEC_DIM)
+                v_flat = vec_all.reshape(-1, ac.vec_dim)
                 ds_flat = dstack_all.reshape(-1, 3, DOWN_H, DOWN_W)
                 sg_flat = scan_gt_all.reshape(-1, SCAN_DIM)
                 y_flat = tgt_all.reshape(-1, ACT_DIM)
@@ -2460,10 +2555,10 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
             # Critic update (with finite-row sanitation matching nabla_runner.py)
             with torch.no_grad():
                 cobs_seq = out["critic"]
-                V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, CRITIC_OBS_DIM))).view(HZ + 1, B)
+                V_seq = _value_bound(ac.value(cobs_seq.reshape(-1, ac.critic_dim))).view(HZ + 1, B)
                 targets = lambda_return_targets(r_mat.detach(), d_mat.detach(), V_seq, cfg.gamma, cfg.lam).clamp(-cfg.v_max, cfg.v_max)
                 cobs_seq, targets, w_crit, _n_bad = finite_critic_batch(cobs_seq, targets, c_t.detach())
-                Xf = cobs_seq[:-1].reshape(-1, CRITIC_OBS_DIM)
+                Xf = cobs_seq[:-1].reshape(-1, ac.critic_dim)
                 Yf = targets.reshape(-1)
                 Wf = w_crit.reshape(-1)
 
@@ -2507,6 +2602,11 @@ def run_dualcam_training(cfg: DualCamConfig) -> None:
                 hdl_deg = met_acc["e_handle_deg"] / max(cnt_acc["handle"], 1.0)
                 hstr = f" hs={recorder.kept_episodes}/{recorder.dropped_episodes}({recorder.total_samples})" if recorder is not None else ""
                 pstr = f" | eta_o={eta_obs:.2f} eta_r={eta_rew:.2f} pl_pos={pmet['pos_cm']:.1f}cm pl_obj={pmet['obj_l1']:.3f}{hstr}" if pmet else (f" | eta_o={eta_obs:.2f} eta_r={eta_rew:.2f}{hstr}" if phase_stage == 2 else "")
+                if force_reward:
+                    pstr += (f" | hold={met_acc['hold_ok'] / max(met_acc['hold_n'], 1.0):.2f} "
+                             f"free_touch={met_acc['free_bad'] / max(met_acc['free_n'], 1.0):.3f}")
+                if cfg.contact_traj:
+                    pstr += f" obj_gate={ac.obj_gate.item():.2f}"
                 fstr = " [ACTOR FROZEN]" if it <= freeze_until else ""
                 print(
                     f"[DUAL-S{phase_stage}] it={it:5d}/{total_iters} ({its:.2f} it/s){fstr} | "
