@@ -337,7 +337,7 @@ class ACPNablaMixin:
     def _bptt_state(self):
         modules = [self.ac, self.critic, self.pol_norm, self.planner, self.term_head,
                    getattr(self, "critic_goal", None), getattr(self, "stumble_head", None),
-                   getattr(self, "depth_enc", None), getattr(self, "_s2_actor", None)]
+                   getattr(self, "depth_enc", None), getattr(self, "_s2_actor", None), getattr(self, "_goal_prior", None)]
         return dict(graph_state([m for m in modules if m is not None]), static=self.static)
 
     def _run_bptt(self, inputs, mode):

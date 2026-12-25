@@ -113,6 +113,7 @@ class ACPStage3Runner(ACPRunner):
 
     policy_graph_capable = True  # ``cuda_graph_policy``: ``policy_update`` is the captured ``_policy_graph_step`` (see ``check_policy_graph_options``)
     needs_contact = True  # the measured contact of the step is the next step's ``contact_prev`` (slippage, StumbleHead inputs)
+    goal_extra_step_reward = 0.0  # largest per-step reward a subclass adds to the goal return on top of the reward terms (part of the value bound of Vfs)
 
     def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device: str = "cuda:0"):
         super().__init__(env, train_cfg, log_dir, device)
@@ -139,6 +140,18 @@ class ACPStage3Runner(ACPRunner):
         self.robot = self.unwrapped.scene["robot"]
         self.action_joint_ids = self.unwrapped.action_manager.get_term("joint_pos").target_ids
         self.s3_acc: dict[str, list] = {}
+        self._goal_prior = None
+        if float(c.get("goal_prior_weight", 0.0)) > 0.0:
+            from .pose_prior import ReferencePrior, terrain_context
+
+            m = self.motion
+            S_ref = (m.root_p, m.root_R, m.root_v, m.track_w[:, PELVIS] if hasattr(m, "track_w") else m.link_w[:, PELVIS], m.q, m.qd)
+            origin = m.buffer._all_motion_origins_in_scene[:, 0].to(device)[m.clip_id]  # every motion on (one of) its own terrain tiles
+            with torch.no_grad():
+                ctx = torch.cat([terrain_context(self.mdp.scan(p_, R_)) for p_, R_ in zip((m.root_p + origin).split(8192), m.root_R.split(8192), strict=True)])
+            self._goal_prior = ReferencePrior(S_ref, self.mdp.act_ids, context=ctx).to(device)
+            self.goal_extra_step_reward = float(c["goal_prior_weight"]) * self.mdp.dt
+            print(f"[stage3] goal motion prior: weight {c['goal_prior_weight']}, sigma {c['goal_prior_sigma']}, {self._goal_prior.ref.shape[0]} reference frames", flush=True)
         if self.resume_path is not None:
             self._load_stage3_sidecar(self.resume_path)
 
@@ -450,6 +463,18 @@ class ACPStage3Runner(ACPRunner):
 
         X_T = features(S, im["gpos"], im["gyaw"], t_steps[-1], im["Pb"][-1], im["xi_n"], im["Fks"][-1])
         J = (disc * c_t * r).sum(0) + (c["gamma"] ** HZ) * alive[-1] * self.value_bound(self.critic_goal(X_T), v_max_goal)
+        prior_terms = {}
+        if self._goal_prior is not None:  # how to move: closeness of the goal rollouts to the reference motions
+            from .pose_prior import prior_reward, terrain_context
+
+            with torch.no_grad():
+                ctx = terrain_context(mdp.scan(S_all[0], S_all[1]))
+            d2 = self._goal_prior.distance2(S_all, ctx).view(HZ, B)
+            r_prior = prior_reward(d2, float(c["goal_prior_sigma"]))
+            w_prior = float(c["goal_prior_weight"]) * mdp.dt
+            J = J + w_prior * (disc * c_t.detach() * r_prior).sum(0)
+            r = r + w_prior * r_prior.detach()
+            prior_terms = {"goal/prior": r_prior.detach().mean(), "goal/prior_dist": d2.detach().clamp(min=0).sqrt().mean()}
         with torch.no_grad():
             S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
             fk_c = stack_fk([tuple(x.detach() for x in F_) for F_ in im["Fks"]])  # of S_c
@@ -457,6 +482,7 @@ class ACPStage3Runner(ACPRunner):
             rep1 = lambda x: x.unsqueeze(0).expand(HZ + 1, *x.shape).flatten(0, 1)  # noqa: E731
             X = features(S_c, rep1(im["gpos"]), rep1(im["gyaw"]), t_steps.flatten(), Pb_t, rep1(im["xi_n"]), fk_c).view(HZ + 1, B, -1)
         terms = {f"goal/{k}": v.detach().view(HZ, B).mean() for k, v in terms.items() if k in (*GOAL_TERMS, "track_planned_contact")}
+        terms.update(prior_terms)
         return {"J": J, "X": X, "rews": r.detach(), "dones": d.detach(), "survival": alive[-1].mean().detach(), "terms": terms,
                 "reward": (c_t * r).detach().sum(0).mean() / HZ / mdp.dt, "hard": torch.stack(im["Hard"]).mean()}  # fmt: skip
 
@@ -537,8 +563,8 @@ class ACPStage3Runner(ACPRunner):
 
     def policy_graph_state(self) -> dict:
         """The tensors the captured update reads through Python objects (their addresses are checked at every replay): the base runner's plus the goal critic and the stumbling head."""
-        planner = [self.planner] if self.planner is not None else []
-        return graph_state([self.wm, self.ac, self.critic, self.critic_goal, self.stumble_head, self.pol_norm, *planner], [self.opt_pi, self.opt_v, self.opt_vg],
+        extra = [m for m in (self.planner, getattr(self, "_goal_prior", None)) if m is not None]
+        return graph_state([self.wm, self.ac, self.critic, self.critic_goal, self.stumble_head, self.pol_norm, *extra], [self.opt_pi, self.opt_v, self.opt_vg],
                            grad_modules=[self.ac.actor, self.critic, self.critic_goal])  # (the stumbling head's own gradients belong to its eager trainer)
 
     def policy_update(self):
@@ -548,7 +574,7 @@ class ACPStage3Runner(ACPRunner):
         warm = self.it < c["vfs_warmup_iters"]
         eta_obs, eta_rew = self.eta()  # 1 / 1 (contact_source "planner")
         self.update_value_bound(eta_rew)  # Vm: the tracking terms of the reference starts
-        self.v_max_goal = self.mdp.max_step_reward(eta_rew, goal=True) / (1 - c["gamma"])  # Vfs: the goal terms, the regularizers and the planned-contact term of the goal starts
+        self.v_max_goal = (self.mdp.max_step_reward(eta_rew, goal=True) + self.goal_extra_step_reward) / (1 - c["gamma"])  # Vfs: the goal terms, the regularizers and the planned-contact term of the goal starts
         B_g = int(c["pi_batch"] * c["pi_goal_fraction"])
         B_m = c["pi_batch"] - B_g
         s_m, h_m = self.sample_valid_starts(B_m)
@@ -600,7 +626,8 @@ class ACPStage3Runner(ACPRunner):
                     self.writer.add_scalar(f"stage3/{k}" if not k.startswith(("terrain", "stage3")) else k, v, self.it + 1)
         print(f"  stage3 | warmup {int(warm)} | goal imag_r {row['goal/imagination_reward']:.3f} surv {row['goal/imagination_survival']:.3f} succ {row['goal/episode_success']:.3f} vfs {row['goal/vfs_loss']:.4f} "
               f"| level {row['terrain_level/mean']:.2f} | replay goal {self.replay.goal_size} ref {self.replay.ref_size}"
-              + (f" | s2 dev {row['s2/dev_rms_rad']:.3f} rad clamped {row.get('s2/clamped_frac', 0.0):.2f}" if "s2/dev_rms_rad" in row else ""), flush=True)
+              + (f" | s2 dev {row['s2/dev_rms_rad']:.3f} rad clamped {row.get('s2/clamped_frac', 0.0):.2f}" if "s2/dev_rms_rad" in row else "")
+              + (f" | prior {row['goal/prior']:.3f} dist {row['goal/prior_dist']:.2f}" if "goal/prior" in row else ""), flush=True)
         self.s3_acc = {}
 
     # ------------------------------------------------------------------------------------------------
