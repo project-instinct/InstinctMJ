@@ -35,3 +35,8 @@ class ACPStage3Cfg(ACPRunnerCfg):
     """ACP-unspecified: temperature [rad] of the relaxed heading gates."""
     planner_tile_capacity: int = 2000
     """ACP-unspecified: samples per (terrain type, tile) of the goal partition of the planner replay (quality-based eviction above it)."""
+    goal_prior_weight: float = 0.0
+    """Stage 3: weight (per second, as the reward terms; move2goal has 40) of the motion prior in the goal rollouts: closeness of the imagined states to
+    the reference frame of the most similar motion on similar terrain (``pose_prior.py``). The goal terms alone leave the motion free and BPTT takes shortcuts. 0 = off."""
+    goal_prior_sigma: float = 1.0
+    """Distance [rad, summed over the features] at which the motion prior pays half. 1.0: unseen natural motions score 0.7 - 0.95, diving onto a platform 0.2."""

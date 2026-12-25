@@ -299,18 +299,32 @@ def move2goal(
     z_tolerance: float = 0.2,
     stair_speed_cap: float = 0.8,
     speed_cap: float = 2.0,
+    speed_bonus: float = 0.0,
+    target_speed: float = 2.2,
+    nonfoot_target_speed: float = 0.8,
+    climb_z_bonus: bool = True,
 ) -> torch.Tensor:
-    """(1 - g_xy) g_v + g_xy g_z with g_xy = 1[d_g < 0.5], g_v = 1[v_->g > 0.1] 1[|v_b,xy| <= v_max] (0.8 m/s on the stair terrains, 2.0 m/s
-    elsewhere), g_z = 1[v_z sign(dz) > 0.1 or |dz| < 0.2] on the get-up terrains and 1 elsewhere."""
+    """(1 - g_xy) g_move + g_xy g_z with g_xy = 1[d_g < 0.5], g_v = 1[v_->g > 0.1] 1[|v_b,xy| <= v_max],
+    and optional progressive speed scaling g_move = g_v * ((1 - speed_bonus) + speed_bonus * clamp(v_->g / v_tgt, 0, 1))
+    when ``speed_bonus > 0``."""
     term = _goal_term(env, command_name)
     dist, direction, dz, _ = term.goal_geometry()
     v = term.base_lin_vel_w
     v_xy = v[:, :2]
     cap = term.tables.v_max[term.tile_id]
+    toward = (v_xy * direction).sum(-1)
     g_xy = dist < radius
-    g_v = ((v_xy * direction).sum(-1) > min_speed) & (v_xy.norm(dim=-1) <= cap)
-    g_z = torch.where(term.flag("getup"), (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy))
-    return (torch.where(g_xy, g_z, g_v) & term.is_goal).float()
+    in_cap = v_xy.norm(dim=-1) <= cap
+    g_v = ((toward > min_speed) & in_cap).float()
+    if speed_bonus > 0.0:
+        v_tgt = torch.minimum(cap, torch.where(term.flag("foot"), torch.full_like(cap, target_speed), torch.full_like(cap, nonfoot_target_speed)))
+        g_v = g_v * ((1.0 - speed_bonus) + speed_bonus * (toward / v_tgt.clamp(min=1e-3)).clamp(0.0, 1.0))
+    can_climb_z = (~term.flag("foot")) & (~term.flag("getup")) & (dz > z_tolerance)
+    g_climb_z = (can_climb_z & (v[:, 2] > z_speed) & in_cap).float() * (1.0 - speed_bonus)
+    g_move = torch.maximum(g_v, g_climb_z) if climb_z_bonus else g_v
+    needs_z = term.flag("getup") | (term.is_goal & ~term.flag("foot"))
+    g_z = torch.where(needs_z, (v[:, 2] * torch.sign(dz) > z_speed) | (dz.abs() < z_tolerance), torch.ones_like(g_xy)).float()
+    return torch.where(g_xy, g_z, g_move) * term.is_goal.float()
 
 
 def standatgoal(
@@ -323,8 +337,8 @@ def standatgoal(
     heading_tolerance: float = 0.5,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """g_xy g_h g_psi exp(-(d_foot + d_tilt + d_q) / 3): d_foot = fraction of the feet without measured contact, d_tilt = 1 - (g_z^base)^2
-    (vertical component of the projected gravity of the pelvis), d_q = mean |q_j - q_0,j| over the 23 controlled joints."""
+    """g_xy g_h g_psi exp(-(d_foot + d_tilt + d_q) / 3): d_foot = fraction of the feet without measured contact, d_tilt = (1 + g_z^base) / 2
+    (vertical component of the projected gravity of the pelvis; the paper's 1 - (g_z^base)^2 is also 0 upside down), d_q = mean |q_j - q_0,j| over the 23 controlled joints."""
     term = _goal_term(env, command_name)
     robot = term.robot
     dist, _, dz, dpsi = term.goal_geometry()
@@ -332,7 +346,7 @@ def standatgoal(
     contact = acp_rewards.measured_contact_flags(env, contacts_command_name, force_threshold)[:, list(FEET)]
     d_foot = 1.0 - contact.float().mean(-1)
     g_z = quat_apply_inverse(term.base_quat_w, robot.data.gravity_vec_w)[:, 2]
-    d_tilt = 1.0 - g_z.square()
+    d_tilt = 0.5 * (1.0 + g_z)  # 0 when upright (g_z=-1), 0.5 horizontal, 1.0 inverted (fixes R_zz^2 inversion ambiguity)
     d_q = (robot.data.joint_pos[:, asset_cfg.joint_ids] - robot.data.default_joint_pos[:, asset_cfg.joint_ids]).abs().mean(-1)
     return gate.float() * torch.exp(-(d_foot + d_tilt + d_q) / 3.0)
 
@@ -457,11 +471,13 @@ def goal_fall(
     fall_margin: float = 0.25,
     tilt_threshold: float = 0.8,
     clearance_threshold: float = 0.3,
+    nonfoot_min_height: float | None = None,
+    nonfoot_min_up: float = -1.0,
     scan_sensor: str = "critic_height_scanner",
 ) -> torch.Tensor:
     """ACP-unspecified fall of a goal env: the pelvis is below the lowest walkable surface of the tile (``fall_margin``), or, on the foot
     terrains, its projected gravity is further than ``tilt_threshold`` from upright (as ``base_pg_too_far``) or it is lower than
-    ``clearance_threshold`` above the surface under it."""
+    ``clearance_threshold`` above the surface under it. Non-foot terrains (not get-up): optional ``nonfoot_min_height`` / ``nonfoot_min_up``."""
     from .observations import SCAN_NUM_X, SCAN_NUM_Y, _scan_height
 
     term = _goal_term(env, command_name)
@@ -471,4 +487,8 @@ def goal_fall(
     tilt = (pg - torch.tensor([0.0, 0.0, -1.0], device=pg.device)).norm(dim=-1) > tilt_threshold
     clearance = _scan_height(env, scan_sensor, 0.0)[:, SCAN_NUM_Y // 2, SCAN_NUM_X // 2]  # pelvis z - surface under the pelvis
     low = clearance < clearance_threshold
-    return term.is_goal & (below | (term.flag("foot") & (tilt | low)))
+    nonfoot = ~term.flag("foot") & ~term.flag("getup")
+    collapsed = -pg[:, 2] < nonfoot_min_up
+    if nonfoot_min_height is not None:
+        collapsed |= z < term.tables.z_low[term.tile_id] + term.tables.origin[term.tile_id][:, 2] + nonfoot_min_height
+    return term.is_goal & (below | (term.flag("foot") & (tilt | low)) | (nonfoot & collapsed))

@@ -62,8 +62,8 @@ import torch
 from .hindsight import HindsightReplay, episode_success_goal, episode_success_reference, label_episode
 from .planner import NUM_BODIES, NUM_POINTS, PROPRIO_DIM, AttentionContactPlanner, GOAL_DIM, planner_loss
 
-# Table S5 / S4 constants
-MAX_EPISODE_STEPS = 500
+# Table S5 / S4 constants (760 steps = 15.2 s covers both 12 s climbs and 15 s Stage 3 goal episodes without tail truncation)
+MAX_EPISODE_STEPS = 760
 GOAL_TRUNCATE_DIST = 0.2
 GOAL_QUALITY_MIN_DIST = 0.5
 GOAL_Z_TOL = 0.1

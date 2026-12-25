@@ -126,6 +126,9 @@ class ACPStage3MDP(ACPMDP):
         self.tau = dict(dist=cfg["goal_soft_tau_dist"], speed=cfg["goal_soft_tau_speed"], height=cfg["goal_soft_tau_height"], angle=cfg["goal_soft_tau_angle"])
         gw = env.reward_manager.get_term_cfg
         self.gp = {n: gw(n).params for n in ("move2goal", "standatgoal", "slippage")}
+        fall = env.termination_manager.get_term_cfg("goal_fall").params
+        h = fall.get("nonfoot_min_height")
+        self.nonfoot_min_height, self.nonfoot_min_up = -FALL_MARGIN if h is None else float(h), float(fall.get("nonfoot_min_up", -1.0))
         self.feet = torch.tensor(list(FEET), device=device)  # (a device tensor: indexing with a Python list copies the indices from the host, not allowed inside a CUDA graph capture)
         # the torso's rotation / angular velocity come out of the tracked-body FK when the motion tracks the torso (rows of ``kin.forward_all``), else of ``kin_torso``
         self.torso_row = TRACKED_LINKS.index("torso_link") if "torso_link" in TRACKED_LINKS[: motion.track_p.shape[1]] else None
@@ -168,21 +171,33 @@ class ACPStage3MDP(ACPMDP):
         v_xy = pel_v[:, :2]
         speed = torch.sqrt(v_xy.square().sum(-1) + 1e-10)
         toward = (v_xy * d).sum(-1) / dist
-        cap, getup = T.v_max[tile], T.getup[tile]
+        cap, getup, foot = T.v_max[tile], T.getup[tile], T.foot[tile]
         p = self.gp["move2goal"]
         g_xy = self._gate(p["radius"] - dist, tau["dist"], hard)
-        g_v = self._gate(toward - p["min_speed"], tau["speed"], hard) * self._gate(cap - speed, tau["speed"], hard)
+        in_cap = self._gate(cap - speed, tau["speed"], hard)
+        g_v = self._gate(toward - p["min_speed"], tau["speed"], hard) * in_cap
+        speed_bonus = float(p.get("speed_bonus", 0.0))
+        if speed_bonus > 0.0:
+            v_tgt = torch.minimum(
+                cap,
+                torch.where(foot, torch.full_like(cap, float(p.get("target_speed", 2.2))), torch.full_like(cap, float(p.get("nonfoot_target_speed", 0.8)))),
+            )
+            g_v = g_v * ((1.0 - speed_bonus) + speed_bonus * (toward / v_tgt.clamp(min=1e-3)).clamp(0.0, 1.0))
+        can_climb_z = ((~foot) & (~getup)).float() * self._gate(dz - p["z_tolerance"], tau["height"], hard)
+        g_climb_z = can_climb_z * self._gate(pel_v[:, 2] - p["z_speed"], tau["speed"], hard) * in_cap * (1.0 - speed_bonus)
+        g_move = torch.maximum(g_v, g_climb_z) if p.get("climb_z_bonus", True) else g_v
         sign = torch.sign(dz) if hard else torch.tanh(dz / tau["height"])
         g_rise = self._gate(pel_v[:, 2] * sign - p["z_speed"], tau["speed"], hard)
         g_near = self._gate(p["z_tolerance"] - dz.abs(), tau["height"], hard)
-        g_z = torch.where(getup, 1.0 - (1.0 - g_rise) * (1.0 - g_near), torch.ones_like(g_rise))
-        t = {"move2goal": (1.0 - g_xy) * g_v + g_xy * g_z}
+        needs_z = getup | ~foot
+        g_z = torch.where(needs_z, 1.0 - (1.0 - g_rise) * (1.0 - g_near), torch.ones_like(g_rise))
+        t = {"move2goal": (1.0 - g_xy) * g_move + g_xy * g_z}
         p = self.gp["standatgoal"]
         g_h = self._gate(p["z_tolerance"] - dz.abs(), tau["height"], hard)
         g_psi = self._gate(p["heading_tolerance"] - dpsi.abs(), tau["angle"], hard)
         g_xy_s = self._gate(p["radius"] - dist, tau["dist"], hard)
         d_foot = 1.0 - contact[:, self.feet].mean(-1)
-        d_tilt = 1.0 - pel_R[:, 2, 2].square()  # vertical component of the projected gravity of the pelvis is -R_zz
+        d_tilt = 0.5 * (1.0 - pel_R[:, 2, 2])  # 0 upright (R_zz=+1), 0.5 horizontal, 1.0 inverted (matches goal.py)
         d_q = (S[4][:, self.act_ids] - self.default_q[self.act_ids]).abs().mean(-1)
         t["standatgoal"] = g_xy_s * g_h * g_psi * torch.exp(-(d_foot + d_tilt + d_q) / 3.0)
         t["flat_orientation"] = tor_R[:, 2, :2].square().sum(-1) * T.foot[tile].float()  # gravity in the torso frame: -R_t[2, :]
@@ -221,9 +236,19 @@ class ACPStage3MDP(ACPMDP):
         tilt = (-pel_R[:, 2, :] - self.down).norm(dim=-1)
         clr = pel_p[:, 2] - self.scanner.ground_height(pel_p[:, None, :2]).squeeze(-1)
         foot = T.foot[tile].float()
+        nonfoot = (~T.foot[tile] & ~T.getup[tile]).float()
+        up = pel_R[:, 2, 2]
+        z_lie = z_low + FALL_MARGIN + self.nonfoot_min_height
         if hard:
-            return ((pel_p[:, 2] < z_low) | ((foot > 0) & ((tilt > tilt_threshold) | (clr < clearance)))).float()
-        alive = (1 - torch.sigmoid((z_low - pel_p[:, 2]) / tz)) * (1 - foot * torch.sigmoid((tilt - tilt_threshold) / tt)) * (1 - foot * torch.sigmoid((clearance - clr) / tz))
+            return ((pel_p[:, 2] < z_low) | ((foot > 0) & ((tilt > tilt_threshold) | (clr < clearance)))
+                    | ((nonfoot > 0) & ((pel_p[:, 2] < z_lie) | (up < self.nonfoot_min_up)))).float()  # fmt: skip
+        alive = (
+            (1 - torch.sigmoid((z_low - pel_p[:, 2]) / tz))
+            * (1 - foot * torch.sigmoid((tilt - tilt_threshold) / tt))
+            * (1 - foot * torch.sigmoid((clearance - clr) / tz))
+            * (1 - nonfoot * torch.sigmoid((z_lie - pel_p[:, 2]) / tz))
+            * (1 - nonfoot * torch.sigmoid((self.nonfoot_min_up - up) / tt))
+        )
         return 1 - alive
 
     # ---------------- value bound ----------------

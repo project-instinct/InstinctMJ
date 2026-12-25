@@ -109,7 +109,8 @@ class ACPMDP:
         self.contact_acc_vel = self.p["contact_acc"].get("mode", "pos2") == "vel1"  # contact_acc from the link velocities: ``lp_hist`` carries the velocities of the states -1 and 0
         self.stopgrad: tuple[str, ...] = ()  # reward terms whose gradient is cut in ``reward`` (the runner sets it from ``bptt_stopgrad_terms``)
         self.soft_softness = 0.05  # softness of the imagined termination sigmoid (the runner sets it from soft_term_softness; official supermimic 0.05)
-        self.tp = {n: tm.get_term_cfg(n).params for n in ("base_pos_too_far", "base_pg_too_far", "base_xy_too_far", "foot_pos_too_far")}  # the v1 failure terminations
+        self.tp = {n: tm.get_term_cfg(n).params for n in ("base_pos_too_far", "base_pg_too_far", "base_xy_too_far", "foot_pos_too_far") if n in tm.active_terms}  # the v1 failure terminations
+        self.has_contact_violation = "contact_violation" in tm.active_terms
         self.num_track = motion.track_p.shape[1]  # the SuperMimic tracked bodies (the contact links first); the kinematics evaluate all of them
         # nominal joint data (xi carries the per-env encoder bias)
         self.default_q = robot.data.default_joint_pos[0].to(device)
@@ -393,13 +394,13 @@ class ACPMDP:
 
     def weights(self, eta_rew: torch.Tensor) -> dict[str, torch.Tensor | float]:
         """Reward weights of the env; with the Stage 2 reward schedule the three reference-contact terms of Table 3 are multiplied by
-        ``1 - eta_rew`` and the planned-contact term is ``1.5 * eta_rew``. ``track_body_pos_anchor`` (a body POSITION term, like the
-        reference-contact positions, which the planner replaces) fades with ``1 - eta_rew`` as well; ``track_body_ori`` / ``track_body_lin_vel`` /
-        ``track_body_ang_vel`` keep their weights (the paper keeps all other terms)."""
+        ``1 - eta_rew`` and the planned-contact term is ``w_plan * eta_rew``. Every other term keeps its weight (the paper changes only the three contact
+        terms), including the SuperMimic body terms: ``track_body_pos_anchor`` (previously faded with ``1 - eta_rew``) holds the swing feet at the reference height."""
         w = dict(self.w)
-        for n in ("track_contact_label", "track_contact_pos_base", "track_contact_pos_global", "track_body_pos_anchor"):
+        for n in ("track_contact_label", "track_contact_pos_base", "track_contact_pos_global"):
             w[n] = w[n] * (1 - eta_rew)
-        w["track_planned_contact"] = 1.5 * eta_rew
+        w_plan = self.w["track_planned_contact"] if float(self.w["track_planned_contact"]) > 0.0 else 1.5
+        w["track_planned_contact"] = w_plan * eta_rew
         return w
 
     def reward(self, S, qd0, f, phase, origin, a, a_prev, a_prev2, xi, contact, lp_hist, ep0, H: int, planned=None, eta_rew=None, terms: bool = False, use_geo_contact: bool = False, fk=None):
@@ -506,14 +507,18 @@ class ACPMDP:
         e_z = self.pelvis_height_error(bp, f, origin)
         e_pg = self.projected_gravity_error(bR, f)
         e_xy, e_foot = self.tracking_errors(bp, f, origin)
-        d_v = self.violation_distance(S)
-        return {
-            "contact_violation": torch.where(self.violation_active(f, origin), VIOLATION_D - d_v, torch.full_like(d_v, -1.0)),
+        out = {
             "base_pos_too_far": e_z - self.tp["base_pos_too_far"]["distance_threshold"],
             "base_pg_too_far": e_pg - self.tp["base_pg_too_far"]["projected_gravity_threshold"],
-            "base_xy_too_far": e_xy - self.tp["base_xy_too_far"]["distance_threshold"],
-            "foot_pos_too_far": e_foot - self.tp["foot_pos_too_far"]["distance_threshold"],
         }
+        if "base_xy_too_far" in self.tp:
+            out["base_xy_too_far"] = e_xy - self.tp["base_xy_too_far"]["distance_threshold"]
+        if self.has_contact_violation:
+            d_v = self.violation_distance(S)
+            out["contact_violation"] = torch.where(self.violation_active(f, origin), VIOLATION_D - d_v, torch.full_like(d_v, -1.0))
+        if "foot_pos_too_far" in self.tp:
+            out["foot_pos_too_far"] = e_foot - self.tp["foot_pos_too_far"]["distance_threshold"]
+        return out
 
     def violation_distance(self, S, fk=None) -> torch.Tensor:
         """Smallest terrain distance (B,) of the ``contact_violation`` bodies (the torso) from the exact SDF of their collision primitives (``fk``: ``kin.forward_all``)."""
@@ -558,10 +563,14 @@ class ACPMDP:
         e_pg = self.projected_gravity_error(bR, f)
         e_xy, e_foot = self.tracking_errors(bp, f, origin)
         tp = self.tp
-        worst = torch.maximum(torch.maximum(e_z / tp["base_pos_too_far"]["distance_threshold"], e_pg / tp["base_pg_too_far"]["projected_gravity_threshold"]),
-                              torch.maximum(e_xy / tp["base_xy_too_far"]["distance_threshold"], e_foot / tp["foot_pos_too_far"]["distance_threshold"]))
+        worst = torch.maximum(e_z / tp["base_pos_too_far"]["distance_threshold"], e_pg / tp["base_pg_too_far"]["projected_gravity_threshold"])
+        if "base_xy_too_far" in tp:
+            worst = torch.maximum(worst, e_xy / tp["base_xy_too_far"]["distance_threshold"])
+        if "foot_pos_too_far" in tp:
+            worst = torch.maximum(worst, e_foot / tp["foot_pos_too_far"]["distance_threshold"])
         alive = 1 - torch.sigmoid((worst - 1.0) / softness)
-        alive = alive * (1 - torch.sigmoid((VIOLATION_D - self.violation_distance(S, fk)) / VIOLATION_TAU) * self.violation_active(f, origin).float())
+        if self.has_contact_violation:
+            alive = alive * (1 - torch.sigmoid((VIOLATION_D - self.violation_distance(S, fk)) / VIOLATION_TAU) * self.violation_active(f, origin).float())
         return 1 - alive
 
     def max_step_reward(self, eta_rew: float, names=None) -> float:
